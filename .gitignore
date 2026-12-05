@@ -1,5 +1,7 @@
 .venv
 LTP_model
+/stanza_models/
+/spacy_models/
 .vscode
 __pycache__
 *.pyc

@@ -33,7 +33,7 @@
                   产出：正式标注 JSONL（schema_version = "1.3"）+ CSV + Summary
    │
    ├──▶ 4. evaluate       以 annotate 结果为参考，对模型运行 0–4 五档同义一致性评测
-   └──▶ analyze_tools     离线导出 CSV、对比多轮运行差异（不调用模型）
+   └──▶ analyze_tools     离线导出 CSV、Stanza 句法分析、对比多轮运行差异（不调用 LLM）
 ```
 
 ### 支持的两类研究对象
@@ -84,7 +84,14 @@ python -m pip install -r requirements.txt
    ```bash
    python -c "import OpenHowNet; OpenHowNet.download()"
    ```
-3. **LLM 接口配置**：复制 [`model_config/api_keys.example.json`](model_config/api_keys.example.json) 为 `model_config/api_keys.json` 并填写真实服务信息：
+3. **Stanza / spaCy 句法模型**：`extract` 新链路首次真正需要模型时会自动下载到
+   `stanza_models/` / `spacy_models/`；也可提前手动准备：
+   ```bash
+   python download_stanza_models.py
+   python download_spacy_models.py
+   ```
+   两个目录均可分别用 `STANZA_MODEL_DIR` / `SPACY_MODEL_DIR` 覆盖。
+4. **LLM 接口配置**：复制 [`model_config/api_keys.example.json`](model_config/api_keys.example.json) 为 `model_config/api_keys.json` 并填写真实服务信息：
    ```json
    {
      "my-model": {
@@ -194,7 +201,11 @@ python pipeline.py --config path/to/your_pipeline.json5 --corpus-type localizati
 
 ## 离线分析与常用工具
 
-离线审查脚本**不调用模型、不修改输入文件**，更多参数见 [`analyze_tools/README.md`](analyze_tools/README.md)（下例中的 `run_a.jsonl`、`run_b.jsonl`、`old.jsonl` 均为用户自备的本地输入，`new.jsonl` / `new.csv` 为输出）：
+离线审查脚本**不调用 LLM、不修改输入文件**；`stanza_analysis` 会加载本地 Stanza
+句法模型并固定使用 CPU。更多参数见
+[`analyze_tools/README.md`](analyze_tools/README.md)
+（下例中的 `run_a.jsonl`、`run_b.jsonl`、`old.jsonl` 均为用户自备的本地输入，
+`new.jsonl` / `new.csv` 为输出）：
 
 ```bash
 # 导出逐词判定 / 句对 / annotate / evaluate CSV（均可加 --limit N 限制前 N 条记录）
@@ -208,6 +219,18 @@ python analyze_tools/extract/compare_extract_verdicts.py run_a.jsonl run_b.jsonl
 python analyze_tools/replace/compare_replace_pairs.py run_a.jsonl run_b.jsonl --output-dir analyze_results/replace_check
 python analyze_tools/annotate/compare_annotate_results.py run_a.jsonl run_b.jsonl --output-dir analyze_results/annotate_check
 
+# 下载句法模型：Stanza 默认当前语言到 stanza_models/，spaCy 默认 zh_core_web_sm 到 spacy_models/
+python download_stanza_models.py
+python download_spacy_models.py
+
+# Stanza 句法分析：分词 / 词性 / 依存句法，输出文本、CSV 与 SVG；模型目录取 config.STANZA_MODEL_DIR（默认 stanza_models/），输出 analyze_results/grammar_analysis/
+# --download-model 现在委托根目录 download_stanza_models.py 的共享实现
+python analyze_tools/stanza_analysis/analyze_stanza.py --download-model
+# 索引过期/损坏时显式刷新 resources.json（需配合 --download-model）
+python analyze_tools/stanza_analysis/analyze_stanza.py --download-model --refresh-resources --lang zh-hans
+python analyze_tools/stanza_analysis/analyze_stanza.py --sentence "他从屋里走出来。"
+python analyze_tools/stanza_analysis/analyze_stanza.py --input-file sentences.txt
+
 # 其他实用工具：按词分层抽样 / 补筛 extract 错误条目 / 仅迁移 ID 与重排 CSV（保留原 schema_version，不补齐缺失证据）/ 查看 agent 列表
 python -m extract.word_sampler --help
 python -m extract.rescreen --help
@@ -219,12 +242,14 @@ python -m annotate.spatial_agents --list
 
 ## 仓库结构
 
-以下仅列出 Git 版本库中已跟踪的文件与目录（`LTP_model/`、`results/`、`log/`、`analyze_results/` 与 `model_config/api_keys.json` 需本地准备或运行时生成）：
+以下仅列出 Git 版本库中已跟踪的文件与目录（`LTP_model/`、`stanza_models/`、`spacy_models/`、`results/`、`log/`、`analyze_results/` 与 `model_config/api_keys.json` 需本地准备或运行时生成）：
 
 ```text
 .
 ├── .python-version / pyproject.toml / requirements.txt / uv.lock   # Python 3.11 与依赖锁定
 ├── pipeline.py                                                     # 三阶段串联编排入口
+├── download_stanza_models.py                                       # 下载当前 Stanza 模型到 stanza_models/
+├── download_spacy_models.py                                        # 下载 spaCy 模型到 spacy_models/
 ├── pipeline_config/full.example.json5                              # pipeline --config 完整模板
 ├── model_config/api_keys.example.json                              # 模型配置与密钥模板
 ├── config.py / corpus_metadata.py                                  # 全局默认参数与语料类型元数据
@@ -240,7 +265,7 @@ python -m annotate.spatial_agents --list
 │   ├── localization/               # 方位词词表、匹配/替换规则、特征/图式/判定表与示例
 │   └── direction/                  # 趋向动词词表、匹配规则及当前空骨架配置
 ├── system_prompt/                  # 各阶段提示词模板（维护索引见 system_prompt/README.md）
-├── analyze_tools/                  # extract / replace / annotate / evaluate 离线 CSV 导出与对比工具
+├── analyze_tools/                  # extract / replace / annotate / evaluate 离线 CSV 导出与对比；stanza_analysis 句法分析（输出 grammar_analysis）
 └── LOCAL_MODEL_SERVICE.md          # extract / replace 本地推理服务自动启停说明
 ```
 
@@ -259,4 +284,4 @@ python -m annotate.spatial_agents --list
 **延伸文档：**
 - 本地模型服务生命周期管理：[`LOCAL_MODEL_SERVICE.md`](LOCAL_MODEL_SERVICE.md)
 - 提示词模板索引与占位符规范：[`system_prompt/README.md`](system_prompt/README.md)
-- 离线导出与对比工具手册：[`analyze_tools/README.md`](analyze_tools/README.md)
+- 离线导出、对比与 Stanza 句法分析手册：[`analyze_tools/README.md`](analyze_tools/README.md)

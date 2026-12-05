@@ -27,6 +27,7 @@ dependencies = [
     "deepagents>=0.7,<0.8",
     "openrouter>=0.11,<0.12",
     "spacy>=3.8,<3.9",
+    "spacy-pkuseg>=1.0.0,<2.0.0",
 ]
 
 [project.optional-dependencies]

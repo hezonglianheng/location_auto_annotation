@@ -36,6 +36,7 @@ def _settings_from_config(overrides: dict[str, Any] | None = None) -> BackendSet
         "language": config.STANZA_LANG,
         "model_dir": config.STANZA_MODEL_DIR,
         "model_name": config.SPACY_MODEL,
+        "spacy_model_dir": config.SPACY_MODEL_DIR,
         "package": config.STANZA_PACKAGE,
         "split_config_path": config.TOKEN_SPLIT_CONFIG,
         "batch_size": config.NLP_BATCH_SIZE,

@@ -21,6 +21,7 @@ def _default_settings() -> BackendSettings:
         language=config.STANZA_LANG,
         model_dir=config.STANZA_MODEL_DIR,
         model_name=config.SPACY_MODEL,
+        spacy_model_dir=config.SPACY_MODEL_DIR,
         package=config.STANZA_PACKAGE,
         split_config_path=config.TOKEN_SPLIT_CONFIG,
     )

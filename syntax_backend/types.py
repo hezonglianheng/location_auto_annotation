@@ -120,6 +120,7 @@ class BackendSettings:
     language: str = "zh-hans"
     model_dir: str | None = None
     model_name: str | None = None
+    spacy_model_dir: str | None = None
     package: str = "default"
     split_config_path: str | None = None
     batch_size: int = 32
@@ -131,6 +132,7 @@ class BackendSettings:
             "language": self.language,
             "model_dir": self.model_dir,
             "model_name": self.model_name,
+            "spacy_model_dir": self.spacy_model_dir,
             "package": self.package,
             "batch_size": self.batch_size,
         }

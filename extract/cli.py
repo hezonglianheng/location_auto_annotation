@@ -107,6 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--split-config", default=None, help="分词修正 JSON5 配置路径")
     parser.add_argument("--input-max-chars", type=int, default=None, help="预分块字符上限，默认 5000")
     parser.add_argument("--spacy-model", default=None, help="spaCy 模型名，默认 zh_core_web_sm")
+    parser.add_argument("--spacy-model-dir", default=None, help="spaCy 模型目录，默认 config.SPACY_MODEL_DIR")
     parser.add_argument("--stanza-model-dir", default=None, help="Stanza 模型目录")
     parser.add_argument("--stanza-lang", default=None, help="Stanza 语言代码，默认 zh-hans")
     return parser
@@ -127,6 +128,7 @@ def main(argv=None):
         "split_config",
         "input_max_chars",
         "spacy_model",
+        "spacy_model_dir",
         "stanza_model_dir",
         "stanza_lang",
     ):

@@ -1,17 +1,20 @@
 # encoding: utf8
 """可选 spaCy 后端。
 
-真实中文模型默认 ``zh_core_web_sm``；仓库不自动下载模型。senter 用于分句，
-最终分析复用已分词 Doc，不再次调用 tokenizer。
+真实中文模型默认 ``zh_core_web_sm``，首次实际加载时若本地
+``spacy_models/<模型名>/`` 不存在会自动下载。senter 用于分句，最终分析复用
+已分词 Doc，不再次调用 tokenizer。
 """
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 
 from syntax_backend.alignment import canonicalize_tokens
+from syntax_backend.model_downloads import ensure_spacy_model
 from syntax_backend.types import (
     BackendSettings,
     LexicalToken,
@@ -37,11 +40,18 @@ class SpacyBackend:
             except Exception as exc:  # noqa: BLE001
                 raise RuntimeError("无法导入 spacy；请先安装 spacy>=3.8,<3.9") from exc
             model = self.settings.model_name or "zh_core_web_sm"
+            raw = Path(model).expanduser()
             try:
-                self._nlp = spacy.load(model, disable=["ner"])
+                model_path = (
+                    raw.resolve()
+                    if raw.is_dir()
+                    else ensure_spacy_model(model, self.settings.spacy_model_dir)
+                )
+                self._nlp = spacy.load(str(model_path), disable=["ner"])
             except Exception as exc:  # noqa: BLE001
                 raise RuntimeError(
-                    f"加载 spaCy 模型 {model!r} 失败；请先安装该模型（不会自动联网下载）：{exc}"
+                    f"加载 spaCy 模型 {model!r} 失败；可先运行 "
+                    f"`python download_spacy_models.py --model {model}` 准备模型：{exc}"
                 ) from exc
         return self._nlp
 

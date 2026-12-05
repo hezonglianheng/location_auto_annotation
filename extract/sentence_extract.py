@@ -138,10 +138,12 @@ def _run_new_backend(
     screen_batch_size: int | None,
     screen_kind: str | None,
     sentence_dedup_window: int | None,
+    nlp_backend: str | None,
     nlp_device: str | None,
     split_config: str | None,
     input_max_chars: int | None,
     spacy_model: str | None,
+    spacy_model_dir: str | None,
     stanza_model_dir: str | None,
     stanza_lang: str | None,
 ):
@@ -186,8 +188,10 @@ def _run_new_backend(
 
     settings = runner._settings_from_config(
         {
+            "backend": nlp_backend,
             "device": nlp_device,
             "model_name": spacy_model,
+            "spacy_model_dir": spacy_model_dir,
             "model_dir": stanza_model_dir,
             "language": stanza_lang,
         }
@@ -235,6 +239,7 @@ def main(
     split_config: str | None = None,
     input_max_chars: int | None = None,
     spacy_model: str | None = None,
+    spacy_model_dir: str | None = None,
     stanza_model_dir: str | None = None,
     stanza_lang: str | None = None,
 ):
@@ -257,6 +262,7 @@ def main(
         sentence_dedup_window (int | None): 跨文件句子去重窗口；None 取
             config.SENTENCE_DEDUP_WINDOW，0 表示关闭
         log_dir (str | None): 筛选日志目录；None = 项目根下的 log/（不存在会自动创建）
+        spacy_model_dir (str | None): spaCy 模型目录；None 取 config.SPACY_MODEL_DIR
     """
     filter_configs = _normalize_paths(filter_config_path) or ([DEFAULT_FILTER_CONFIG] if DEFAULT_FILTER_CONFIG else [])
     vocab_configs = _normalize_paths(vocab_config_path)
@@ -311,10 +317,12 @@ def main(
             screen_batch_size=screen_batch_size,
             screen_kind=screen_kind,
             sentence_dedup_window=sentence_dedup_window,
+            nlp_backend=backend,
             nlp_device=nlp_device,
             split_config=split_config,
             input_max_chars=input_max_chars,
             spacy_model=spacy_model,
+            spacy_model_dir=spacy_model_dir,
             stanza_model_dir=stanza_model_dir,
             stanza_lang=stanza_lang,
         )

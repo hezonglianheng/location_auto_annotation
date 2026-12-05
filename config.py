@@ -533,6 +533,15 @@ STANZA_PACKAGE = "default"
 """Stanza package 名称；实际解析到的处理器会写入签名。"""
 SPACY_MODEL = "zh_core_web_sm"
 """spaCy 中文模型名；仅 spaCy 后端需要。"""
+
+SPACY_MODEL_DIR = os.environ.get("SPACY_MODEL_DIR") or str(
+    _PROJECT_ROOT / "spacy_models"
+)
+"""spaCy 模型数据目录，默认项目根目录下的 spacy_models/。
+
+`download_spacy_models.py` 会把官方 wheel 中的模型数据解压到
+`spacy_models/<模型名>/`。extract 使用 spaCy 后端时首次需要模型会自动下载；
+也可用 SPACY_MODEL_DIR 环境变量覆盖。该目录已在 .gitignore 中忽略。"""
 TOKEN_SPLIT_CONFIG = "config_files/tokenization/locative_splits.json5"
 """分词修正/保护词配置。"""
 HOWNET_WORD_CACHE_MAX_SIZE = 10000

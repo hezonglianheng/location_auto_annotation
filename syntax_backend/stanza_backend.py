@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from syntax_backend.alignment import canonicalize_tokens
+from syntax_backend.model_downloads import STANZA_PROCESSORS, ensure_stanza_models
 from syntax_backend.types import (
     BackendSettings,
     LexicalToken,
@@ -21,7 +22,7 @@ from syntax_backend.types import (
     TokenizedSentence,
 )
 
-_PROCESSORS = ("tokenize", "pos", "lemma", "depparse")
+_PROCESSORS = STANZA_PROCESSORS
 
 
 class StanzaBackend:
@@ -46,12 +47,24 @@ class StanzaBackend:
                 "无法导入 stanza；请先安装 stanza>=1.14,<1.15"
             ) from exc
 
+        model_dir = self.settings.model_dir
+        if model_dir:
+            # 首次真正需要模型时才检查/补齐；仅导入或 --help 不会触发下载。
+            # 用返回目录而不是原始字符串，确保 `~` 等写法与下载位置一致。
+            model_dir = str(
+                ensure_stanza_models(
+                    self.settings.language,
+                    model_dir,
+                    self.settings.package,
+                )
+            )
+
         device = str(self.settings.device or "cpu").lower()
         use_gpu = device not in {"cpu", ""}
         kwargs = {
             "lang": self.settings.language,
             "processors": ",".join(_PROCESSORS),
-            "dir": self.settings.model_dir or None,
+            "dir": model_dir or None,
             "package": self.settings.package or "default",
             "download_method": None,
             "use_gpu": use_gpu,

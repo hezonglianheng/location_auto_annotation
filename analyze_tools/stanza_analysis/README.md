@@ -14,13 +14,15 @@
   （默认简体中文 `zh-hans`）：
 
 ```bash
-# 下载到 config.STANZA_MODEL_DIR（默认 stanza_models/）
-python analyze_tools/stanza_analysis/analyze_stanza.py --download-model
+# 推荐：根目录统一下载脚本（下载到 config.STANZA_MODEL_DIR，默认 stanza_models/）
+python download_stanza_models.py
 
 # 或临时指定其他模型目录
-python analyze_tools/stanza_analysis/analyze_stanza.py --download-model \
-    --model-dir /path/to/stanza_models
+python download_stanza_models.py --model-dir /path/to/stanza_models
 ```
+
+`analyze_stanza.py --download-model` 仍然可用，但它现在委托根目录
+`download_stanza_models.py` 的共享实现，不再维护第二套下载逻辑。
 
 `resources.json` 是整个模型目录共享的多语言索引。默认下载只在索引缺失时自动补下载；
 索引已存在时直接复用，**不会自动更新或修复**。若 Stanza 升级后索引与模型版本不匹配，

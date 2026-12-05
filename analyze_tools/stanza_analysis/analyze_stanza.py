@@ -279,33 +279,20 @@ def download_model(
     *,
     refresh_resources: bool = False,
 ) -> str:
-    try:
-        import stanza
-    except ImportError as exc:  # pragma: no cover
-        raise RuntimeError(
-            "未安装 stanza；请先在项目环境中执行 "
-            "`uv sync --locked --extra llm` 或 `pip install stanza`"
-        ) from exc
+    """委托根目录共享下载实现，避免维护第二套 stanza.download 逻辑。"""
+    if str(ROOT_DIR) not in sys.path:
+        sys.path.insert(0, str(ROOT_DIR))
+    from syntax_backend.model_downloads import ensure_stanza_models
 
-    # download_json=False：resources.json 已存在时不再重复拉取（Stanza 的
-    # request_file 对无 md5 的 resources.json 每次都会重下）。文件缺失时
-    # stanza.download 仍会自动补下载，行为不变。显式刷新时传递 True，先更新
-    # 整个模型目录共享的索引，再下载/校验当前语言的模型。
     effective_dir = Path(model_dir or _default_model_dir()).expanduser()
-    kwargs: dict = {
-        "lang": lang,
-        "processors": ",".join(PROCESSORS),
-        "download_json": refresh_resources,
-        "model_dir": str(effective_dir),
-    }
-    try:
-        stanza.download(**kwargs)
-    except Exception as exc:
-        raise RuntimeError(
-            f"下载 Stanza 模型失败：{type(exc).__name__}: {exc}\n"
-            "若无法访问 huggingface.co，可先设置 HF_ENDPOINT=https://hf-mirror.com 后重试。"
-        ) from exc
-    return str(effective_dir)
+    directory = ensure_stanza_models(
+        lang=lang,
+        model_dir=effective_dir,
+        package="default",
+        refresh_resources=refresh_resources,
+        processors=PROCESSORS,
+    )
+    return str(directory)
 
 
 def _write_text_report(

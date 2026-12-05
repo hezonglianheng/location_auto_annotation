@@ -108,6 +108,6 @@ python -m extract --help
 ## 注意事项
 
 - **独立入口可能重写同名输出**，不会像 `replace`、`annotate` 那样要求 `--overwrite`；正式运行前请确认输出路径。
-- LTP 模型和 HowNet 词典需本地准备；`--no-llm-screen` 不能绕过这些依赖。
+- Stanza / spaCy 模型会在首次真正需要时自动下载到 `stanza_models/` / `spacy_models/`；也可预先运行根目录的 `download_stanza_models.py`、`download_spacy_models.py`。LTP 模型和 HowNet 词典仍需本地准备；`--no-llm-screen` 不能绕过这些依赖。
 - 调整分词模型或后缀切分配置可能改变 token 下标，相关语料应重新提取，不要混用新旧词位。
 - 检查结果可交给 [extract 离线分析工具](../analyze_tools/extract/README.md)；原句进入 [replace](../replace/README.md) 后，缺少完整判定的目标词还会补筛。

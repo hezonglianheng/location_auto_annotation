@@ -100,11 +100,24 @@ def build_parser() -> argparse.ArgumentParser:
         f"默认 {config.SENTENCE_DEDUP_WINDOW}，约 20–30MiB；窗口越大去重越彻底、内存越高",
     )
     parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="只读取输入文件的前 X 条记录（按 JSONL 行计，多个输入文件合计）；"
+        "0 或负数表示不限制，默认读取全部",
+    )
+    parser.add_argument(
         "--nlp-backend", choices=("stanza", "spacy", "ltp"), default=None,
         help="句法后端；默认取 config.NLP_BACKEND（stanza）。旧 LTP/SDP 规则需显式 ltp",
     )
     parser.add_argument("--nlp-device", default=None, help="后端设备，如 cpu / cuda:0")
-    parser.add_argument("--split-config", default=None, help="分词修正 JSON5 配置路径")
+    parser.add_argument(
+        "--split-config",
+        default=None,
+        help="分词修正 JSON5 配置路径；覆盖本次运行的所有语料类型（含趋向动词）。"
+        "默认按类型读取各自目录下的 split_rules.json5，文件缺失时跳过切分；"
+        "显式传入的路径不存在则报错；仅 stanza/spacy 链路读取，旧 ltp 链路忽略",
+    )
     parser.add_argument("--input-max-chars", type=int, default=None, help="预分块字符上限，默认 5000")
     parser.add_argument("--spacy-model", default=None, help="spaCy 模型名，默认 zh_core_web_sm")
     parser.add_argument("--spacy-model-dir", default=None, help="spaCy 模型目录，默认 config.SPACY_MODEL_DIR")
@@ -149,6 +162,7 @@ def main(argv=None):
         extract_workers=args.extract_workers,
         filter_workers=args.filter_workers,
         sentence_dedup_window=args.sentence_dedup_window,
+        record_limit=args.limit,
         **extra,
     )
 

@@ -465,17 +465,6 @@ STANZA_MODEL_DIR = os.environ.get("STANZA_MODEL_DIR") or str(
 都以本变量为默认模型目录；也可用 STANZA_MODEL_DIR 环境变量覆盖。该目录已在
 .gitignore 中忽略，不随仓库提交。"""
 
-# ---- HanLP 句法分析（analyze_tools/hanlp_analysis）----
-HANLP_MODEL_DIR = os.environ.get("HANLP_MODEL_DIR") or str(
-    _PROJECT_ROOT / "hanlp_models"
-)
-"""HanLP 模型的缓存根目录，默认项目根目录下的 hanlp_models/。
-
-根目录 `download_hanlp_models.py` 会把该目录写入 HANLP_HOME；分析工具的
-`--download-model` 委托该脚本，常规分析也以它为模型根目录。也可用 HANLP_MODEL_DIR
-环境变量覆盖。该目录已在 .gitignore 中忽略，不随仓库提交；不同语言的模型会缓存在
-其下的 `mtl/<模型名>/`。"""
-
 LTP_DEVICE = "cpu"
 """LTP 推理设备：cpu / gpu / gpu:N / cuda / cuda:N / auto。默认 cpu。
 
@@ -542,8 +531,36 @@ SPACY_MODEL_DIR = os.environ.get("SPACY_MODEL_DIR") or str(
 `download_spacy_models.py` 会把官方 wheel 中的模型数据解压到
 `spacy_models/<模型名>/`。extract 使用 spaCy 后端时首次需要模型会自动下载；
 也可用 SPACY_MODEL_DIR 环境变量覆盖。该目录已在 .gitignore 中忽略。"""
-TOKEN_SPLIT_CONFIG = "config_files/tokenization/locative_splits.json5"
-"""分词修正/保护词配置。"""
+TOKEN_SPLIT_CONFIG = "config_files/localization/split_rules.json5"
+"""方位词分词修正/保护词配置的默认路径（兼容别名；业务代码请用 token_split_config_path）。
+
+该常量只保留方位词的兼容别名；各语料类型实际使用的默认路径由
+``token_split_config_path`` 解析。"""
+
+TOKEN_SPLIT_CONFIG_FILENAME = "split_rules.json5"
+"""各语料类型配置目录下的分词修正文件名；某类型目录没有这张表时跳过切分。"""
+
+
+def token_split_config_path(corpus_type: str | None = None) -> str | None:
+    """返回该语料类型默认的分词修正表候选路径
+
+    类型解析复用 corpus_metadata（中文名、localization/location/loc 等别名统一规范化），
+    避免这里再维护一份别名表。方位词与趋向动词都返回各自配置目录下的
+    ``split_rules.json5``；返回路径只作候选，调用方必须按「文件不存在即跳过」处理。
+    目前只有方位词的配置目录实际放了这张表，趋向动词缺失时仍按空配置运行。
+
+    Args:
+        corpus_type (str | None): 语料类型（中文名或别名）；None 按默认类型（方位词）
+
+    Returns:
+        str | None: 该类型的默认表候选路径；未知类型由 normalize_corpus_type 报错
+    """
+    from corpus_metadata import CORPUS_TYPE_DIRS, normalize_corpus_type
+
+    kind = normalize_corpus_type(corpus_type)
+    return f"config_files/{CORPUS_TYPE_DIRS[kind]}/{TOKEN_SPLIT_CONFIG_FILENAME}"
+
+
 HOWNET_WORD_CACHE_MAX_SIZE = 10000
 """HowNet 词级缓存上限。"""
 HOWNET_ANCESTOR_CACHE_MAX_SIZE = 10000

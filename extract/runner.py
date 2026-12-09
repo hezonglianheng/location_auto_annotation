@@ -13,6 +13,7 @@ import jsonlines
 import config
 from extract.dependency_rules import DependencyRuleEngine
 from extract.localization_grounding import HowNetUnavailable, PhysicalGate
+from extract.record_limit import RecordBudget, iter_with_budget
 from extract.rejection_report import (
     JsonlTempWriter,
     RejectedEvent,
@@ -21,7 +22,13 @@ from extract.rejection_report import (
     new_run_id,
     plan_extract_artifacts,
 )
-from extract.rule_config import RuleConfigError, RuleSet, SplitConfig, load_rule_set, load_split_config
+from extract.rule_config import (
+    RuleConfigError,
+    RuleSet,
+    SplitConfig,
+    load_rule_set,
+    load_split_config_for,
+)
 from extract.spatial_selection import select_for_anchor
 from file_paths import collect_jsonl_inputs
 from syntax_backend.cache import SyntaxService
@@ -38,7 +45,6 @@ def _settings_from_config(overrides: dict[str, Any] | None = None) -> BackendSet
         "model_name": config.SPACY_MODEL,
         "spacy_model_dir": config.SPACY_MODEL_DIR,
         "package": config.STANZA_PACKAGE,
-        "split_config_path": config.TOKEN_SPLIT_CONFIG,
         "batch_size": config.NLP_BATCH_SIZE,
     }
     if overrides:
@@ -48,6 +54,59 @@ def _settings_from_config(overrides: dict[str, Any] | None = None) -> BackendSet
 
 def _has_new_rules(path: Path) -> bool:
     return path.name.endswith("dependency_rules.json5")
+
+
+def _kind_key(kind: str | None) -> str:
+    """把规则/命令行里的语料类型统一成配置目录名（localization/direction）。"""
+    from corpus_metadata import CORPUS_TYPE_DIRS, normalize_corpus_type
+
+    return CORPUS_TYPE_DIRS[normalize_corpus_type(kind)]
+
+
+def _validate_rule_kinds(rule_sets: list[RuleSet]) -> None:
+    """加载器不校验类型目录，执行入口在这里拒绝无法识别的规则目录。"""
+    for rule_set in rule_sets:
+        try:
+            _kind_key(rule_set.kind)
+        except ValueError as exc:
+            raise RuleConfigError(
+                f"规则 {rule_set.path} 的语料类型无法从所在目录识别："
+                f"{rule_set.kind!r}；请把规则放到 localization/ 或 direction/ 目录下"
+            ) from exc
+
+
+def _split_configs_by_kind(
+    rule_sets: list[RuleSet],
+    *,
+    split_cfgs: dict[str, SplitConfig] | None = None,
+    split_cfg: SplitConfig | None = None,
+) -> dict[str, SplitConfig]:
+    """确定每类语料实际使用的切分配置
+
+    优先级为「类型映射项 > 旧单对象回退 > 类型默认表」。显式映射项对两类语料都生效；
+    旧 ``split_cfg`` 单对象在混合运行时只覆盖 localization，避免旧调用把方位词切分规则
+    带进趋向动词。类型默认表缺失时返回空配置（见 load_split_config_for）。
+    """
+    kinds = list(dict.fromkeys(_kind_key(rule_set.kind) for rule_set in rule_sets))
+    explicit = {_kind_key(key): value for key, value in (split_cfgs or {}).items()}
+    result: dict[str, SplitConfig] = {}
+    for kind in kinds:
+        if kind in explicit:
+            result[kind] = explicit[kind]
+        elif split_cfg is not None:
+            if len(kinds) == 1 or kind == "localization":
+                result[kind] = split_cfg
+            else:
+                result[kind] = load_split_config_for(kind)
+        else:
+            result[kind] = load_split_config_for(kind)
+    return result
+
+
+def _service_split_hash(service) -> str | None:
+    """注入服务的实际切分配置 hash；没有该契约（测试桩）时返回 None"""
+    split_cfg = getattr(service, "split_cfg", None)
+    return getattr(split_cfg, "split_hash", None)
 
 
 def _family_names(rule_sets: list[RuleSet], paths: list[Path], kind: str | None) -> list[str]:
@@ -105,7 +164,7 @@ def _role_record(role, index_map: dict[int, int] | None = None) -> dict | None:
 
 
 def _candidate_record(candidate, index_map: dict[int, int] | None = None) -> dict:
-    event_optional = candidate.requirements.get("event") is False
+    event_optional = candidate.requirements.get("event", False) is False
     anchor_index = candidate.anchor.index
     if index_map is not None:
         anchor_index = index_map[anchor_index]
@@ -209,12 +268,15 @@ def run_extraction(
     *,
     settings: BackendSettings | None = None,
     split_cfg: SplitConfig | None = None,
+    split_cfgs: dict[str, SplitConfig] | None = None,
     service: SyntaxService | None = None,
+    services: dict[str, Any] | None = None,
     gates: dict[str, Any] | None = None,
     screeners: dict[str, Any] | None = None,
     kind: str | None = None,
     dedup_window: int | None = None,
     input_max_chars: int | None = None,
+    record_limit: int | None = None,
     length_lower: int | None = None,
     length_upper: int | None = None,
     stats: dict[str, Any] | None = None,
@@ -230,22 +292,85 @@ def run_extraction(
                 "若确实要跑旧链路，请显式使用 --nlp-backend ltp。"
             )
     rule_sets = [load_rule_set(path) for path in paths]
+    _validate_rule_kinds(rule_sets)
     families = _family_names(rule_sets, paths, kind)
 
     settings = settings or _settings_from_config()
-    split_cfg = split_cfg or load_split_config(config.TOKEN_SPLIT_CONFIG)
-    service = service or SyntaxService(settings, split_cfg)
+    split_by_kind = _split_configs_by_kind(
+        rule_sets, split_cfgs=split_cfgs, split_cfg=split_cfg
+    )
+
+    if services is not None:
+        injected = {_kind_key(key): value for key, value in services.items()}
+        missing = [kind for kind in split_by_kind if kind not in injected]
+        if missing:
+            raise ValueError(f"services 缺少语料类型 {missing} 的句法服务")
+        for kind, expected in split_by_kind.items():
+            actual = _service_split_hash(injected[kind])
+            if actual is None:
+                raise ValueError(
+                    f"services[{kind!r}] 必须通过 split_cfg 声明实际切分配置，"
+                    "否则无法确认注入服务与本次切分配置一致"
+                )
+            if actual != expected.split_hash:
+                raise ValueError(
+                    f"services[{kind!r}] 的切分配置与本次规则不一致："
+                    f"实际 {actual}，预期 {expected.split_hash}"
+                )
+        family_services = [injected[_kind_key(rule_set.kind)] for rule_set in rule_sets]
+        unique_services = list({id(item): item for item in family_services}.values())
+    elif service is not None:
+        # 旧调用形状：单类型（或所有类型恰好共用同一份切分配置）时继续复用注入的服务。
+        expected_hashes = {cfg.split_hash for cfg in split_by_kind.values()}
+        if len(expected_hashes) > 1:
+            raise ValueError(
+                "混合语料类型需要不同的分词修正配置；请用 services=... 分别注入每类服务，"
+                "不要把同一个 service 同时用于方位词与趋向动词"
+            )
+        actual = _service_split_hash(service)
+        if actual is not None and actual not in expected_hashes:
+            raise ValueError(
+                "注入 service 的切分配置与本次语料类型不一致："
+                f"实际 {actual}，预期 {next(iter(expected_hashes))}"
+            )
+        family_services = [service for _ in rule_sets]
+        unique_services = [service]
+    else:
+        # 同一份切分配置可共用一个服务；不同配置各自缓存。后端只建一份、按顺序复用。
+        unique_cfgs: dict[str, SplitConfig] = {}
+        for rule_set in rule_sets:
+            cfg = split_by_kind[_kind_key(rule_set.kind)]
+            unique_cfgs.setdefault(cfg.split_hash, cfg)
+        service_by_hash: dict[str, SyntaxService] = {}
+        shared_backend = None
+        for split_hash, cfg in unique_cfgs.items():
+            if shared_backend is None:
+                svc = SyntaxService(settings, cfg)
+                if len(unique_cfgs) > 1:
+                    shared_backend = svc.backend
+            else:
+                svc = SyntaxService(settings, cfg, backend=shared_backend)
+            service_by_hash[split_hash] = svc
+        family_services = [
+            service_by_hash[split_by_kind[_kind_key(rule_set.kind)].split_hash]
+            for rule_set in rule_sets
+        ]
+        unique_services = list(service_by_hash.values())
 
     artifact_plans = [plan_extract_artifacts(path) for path in output_paths]
     all_outputs = [item for plan in artifact_plans for item in plan]
     input_files = collect_jsonl_inputs(src_path, all_outputs)
     from file_paths import validate_output_paths
 
+    split_paths = sorted(
+        {cfg.path for cfg in split_by_kind.values() if cfg.path is not None},
+        key=str,
+    )
     validate_output_paths(
         list(input_files)
         + paths
         + [Path(p) for p in _referenced_inputs(rule_sets)]
-        + ([split_cfg.path] if split_cfg.path is not None else []),
+        + [Path(path) for path in split_paths],
         all_outputs,
     )
 
@@ -311,7 +436,7 @@ def run_extraction(
                 return
             from extract.sentence_split import sentence_allowed
 
-            units = service.backend.segment(blocks)
+            units = unique_services[0].backend.segment(blocks)
             allowed_units: list[TokenizedSentence] = []
             for unit in units:
                 allowed, length_reason = sentence_allowed(
@@ -334,8 +459,11 @@ def run_extraction(
                     )
                     continue
                 allowed_units.append(unit)
-            parsed_list = service.analyze_units(allowed_units)
-            for unit, parsed in zip(allowed_units, parsed_list):
+            parsed_by_service: dict[int, list] = {}
+            if allowed_units:
+                for svc in unique_services:
+                    parsed_by_service[id(svc)] = svc.analyze_units(allowed_units)
+            for unit_index, unit in enumerate(allowed_units):
                 if window > 0:
                     if unit.text in dedup:
                         stats["duplicate_sentences"] += 1
@@ -348,6 +476,7 @@ def run_extraction(
                 for family_index, (rule_set, engine, family) in enumerate(
                     zip(rule_sets, engines, families)
                 ):
+                    parsed = parsed_by_service[id(family_services[family_index])][unit_index]
                     try:
                         doc = to_spacy_doc(parsed, engine.vocab)
                         anchors = engine.find_anchors(doc)
@@ -436,9 +565,14 @@ def run_extraction(
                         main_writers[family_index].write(row)
                         stats["written_sentences"] += 1
 
+        record_budget = RecordBudget(record_limit)
         for input_file in input_files:
+            if record_budget.exhausted:
+                break
             with jsonlines.open(input_file) as reader:
-                for line_no, obj in enumerate(reader, start=1):
+                for line_no, obj in enumerate(
+                    iter_with_budget(reader, record_budget), start=1
+                ):
                     content = obj.get("content", "") if isinstance(obj, dict) else ""
                     from syntax_backend.types import SourceRef
 
@@ -471,15 +605,17 @@ def run_extraction(
             main_writer.publish()
             rejected_writer.publish()
 
-        for index, (plan, main_writer, rejected_writer, manifest_writer) in enumerate(
-            zip(artifact_plans, main_writers, rejected_writers, manifest_writers)
+        for index, (plan, main_writer, rejected_writer, manifest_writer, rule_set) in enumerate(
+            zip(artifact_plans, main_writers, rejected_writers, manifest_writers, rule_sets)
         ):
+            family_split = split_by_kind[_kind_key(rule_set.kind)]
+            family_service = family_services[index]
             manifest = {
                 "run_id": run_id,
                 "schema_version": config.EXTRACT_SCHEMA_VERSION,
                 "backend": settings.backend,
                 "settings": settings.fingerprint_payload(),
-                "analysis_signature": service.namespace,
+                "analysis_signature": getattr(family_service, "namespace", None),
                 "family": families[index],
                 "rules": [
                     {
@@ -489,7 +625,8 @@ def run_extraction(
                     }
                     for path, rule_set in zip(paths, rule_sets)
                 ],
-                "split_hash": split_cfg.split_hash,
+                "split_hash": family_split.split_hash,
+                "split_config": str(family_split.path) if family_split.path is not None else None,
                 "stats": dict(stats),
                 "main": str(plan[0]),
                 "main_sha256": file_sha256(plan[0]),

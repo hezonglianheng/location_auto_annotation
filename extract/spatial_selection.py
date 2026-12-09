@@ -13,11 +13,6 @@ from extract.dependency_rules import DependencyRuleEngine
 from extract.localization_grounding import HowNetUnavailable
 from syntax_backend.types import Anchor, Candidate, SelectionResult
 
-_REQUIRED_ROLES = {
-    "localization": ("figure", "ground"),
-    "direction": ("figure",),
-}
-
 
 def _check_role(
     role: str,
@@ -106,23 +101,21 @@ def confirm_candidate(candidate: Candidate, gate: Any, kind: str) -> dict[str, A
         # 未知异常属于工程故障，不能当作普通语义不通过继续尝试。
         raise
 
-    required_ok = all(
-        result["ok"] is True
-        for result in checks.values()
-        if result.get("required") and result.get("reason") != "not_checked"
-    )
-    reasons = [
-        result["reason"]
-        for result in checks.values()
-        if result.get("required") and result.get("ok") is False
+    # 任一实际执行的 HowNet 检查失败都必须拒绝：optional 角色一旦存在，
+    # 其语义检查与 required 角色同样具有否决权。optional 缺失、event 的
+    # not_checked 结果为 None，不算失败。
+    failed = [
+        result for result in checks.values() if result.get("ok") is False
     ]
+    passed = not failed
+    reasons = [result["reason"] for result in failed]
     return {
         "candidate_id": candidate.candidate_id,
         "rule_id": candidate.rule_id,
         "variant_id": candidate.variant_id,
-        "status": "selected" if required_ok else "rejected",
-        "ok": required_ok,
-        "reason": "ok" if required_ok else (reasons[0] if reasons else "required_role_failed"),
+        "status": "selected" if passed else "rejected",
+        "ok": passed,
+        "reason": "ok" if passed else (reasons[0] if reasons else "role_check_failed"),
         "role_checks": checks,
     }
 

@@ -15,7 +15,8 @@ from typing import Any, Iterable, Sequence
 import json5
 
 import config
-from extract.vocab_paths import resolve_vocab_path
+from corpus_metadata import CORPUS_TYPE_DIRS, normalize_corpus_type
+from extract.vocab_paths import VocabDiscoveryError, discover_rule_vocab
 from syntax_backend.types import LexicalToken, TaggedSentence, TokenizedSentence
 
 ROLE_NAMES = ("figure", "ground", "event")
@@ -86,16 +87,11 @@ def _file_sha256(path: Path) -> str:
         return "missing"
 
 
-def _resolve_vocab(rule_path: Path, vocab_file: str) -> Path:
-    base_dir = rule_path.parent
+def _discover_vocab(rule_path: Path) -> Path:
     try:
-        return resolve_vocab_path(
-            vocab_file,
-            project_root=config._PROJECT_ROOT,
-            base_dir=base_dir,
-        )
-    except FileNotFoundError as exc:
-        raise RuleConfigError(f"规则 {rule_path} 引用的词表不存在：{vocab_file}") from exc
+        return discover_rule_vocab(rule_path)
+    except VocabDiscoveryError as exc:
+        raise RuleConfigError(str(exc)) from exc
 
 
 def _load_word_list(path: Path) -> tuple[str, ...]:
@@ -151,7 +147,6 @@ class AnchorSpec:
 
 @dataclass(frozen=True)
 class RuleSet:
-    schema_version: str
     kind: str
     anchors: AnchorSpec
     backends: dict[str, tuple[RuleSpec, ...]]
@@ -170,7 +165,6 @@ class RuleSet:
 
     def to_hash_payload(self) -> dict[str, Any]:
         return {
-            "schema_version": self.schema_version,
             "kind": self.kind,
             "anchors": {
                 "vocab_file": self.anchors.vocab_file,
@@ -212,17 +206,29 @@ def _validate_role(
     if name not in ROLE_NAMES:
         raise RuleConfigError(f"{where} 的角色名非法：{name!r}；只允许 {ROLE_NAMES}")
     role = _require_mapping(value, f"{where}.roles.{name}")
+    unknown = set(role) - {"node", "required", "span_mode", "allow_deps"}
+    if unknown:
+        raise RuleConfigError(
+            f"{where}.roles.{name} 含未知字段 {sorted(unknown)}；"
+            "只允许 node/required/span_mode/allow_deps"
+        )
     node = role.get("node")
     required = role.get("required", True)
     if not isinstance(required, bool):
         raise RuleConfigError(f"{where}.roles.{name}.required 必须是布尔值")
     if kind == "direction" and name == "figure" and not required:
         raise RuleConfigError(f"{where}.roles.figure 与 HowNet 必检政策冲突")
-    if kind == "localization" and name in {"figure", "ground"} and not required:
-        raise RuleConfigError(f"{where}.roles.{name} 与 HowNet 必检政策冲突")
+    if kind == "localization" and name == "figure" and not required:
+        raise RuleConfigError(f"{where}.roles.figure 与 HowNet 必检政策冲突")
     if node is None:
         if required:
-            raise RuleConfigError(f"{where}.roles.{name} 使用 null node 时必须 required=false")
+            raise RuleConfigError(
+                f"{where}.roles.{name} 使用 null node 时必须 required=false"
+            )
+        if "span_mode" in role or "allow_deps" in role:
+            raise RuleConfigError(
+                f"{where}.roles.{name} 使用 null node 时不能配置 span_mode/allow_deps"
+            )
         return RoleSpec(node=None, required=False)
     if not isinstance(node, str) or not node:
         raise RuleConfigError(f"{where}.roles.{name}.node 必须是非空字符串或 null")
@@ -248,27 +254,37 @@ def _validate_role(
     )
 
 
+def _derive_kind(rule_path: Path) -> str:
+    """从规则文件所在目录推导语料类型；未知目录原样返回，由执行入口拒绝。
+
+    配置不再用 ``kind`` 声明类型，也不再在加载阶段做枚举校验。已知目录或别名
+    （``localization`` / ``direction`` / ``loc`` 等）统一成配置目录名。
+    """
+    directory = rule_path.resolve().parent.name
+    if directory in CORPUS_TYPE_DIRS.values():
+        return directory
+    try:
+        return CORPUS_TYPE_DIRS[normalize_corpus_type(directory)]
+    except ValueError:
+        return directory
+
+
 def load_rule_set(path: str | Path) -> RuleSet:
     """读取并严格校验一份 ``dependency_rules.json5``。"""
     rule_path = Path(path)
     data = _require_mapping(_load_json5(rule_path), str(rule_path))
-    schema_version = data.get("schema_version")
-    if schema_version != config.EXTRACT_SCHEMA_VERSION:
-        raise RuleConfigError(
-            f"{rule_path} 的 schema_version 必须是 {config.EXTRACT_SCHEMA_VERSION!r}，"
-            f"实际是 {schema_version!r}"
-        )
-    kind = data.get("kind")
-    if kind not in {"localization", "direction"}:
-        raise RuleConfigError(f"{rule_path} 的 kind 必须是 localization/direction")
 
+    if "roles" in data:
+        raise RuleConfigError(
+            f"{rule_path} 不再支持顶层 roles；"
+            "请把 required 写回各 variant.roles 的角色对象"
+        )
+
+    kind = _derive_kind(rule_path)
     anchors_raw = _require_mapping(data.get("anchors"), f"{rule_path}.anchors")
-    vocab_file = anchors_raw.get("vocab_file")
-    if not isinstance(vocab_file, str) or not vocab_file:
-        raise RuleConfigError(f"{rule_path}.anchors.vocab_file 必须是非空字符串")
-    vocab_path = _resolve_vocab(rule_path, vocab_file)
+    vocab_path = _discover_vocab(rule_path)
     anchors = AnchorSpec(
-        vocab_file=vocab_file,
+        vocab_file=vocab_path.name,
         words=frozenset(_load_word_list(vocab_path)),
         upos=_str_list(anchors_raw.get("upos"), f"{rule_path}.anchors.upos"),
         xpos=_str_list(anchors_raw.get("xpos"), f"{rule_path}.anchors.xpos"),
@@ -353,9 +369,51 @@ def load_rule_set(path: str | Path) -> RuleSet:
                     )
                 if "figure" not in roles:
                     raise RuleConfigError(f"{where}.roles 必须声明 figure")
-                if kind == "localization" and "ground" not in roles:
+                # 可选性只由 roles.required 推导：被 required=false 引用的节点在匹配时
+                # 可以不出现。可选节点必须位于拓扑末端，否则删掉它会切断其他节点的连接。
+                role_node_required: dict[str, set[bool]] = {}
+                for spec in roles.values():
+                    if spec.node is not None:
+                        role_node_required.setdefault(spec.node, set()).add(spec.required)
+                context = f"{where}（rule={rule_id!r}, variant={variant_id!r}）"
+                conflicting = [
+                    node
+                    for node, values in role_node_required.items()
+                    if len(values) > 1
+                ]
+                if conflicting:
+                    node = conflicting[0]
                     raise RuleConfigError(
-                        f"{where}.roles 必须声明 ground；方位词的 figure/ground 都是 HowNet 必检项"
+                        f"{context} 的节点 {node!r} 被不同 required 值的角色同时引用；"
+                        "请统一该节点的 required，或改用不同节点"
+                    )
+                optional_nodes = [
+                    node
+                    for node in (item["RIGHT_ID"] for item in pattern)
+                    if role_node_required.get(node) == {False}
+                ]
+                if "anchor" in optional_nodes:
+                    raise RuleConfigError(
+                        f"{context} 的 anchor 不能作为可选节点（required=false）；"
+                        "请把引用 anchor 的角色 required 改为 true"
+                    )
+                for optional_node in optional_nodes:
+                    referenced_by = [
+                        item["RIGHT_ID"]
+                        for item in pattern
+                        if item.get("LEFT_ID") == optional_node
+                    ]
+                    if referenced_by:
+                        raise RuleConfigError(
+                            f"[optional_node_not_leaf] {context} 的可选节点 "
+                            f"{optional_node!r} 仍被其他节点作为 LEFT_ID 引用："
+                            f"referenced_by={referenced_by}；可选节点必须是叶节点。"
+                            "请把该角色 required 改为 true，或另建明确拓扑的 variant"
+                        )
+                if 2 ** len(optional_nodes) > 8:
+                    raise RuleConfigError(
+                        f"{context} 的可选节点组合数 {2 ** len(optional_nodes)} 超过上限 8；"
+                        "请减少 required=false 引用的节点数量"
                     )
                 variants.append(
                     VariantSpec(
@@ -369,7 +427,6 @@ def load_rule_set(path: str | Path) -> RuleSet:
         backends[backend] = tuple(rules)
 
     rule_set = RuleSet(
-        schema_version=schema_version,
         kind=kind,
         anchors=anchors,
         backends=backends,
@@ -379,7 +436,6 @@ def load_rule_set(path: str | Path) -> RuleSet:
     )
     payload = json.dumps(rule_set.to_hash_payload(), ensure_ascii=False, sort_keys=True)
     return RuleSet(
-        schema_version=rule_set.schema_version,
         kind=rule_set.kind,
         anchors=rule_set.anchors,
         backends=rule_set.backends,
@@ -539,6 +595,48 @@ def load_split_config(path: str | Path | None) -> SplitConfig:
         path=split_path,
         split_hash=split_hash,
     )
+
+
+def load_split_config_for(
+    corpus_type: str | None = None, path: str | Path | None = None
+) -> SplitConfig:
+    """按语料类型读取分词修正表；默认表缺失时返回空配置
+
+    与 :func:`load_split_config` 的分工：
+    - ``path`` 显式给出时严格加载（文件不存在/JSON5 损坏都报错），方位词与趋向动词
+      都可以使用；调用方显式指定时不再回退到默认表；
+    - ``path`` 未给出时读取该类型目录下的 ``split_rules.json5``。文件不存在时返回空配置
+      （忽略切分规则并继续执行），文件存在但损坏仍报错，避免把配置错误静默当成
+      「没有规则」。目前仓库只提供方位词的表，因此趋向动词默认仍是空配置。
+
+    Args:
+        corpus_type (str | None): 语料类型（中文名或 localization/loc 等别名）
+        path (str | Path | None): 显式表路径；None 表示按类型取默认表
+
+    Returns:
+        SplitConfig: 可交给 SyntaxService / SentenceTaskCache 的切分配置
+    """
+    if path is not None:
+        # 仍校验类型：未知类型不应借显式路径绕过类型约束。
+        normalize_corpus_type(corpus_type)
+        return load_split_config(path)
+
+    default = config.token_split_config_path(corpus_type)
+    if default is None:
+        return SplitConfig.empty()
+    candidate = Path(default)
+    if candidate.is_absolute():
+        resolved = candidate
+    else:
+        # 与 config._resolve_local_path 同口径：项目根优先，其次 cwd；但这里要把
+        # 「同名目录」当成配置错误，而不是静默当成缺表。
+        project_candidate = config._PROJECT_ROOT / candidate
+        resolved = project_candidate if project_candidate.exists() else Path.cwd() / candidate
+    if not resolved.exists():
+        return SplitConfig.empty()
+    if not resolved.is_file():
+        raise RuleConfigError(f"分词修正表路径不是文件：{resolved}")
+    return load_split_config(resolved)
 
 
 def referenced_inputs(path: str | Path) -> tuple[Path, ...]:

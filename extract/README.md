@@ -84,6 +84,7 @@ python -m extract --help
 | `--screen-workers`、`--screen-batch-size` | 请求并发数和每请求的判定项数 |
 | `--extract-workers`、`--filter-workers` | 切句线程数、规则筛选进程数，默认分别为 4、1 |
 | `--sentence-dedup-window` | 默认记住最近 200000 个初筛后唯一句的哈希；`0` 关闭 |
+| `--limit` | 只读取输入文件的前 X 条记录（按 JSONL 行计，多个输入文件合计）；`0` 或负数表示不限制 |
 | `--no-llm-screen` | 跳过 LLM 筛选，不跳过本地分析 |
 
 单套规则未指定 `-o` 时，输出为 `filtered_sentences.jsonl`；多套规则各写一个文件，`-o` 会作为文件名前缀。
@@ -96,10 +97,11 @@ python -m extract --help
 | [`entry_in_linux.py`](entry_in_linux.py)、[`entry_in_win.py`](entry_in_win.py) | 串联流式读取、规则筛选、组批与写出 |
 | [`sentence_split.py`](sentence_split.py) | 两个平台共用的切句与词表初筛 |
 | [`sentenceFilters.py`](sentenceFilters.py) | 规则树解析、匹配及命中解释 |
-| [`sentenceTable.py`](sentenceTable.py)、[`locative_split.py`](locative_split.py) | LTP 加载、分析缓存与方位词后缀切分 |
+| [`sentenceTable.py`](sentenceTable.py)、[`locative_split.py`](locative_split.py) | 分析缓存（按语料类型隔离切分）、旧 LTP 链路的方位词后缀切分 |
 | [`localization_grounding.py`](localization_grounding.py)、[`direction_grounding.py`](direction_grounding.py) | 空间角色整理与 HowNet 语义检查 |
 | [`sentence_screening.py`](sentence_screening.py) | 逐词 LLM 筛选、判定状态与请求组批 |
 | [`extraction_log.py`](extraction_log.py)、[`screening_metrics.py`](screening_metrics.py) | 提取漏斗统计与筛选指标 |
+| [`record_limit.py`](record_limit.py) | `--limit` 的跨文件记录额度 |
 | [`word_sampler.py`](word_sampler.py)、[`rescreen.py`](rescreen.py) | 按词抽样，以及对失败条目定点补筛 |
 | [`local_model_service.py`](local_model_service.py) | 本地推理服务的自动启停，详见[接入说明](../LOCAL_MODEL_SERVICE.md) |
 
@@ -109,5 +111,5 @@ python -m extract --help
 
 - **独立入口可能重写同名输出**，不会像 `replace`、`annotate` 那样要求 `--overwrite`；正式运行前请确认输出路径。
 - Stanza / spaCy 模型会在首次真正需要时自动下载到 `stanza_models/` / `spacy_models/`；也可预先运行根目录的 `download_stanza_models.py`、`download_spacy_models.py`。LTP 模型和 HowNet 词典仍需本地准备；`--no-llm-screen` 不能绕过这些依赖。
-- 调整分词模型或后缀切分配置可能改变 token 下标，相关语料应重新提取，不要混用新旧词位。
+- 调整分词模型或后缀切分配置可能改变 token 下标，相关语料应重新提取，不要混用新旧词位。新链路按语料类型读取各自配置目录下的 `split_rules.json5`（方位词 `config_files/localization/`、趋向动词 `config_files/direction/`）；某类目录没有这张表时静默跳过切分。显式 `--split-config` 会覆盖本次运行的所有类型，路径不存在仍报错；仅 stanza/spacy 链路读取，旧 `--nlp-backend ltp` 链路不读取。
 - 检查结果可交给 [extract 离线分析工具](../analyze_tools/extract/README.md)；原句进入 [replace](../replace/README.md) 后，缺少完整判定的目标词还会补筛。

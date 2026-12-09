@@ -14,7 +14,7 @@ import config
 from syntax_backend.types import BackendSettings
 
 
-def _default_settings() -> BackendSettings:
+def _default_settings(split_cfg=None) -> BackendSettings:
     return BackendSettings(
         backend=config.NLP_BACKEND,
         device=config.NLP_DEVICE,
@@ -23,7 +23,9 @@ def _default_settings() -> BackendSettings:
         model_name=config.SPACY_MODEL,
         spacy_model_dir=config.SPACY_MODEL_DIR,
         package=config.STANZA_PACKAGE,
-        split_config_path=config.TOKEN_SPLIT_CONFIG,
+        split_config_path=(
+            str(split_cfg.path) if split_cfg is not None and split_cfg.path is not None else None
+        ),
     )
 
 
@@ -38,10 +40,12 @@ class SentenceTaskCache:
         *,
         service: Any | None = None,
         legacy_ltp: bool | None = None,
+        corpus_type: str | None = None,
     ):
         self.max_size = max_size
         self._lock = threading.Lock()
         self._legacy = None
+        self.corpus_type = corpus_type
         if legacy_ltp is None:
             legacy_ltp = str(config.NLP_BACKEND).lower() == "ltp"
         if legacy_ltp:
@@ -49,25 +53,37 @@ class SentenceTaskCache:
 
             self._legacy = LegacyCache(max_size=max_size)
             return
-        if service is None:
-            from extract.rule_config import load_split_config
-            from syntax_backend.cache import SyntaxService
-
-            split_cfg = load_split_config(config.TOKEN_SPLIT_CONFIG)
-            service = SyntaxService(
-                _default_settings(), split_cfg, max_cache_size=max_size
-            )
         self._service = service
+
+    def _get_service(self):
+        """惰性建服务：导入模块时不读 split_rules.json5，只有真正分析时才按类型取表
+
+        这一点对标注/提取入口都重要：只跑某一类的进程不应该因为另一类的表缺失或损坏
+        而在 import 阶段失败。显式注入 service 时直接返回它。
+        """
+        if self._service is None:
+            with self._lock:
+                if self._service is None:
+                    from extract.rule_config import load_split_config_for
+                    from syntax_backend.cache import SyntaxService
+
+                    # 每类读取自己目录下的 split_rules.json5；缺失时返回空配置。
+                    split_cfg = load_split_config_for(self.corpus_type)
+                    self._service = SyntaxService(
+                        _default_settings(split_cfg), split_cfg, max_cache_size=self.max_size
+                    )
+        return self._service
 
     # ------------------------------------------------------------------
     # 旧接口
     # ------------------------------------------------------------------
 
     def _parsed(self, sentence: str):
-        parsed = self._service.get_cached(sentence)
+        service = self._get_service()
+        parsed = service.get_cached(sentence)
         if parsed is not None:
             return parsed
-        results = self._service.analyze_texts([sentence])
+        results = service.analyze_texts([sentence])
         if len(results) != 1:
             raise ValueError(
                 f"输入 {sentence!r} 被后端分成 {len(results)} 句；旧接口只接受单句"
@@ -100,7 +116,7 @@ class SentenceTaskCache:
     def get_cached(self, sentence: str, task: str):
         if self._legacy is not None:
             return self._legacy.get_cached(sentence, task)
-        parsed = self._service.get_cached(sentence)
+        parsed = self._get_service().get_cached(sentence)
         if parsed is None:
             return None
         return self._view(parsed, task)
@@ -108,9 +124,9 @@ class SentenceTaskCache:
     def has_base_tasks(self, sentence: str) -> bool:
         if self._legacy is not None:
             return self._legacy.has_base_tasks(sentence)
-        return self._service.get_cached(sentence) is not None
+        return self._get_service().get_cached(sentence) is not None
 
     def prefill(self, sentences: Iterable[str], chunk_size: int | None = None) -> int:
         if self._legacy is not None:
             return self._legacy.prefill(sentences, chunk_size=chunk_size)
-        return self._service.prefill(sentences)
+        return self._get_service().prefill(sentences)

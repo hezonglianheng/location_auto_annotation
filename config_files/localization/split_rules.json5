@@ -9,17 +9,21 @@
         // 示例（默认关闭）：
         // {"source": "地上", "to": ["地", "上"], "backends": ["stanza", "spacy"],
         //  "upos": ["NOUN"], "xpos": ["NN"]},
+        {"source": "地上", "to": ["地", "上"], "backends": ["stanza", "spacy"], "upos": ["NOUN"], },
+        {"source": "心里", "to": ["心", "里"], "backends": ["stanza", "spacy"], "upos": ["NOUN"], },
+        {"source": "树下", "to": ["树", "下"], "backends": ["stanza", "spacy"], "upos": ["NOUN"], },
+        {"source": "桌上", "to": ["桌", "上"], "backends": ["stanza", "spacy"], "upos": ["NOUN"], },
     ],
     "suffix_rules": [
         // 示例（默认关闭）：把名词末尾的方位词切开
-        // {"suffix": "上", "keep_prefix": true, "backends": ["stanza"],
-        //  "upos": ["NOUN"], "xpos": ["NN"]},
+        {"suffix": "上", "keep_prefix": true, "backends": ["stanza"], "upos": ["NOUN"], "xpos": ["NN"]},
+        {"suffix": "下", "keep_prefix": true, "backends": ["stanza"], "upos": ["NOUN"], "xpos": ["NN"]},
     ],
     // 整词保护：命中的 token 不参与任何拆分。
     "protected_words": [
         "东西", "海外", "意外", "左右",
         "国内", "体内", "室内", "室外",
-        "身上", "脸上", "心里", "嘴里", "手上", "脚下",
+        "身上", "脸上", "嘴里", "手上", "脚下",
         "乡下", "地下", "手下", "心中", "背后"
     ],
     // 后缀排除：这些单字后缀几乎总是构词成分，不参与后缀切分。

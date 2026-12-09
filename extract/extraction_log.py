@@ -99,6 +99,49 @@ def log_path(log_dir: str | Path | None = None, *, now: datetime | None = None) 
     return directory / f"extract-log-{moment.strftime('%Y%m%d-%H%M%S-%f')}.log"
 
 
+def _best_effort_print(message: str, *, file=None) -> None:
+    """提示输出是附属行为；输出流异常不能反过来掩盖原始配置错误。"""
+    try:
+        print(message, file=file)
+    except Exception:  # noqa: BLE001 —— 仅用于日志提示的 best-effort 输出
+        pass
+
+
+def write_config_error_log(
+    error: BaseException,
+    *,
+    filter_configs: Iterable[str],
+    log_dir: str | Path | None = None,
+    phase: str = "config_load",
+) -> Path | None:
+    """规则配置初始化失败时写一份带时间戳的错误日志；失败不抛异常。
+
+    Returns:
+        Path | None: 成功时返回日志路径，写失败时返回 None（只向 stderr 警告）。
+    """
+    try:
+        target = log_path(log_dir)
+        lines = [
+            "# 配置初始化失败",
+            "status=config_error",
+            f"phase={phase}",
+            f"筛选配置: {', '.join(str(item) for item in filter_configs) or '（无）'}",
+            f"异常类型: {type(error).__name__}",
+            f"异常信息: {error}",
+        ]
+        with atomic_write_text(target) as handle:
+            handle.write("\n".join(lines) + "\n")
+    except Exception as exc:  # noqa: BLE001 —— 日志是附属产物，不能掩盖原始配置错误
+        _best_effort_print(
+            f"[配置日志] 写入 {log_dir or DEFAULT_LOG_DIR} 下的日志失败：{exc!r}；"
+            "配置错误仍会原样抛出",
+            file=sys.stderr,
+        )
+        return None
+    _best_effort_print(f"[配置日志] 已写入 {target}")
+    return target
+
+
 def _iso(timestamp: float | None) -> str:
     if timestamp is None:
         return ""

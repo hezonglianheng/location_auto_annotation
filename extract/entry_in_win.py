@@ -17,6 +17,7 @@ from extract import localization_grounding
 from extract import sentenceFilters
 from extract import sentence_split
 from extract import sentence_screening
+from extract.record_limit import RecordBudget, iter_with_budget
 import file_paths
 from file_paths import atomic_write_text
 from pipeline_utils import ROW_ID_FIELD, prefetch_batches, prefetch_iter, row_key, tag_rows
@@ -213,6 +214,7 @@ def iter_jsonl_file_sentences(
 	*,
 	workers: int | None = None,
 	stats: dict[str, Any] | None = None,
+	record_budget: RecordBudget | None = None,
 ):
 	"""逐条读入、逐条切分并产出句子
 
@@ -225,16 +227,17 @@ def iter_jsonl_file_sentences(
 	configured = int(config.EXTRACT_WORKERS if workers is None else workers)
 	workers = max(1, configured if configured > 0 else min(8, os.cpu_count() or 1))
 	with jsonlines.open(input_file) as reader:
+		articles = reader if record_budget is None else iter_with_budget(reader, record_budget)
 		if workers == 1:
 			sentence_iter = (
 				sentence
-				for obj in reader
+				for obj in articles
 				for sentence in _sentences_after_vocab(
 					get_sentences_list(obj.get("content", ""), None), vocabs, stats
 				)
 			)
 		else:
-			sentence_iter = _iter_article_sentences(reader, vocabs, workers, stats)
+			sentence_iter = _iter_article_sentences(articles, vocabs, workers, stats)
 		for sentence in sentence_iter:
 			extracted_count += 1
 			yield {"sentence": sentence, "source_file": input_file}
@@ -249,6 +252,7 @@ def iter_path_sentences(
 	workers: int | None = None,
 	stats: dict[str, Any] | None = None,
 	dedup_window: int | None = None,
+	record_limit: int | None = None,
 ):
 	"""目录（或单文件）下的 jsonl 逐文件流式产出句子
 
@@ -256,13 +260,19 @@ def iter_path_sentences(
 	路径检查和目录扫描必须在打开输出文件前完成，那条约束两入口一致，不该各写一遍。
 	这里只带本平台自己的切句方式进来；workers 透传给切句线程池。
 	dedup_window 是跨文件句子去重窗口；None 取 config.SENTENCE_DEDUP_WINDOW，0 关闭。
+	record_limit 是跨文件合计的记录上限；0/负数表示不限制。
 	"""
 	window = config.SENTENCE_DEDUP_WINDOW if dedup_window is None else int(dedup_window)
+	budget = RecordBudget(record_limit)
 	return file_paths.iter_path_sentences(
 		src_path,
 		# index 是文件在清单里的序号：Windows 入口不写"第几个文件"，忽略它
-		lambda file, index: iter_jsonl_file_sentences(
-			str(file), vocabs=vocabs, workers=workers, stats=stats
+		lambda file, index: (
+			()
+			if budget.exhausted
+			else iter_jsonl_file_sentences(
+				str(file), vocabs=vocabs, workers=workers, stats=stats, record_budget=budget
+			)
 		),
 		output_paths=output_paths,
 		dedup_window=window,
@@ -538,6 +548,7 @@ def run_windows_entry(
 	filter_workers: int | None = None,
 	screen_kind: str | None = None,
 	sentence_dedup_window: int | None = None,
+	record_limit: int | None = None,
 ):
 	print("[运行模式] Windows: 流式处理（分批读取、筛选、落盘）")
 	filter_config_paths = _as_list(filter_config_paths)
@@ -555,6 +566,7 @@ def run_windows_entry(
 		workers=extract_workers,
 		stats=stats,
 		dedup_window=sentence_dedup_window,
+		record_limit=record_limit,
 	)
 	# 抽取放到后台线程、与筛选重叠；队列有界（见 pipeline_utils.prefetch_iter）
 	sentences = prefetch_iter(sentences, config.EXTRACT_PREFETCH_ITEMS)

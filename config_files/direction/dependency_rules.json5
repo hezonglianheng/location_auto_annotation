@@ -1,8 +1,6 @@
 {
-    "schema_version": "2.0",
-    "kind": "direction",
     "anchors": {
-        "vocab_file": "config_files/direction/direction_vocab.json5",
+        // 锚点词表自动读取本文件同目录下唯一的 *_vocab.json5。
         "upos": ["VERB"]
     },
     "backends": {
@@ -37,9 +35,9 @@
                                 }
                             ],
                             "roles": {
-                                "figure": {"node": "figure"},
-                                "ground": {"node": "ground"},
-                                "event": {"node": "event"}
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
+                                "event": {"node": "event", "required": true}
                             }
                         }
                     ]
@@ -66,8 +64,8 @@
                                 }
                             ],
                             "roles": {
-                                "figure": {"node": "figure"},
-                                "ground": {"node": "ground"},
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
                                 "event": {"node": null, "required": false}
                             }
                         }
@@ -98,8 +96,8 @@
                                 }
                             ],
                             "roles": {
-                                "figure": {"node": "figure"},
-                                "ground": {"node": "ground"},
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
                                 "event": {"node": null, "required": false}
                             }
                         }

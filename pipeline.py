@@ -16,7 +16,7 @@ from annotate.cli_constants import FORMAL_GRAPHS
 from annotate.material_paths import annotation_material_paths
 from annotate.voting import model_output_paths, safe_model_stem
 from corpus_metadata import CORPUS_TYPE_DIRS, DEFAULT_CORPUS_TYPE, normalize_corpus_type
-from extract.vocab_paths import resolve_vocab_path
+from extract.vocab_paths import VocabDiscoveryError, discover_rule_vocab, resolve_vocab_path
 from filter_funcs import LIMIT_MODES
 
 
@@ -728,6 +728,13 @@ def build_commands(args) -> list[tuple[str, list[str]]]:
         if not filter_config.is_file():
             raise ValueError(f"找不到提取规则文件：{filter_config}")
         inputs.append(filter_config)
+        try:
+            rule_vocab = discover_rule_vocab(filter_config).resolve()
+        except VocabDiscoveryError:
+            # 规则本身由 extract 负责严格校验；预检只在能确定实际词表时把它纳入只读输入。
+            pass
+        else:
+            inputs.append(rule_vocab)
     else:
         first_input = extracted if start == 1 else pairs
         if not first_input.is_file():

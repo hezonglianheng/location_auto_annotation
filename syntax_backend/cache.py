@@ -100,8 +100,12 @@ class SyntaxService:
         with self._lock:
             unique: list[TokenizedSentence] = []
             by_text: dict[str, TokenizedSentence] = {}
+            # 本批开始时命中的结果必须随本批一起返回：之后写入新结果可能把它们
+            # 从有界缓存中淘汰，返回阶段不能假设它们仍在 self._cache 里。
+            hits: dict[str, ParsedSentence] = {}
             for unit in units:
                 if unit.text in self._cache:
+                    hits[unit.text] = self._cache[unit.text]
                     continue
                 if unit.text not in by_text:
                     by_text[unit.text] = unit
@@ -141,6 +145,8 @@ class SyntaxService:
                     cached = self._cache.get(unit.text)
                     if cached is not None:
                         self._touch(unit.text)
+                if cached is None:
+                    cached = hits.get(unit.text)
                 if cached is None:
                     raise RuntimeError(f"分析缓存缺失：{unit.text!r}")
                 result.append(cached)

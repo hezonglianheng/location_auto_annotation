@@ -98,16 +98,6 @@ h11==0.16.0
     # via
     #   httpcore
     #   httpcore2
-hanlp==2.1.5
-    # via direction-verb-extraction
-hanlp-common==0.0.23
-    # via
-    #   hanlp
-    #   hanlp-trie
-hanlp-downloader==0.0.25
-    # via hanlp
-hanlp-trie==0.0.5
-    # via hanlp
 hf-xet==1.6.0 ; platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64'
     # via huggingface-hub
 httpcore==1.0.9
@@ -246,6 +236,7 @@ numpy==2.4.6
     #   contourpy
     #   matplotlib
     #   spacy
+    #   spacy-pkuseg
     #   stanza
     #   thinc
     #   transformers
@@ -276,8 +267,6 @@ nvidia-cusparse-cu12==12.5.8.93 ; platform_machine == 'x86_64' and sys_platform 
     #   torch
 nvidia-cusparselt-cu12==0.7.1 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via torch
-nvidia-ml-py==13.610.43
-    # via hanlp
 nvidia-nccl-cu12==2.27.5 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via torch
 nvidia-nvjitlink-cu12==12.8.93 ; platform_machine == 'x86_64' and sys_platform == 'linux'
@@ -315,8 +304,6 @@ packaging==26.3
     #   thinc
     #   transformers
     #   weasel
-phrasetree==0.0.9
-    # via hanlp-common
 pillow==12.3.0
     # via matplotlib
 platformdirs==4.11.12
@@ -372,7 +359,6 @@ requests==2.34.2
     #   direction-verb-extraction
     #   google-auth
     #   google-genai
-    #   hanlp-downloader
     #   huggingface-hub
     #   langsmith
     #   openhownet
@@ -387,8 +373,6 @@ rich==15.0.0
     # via typer
 safetensors==0.8.0
     # via transformers
-sentencepiece==0.2.2
-    # via hanlp
 setuptools==84.0.0
     # via
     #   openhownet
@@ -419,6 +403,7 @@ spacy-pkuseg==1.0.1
 srsly==2.5.3
     # via
     #   spacy
+    #   spacy-pkuseg
     #   thinc
     #   weasel
 stanza==1.14.0
@@ -430,21 +415,16 @@ tenacity==9.1.4
     #   google-genai
     #   langchain-core
 termcolor==3.3.0
-    # via
-    #   hanlp
-    #   udapi
+    # via udapi
 thinc==8.3.13
     # via spacy
 tiktoken==0.14.0
     # via langchain-openai
 tokenizers==0.22.2
     # via transformers
-toposort==1.5
-    # via hanlp
 torch==2.10.0
     # via
     #   direction-verb-extraction
-    #   hanlp
     #   ltp-core
     #   stanza
 tqdm==4.70.1
@@ -458,7 +438,6 @@ tqdm==4.70.1
 transformers==4.57.6
     # via
     #   direction-verb-extraction
-    #   hanlp
     #   ltp-core
 triton==3.6.0 ; platform_machine == 'x86_64' and sys_platform == 'linux'
     # via torch

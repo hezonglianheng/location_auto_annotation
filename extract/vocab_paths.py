@@ -9,6 +9,42 @@
 
 from pathlib import Path
 
+RULE_VOCAB_GLOB = "*_vocab.json5"
+
+
+class VocabDiscoveryError(ValueError):
+    """规则配置同目录词表缺失或有歧义。"""
+
+
+def discover_rule_vocab(rule_path: str | Path) -> Path:
+    """返回规则文件同目录下唯一的 ``*_vocab.json5`` 词表
+
+    只扫描规则文件的直接父目录，不递归、不回退项目根或当前工作目录。必须恰好
+    一个候选：零个说明词表没放对位置，多个则无法判断该用哪一份，二者都直接报错。
+    """
+    rule = Path(rule_path)
+    base_dir = rule.parent
+    try:
+        candidates = sorted(
+            path
+            for path in base_dir.glob(RULE_VOCAB_GLOB)
+            if path.is_file()
+        )
+    except OSError as exc:
+        raise VocabDiscoveryError(
+            f"无法扫描规则 {rule} 所在目录的词表：{base_dir}（{exc}）"
+        ) from exc
+    if not candidates:
+        raise VocabDiscoveryError(
+            f"规则 {rule} 所在目录没有 {RULE_VOCAB_GLOB} 词表：{base_dir}"
+        )
+    if len(candidates) > 1:
+        names = [path.name for path in candidates]
+        raise VocabDiscoveryError(
+            f"规则 {rule} 所在目录有多个 {RULE_VOCAB_GLOB} 词表：{names}；必须恰好一个"
+        )
+    return candidates[0]
+
 
 def vocab_path_candidates(
     path: str | Path, *, project_root: str | Path, base_dir: str | Path | None = None

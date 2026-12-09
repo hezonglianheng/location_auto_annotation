@@ -545,7 +545,14 @@ def _print_agent_stats(stats: dict[str, dict]) -> None:
     print("      逐条失败原因见各记录的 status_reason；若全部是同一条 403/超时，先查模型可达性再重跑")
 
 
-def _prefill(records: list[dict], agents, spec: sg.GraphSpec, *, batch: bool = True) -> None:
+def _prefill(
+    records: list[dict],
+    agents,
+    spec: sg.GraphSpec,
+    *,
+    batch: bool = True,
+    corpus_type: str | None = None,
+) -> None:
     """跑批前把整批句子一次性分析好，并把**渲染后的句法证据**存进运行级证据表
 
     与旧的「只预热 LRU」不同：prepare_syntax 每片推理完立刻渲染入表（见
@@ -563,7 +570,7 @@ def _prefill(records: list[dict], agents, spec: sg.GraphSpec, *, batch: bool = T
     if not sentences:
         return  # 正式 pair/synonym 标注没有句法输入，不能触发句法预填充
     chunk_size = config.LTP_BATCH_CHUNK if batch else 1
-    stat = st.prepare_syntax(sentences, chunk_size=chunk_size)
+    stat = st.prepare_syntax(sentences, chunk_size=chunk_size, corpus_type=corpus_type)
     mode = "批量" if batch else "逐句"
     print(
         f"LTP {mode}准备：本图需 {stat['sentences']} 句，实际送入模型 {stat['inferred']} 句"
@@ -572,7 +579,7 @@ def _prefill(records: list[dict], agents, spec: sg.GraphSpec, *, batch: bool = T
     if stat["failed"]:
         print(f"警告：{stat['failed']} 句的句法证据准备失败，消息里将省略这些句子的证据")
         # 失败原因留在证据表里（spatial_tools.syntax_error），不在这里逐句打印
-    missing = [s for s in sentences if s and not st.syntax_ready(s)]
+    missing = [s for s in sentences if s and not st.syntax_ready(s, corpus_type=corpus_type)]
     if missing:
         print(f"警告：{len(missing)} 句没有可用句法证据；worker 不会再补算 LTP（消息里省略该段）")
 
@@ -988,7 +995,13 @@ def _execute_run(
         if not args.no_llm:
             if prefill_ltp:
                 # 句法证据必须在 worker 前准备好；--batch-inference 只决定 LTP 批大小。
-                _prefill(records, agents, spec, batch=args.batch_inference)
+                _prefill(
+                    records,
+                    agents,
+                    spec,
+                    batch=args.batch_inference,
+                    corpus_type=corpus_type,
+                )
             if batch_session is None:
                 # 闸门的原句在这里一次判完（去重）。图已经建好——接线错在花钱之前就报出来，于是这份
                 # 去重账补写到 writer 上，与语料类型、配置表一并进汇总（见 ResultWriter.reality_prefill）
@@ -1401,7 +1414,13 @@ def _run_multi_model_impl(
     # 证据必须在模型线程开跑前准备好（消息侧只读 st.syntax_text）；--batch-inference
     # 只决定 LTP 一次前向的批大小，关闭时逐句准备（chunk_size=1）。
     if not args.no_llm:
-        _prefill(records, first_agents, spec, batch=args.batch_inference)
+        _prefill(
+            records,
+            first_agents,
+            spec,
+            batch=args.batch_inference,
+            corpus_type=corpus_type,
+        )
 
     started = time.time()
     results.clear()

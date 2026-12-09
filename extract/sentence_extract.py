@@ -12,6 +12,7 @@ if __name__ == "__main__":
     raise SystemExit(cli.main())
 
 import config
+from corpus_metadata import normalize_corpus_type
 from extract import extraction_log
 from extract import local_model_service
 from extract import sentenceFilters
@@ -138,10 +139,12 @@ def _run_new_backend(
     screen_batch_size: int | None,
     screen_kind: str | None,
     sentence_dedup_window: int | None,
+    record_limit: int | None,
     nlp_backend: str | None,
     nlp_device: str | None,
     split_config: str | None,
     input_max_chars: int | None,
+    log_dir: str | None,
     spacy_model: str | None,
     spacy_model_dir: str | None,
     stanza_model_dir: str | None,
@@ -151,11 +154,33 @@ def _run_new_backend(
     from dataclasses import replace
 
     from extract import runner
-    from extract.rule_config import RuleConfigError, load_rule_set
+    from extract.rule_config import (
+        RuleConfigError,
+        load_rule_set,
+        load_split_config,
+        load_split_config_for,
+    )
 
-    rule_sets = [load_rule_set(path) for path in filter_configs]
+    try:
+        rule_sets = [load_rule_set(path) for path in filter_configs]
+    except RuleConfigError as exc:
+        # 配置错误在加载阶段就写日志，便于定位；然后原样抛出，不静默降级。
+        extraction_log.write_config_error_log(
+            exc,
+            filter_configs=filter_configs,
+            log_dir=log_dir,
+            phase="config_load",
+        )
+        raise
     families: list[str] = []
     for rule_set, path in zip(rule_sets, filter_configs):
+        try:
+            normalize_corpus_type(rule_set.kind)
+        except ValueError as exc:
+            raise RuleConfigError(
+                f"规则 {path} 的语料类型无法从所在目录识别：{rule_set.kind!r}；"
+                "请把规则放到 localization/ 或 direction/ 目录下"
+            ) from exc
         families.append(rule_set.kind)
     if len(set(families)) != len(families):
         raise RuleConfigError(
@@ -196,20 +221,48 @@ def _run_new_backend(
             "language": stanza_lang,
         }
     )
-    split_path = split_config or config.TOKEN_SPLIT_CONFIG
-    split_cfg = runner.load_split_config(split_path)
+    # 分词修正表按语料类型取：每类读取自己目录下的 split_rules.json5，缺失时跳过切分。
+    # 显式 --split-config 覆盖本次运行的所有类型（与历史单文件用法一致）；混合两类且
+    # 需要不同规则时，请分别运行或改用默认表。显式路径不存在仍报错。
+    kinds = sorted({rule_set.kind for rule_set in rule_sets})
+    if split_config:
+        explicit = load_split_config(split_config)
+        split_cfgs = {kind: explicit for kind in kinds}
+        if len(kinds) > 1:
+            print(
+                "[分词配置] 显式 --split-config 同时作用于 "
+                + "、".join(kinds)
+                + "；如需不同切分规则请分两次运行"
+            )
+    else:
+        split_cfgs = {kind: load_split_config_for(kind) for kind in kinds}
+    for kind, cfg in split_cfgs.items():
+        # 默认表缺失时不做任何事（也不打印），保持“没有文件就跳过切分”的静默行为。
+        if cfg.path is not None:
+            print(f"[分词配置] {kind}: {cfg.path}")
     print(f"[句法后端] {settings.backend} / {settings.device}")
-    stats = runner.run_extraction(
-        src_path,
-        filter_configs,
-        [str(path) for path in output_paths],
-        vocabs,
-        settings=settings,
-        split_cfg=split_cfg,
-        screeners=screeners,
-        dedup_window=sentence_dedup_window,
-        input_max_chars=input_max_chars,
-    )
+    try:
+        stats = runner.run_extraction(
+            src_path,
+            filter_configs,
+            [str(path) for path in output_paths],
+            vocabs,
+            settings=settings,
+            split_cfgs=split_cfgs,
+            screeners=screeners,
+            dedup_window=sentence_dedup_window,
+            input_max_chars=input_max_chars,
+            record_limit=record_limit,
+        )
+    except RuleConfigError as exc:
+        # 规则在 runner 内构建引擎时才暴露的拓扑/编译错误也写日志，再原样抛出。
+        extraction_log.write_config_error_log(
+            exc,
+            filter_configs=filter_configs,
+            log_dir=log_dir,
+            phase="config_compile",
+        )
+        raise
     print(
         f"[提取漏斗] 句子 {stats.get('sentences', 0)}，锚点 {stats.get('anchors', 0)}，"
         f"选中 {stats.get('selected_anchors', 0)}，拒绝 {stats.get('rejected_anchors', 0)}，"
@@ -233,6 +286,7 @@ def main(
     extract_workers: int = config.EXTRACT_WORKERS,
     filter_workers: int = config.FILTER_WORKERS,
     sentence_dedup_window: int | None = None,
+    record_limit: int = 0,
     log_dir: str | None = None,
     nlp_backend: str | None = None,
     nlp_device: str | None = None,
@@ -261,6 +315,8 @@ def main(
         filter_workers (int): 规则筛选的进程数（0 = 自动，1 = 串行）
         sentence_dedup_window (int | None): 跨文件句子去重窗口；None 取
             config.SENTENCE_DEDUP_WINDOW，0 表示关闭
+        record_limit (int): 只读取输入文件的前 X 条记录（按 JSONL 行计，多个文件合计）；
+            0 或负数表示不限制
         log_dir (str | None): 筛选日志目录；None = 项目根下的 log/（不存在会自动创建）
         spacy_model_dir (str | None): spaCy 模型目录；None 取 config.SPACY_MODEL_DIR
     """
@@ -293,6 +349,13 @@ def main(
     if sentence_dedup_window < 0:
         raise ValueError("--sentence-dedup-window 不能为负数；0 表示关闭句子去重")
 
+    record_limit = int(record_limit or 0)
+    if record_limit > 0:
+        print(
+            f"[输入限制] 只处理输入前 {record_limit} 条记录"
+            "（按 JSONL 行计，多个输入文件合计）"
+        )
+
     backend = str(nlp_backend or config.NLP_BACKEND or "stanza").lower()
     if backend not in {"stanza", "spacy", "ltp"}:
         raise ValueError(f"未知 --nlp-backend {backend!r}；可选 stanza、spacy、ltp")
@@ -317,10 +380,12 @@ def main(
             screen_batch_size=screen_batch_size,
             screen_kind=screen_kind,
             sentence_dedup_window=sentence_dedup_window,
+            record_limit=record_limit,
             nlp_backend=backend,
             nlp_device=nlp_device,
             split_config=split_config,
             input_max_chars=input_max_chars,
+            log_dir=log_dir,
             spacy_model=spacy_model,
             spacy_model_dir=spacy_model_dir,
             stanza_model_dir=stanza_model_dir,
@@ -386,6 +451,7 @@ def main(
                 filter_workers=filter_workers,
                 screen_kind=screen_kind,
                 sentence_dedup_window=sentence_dedup_window,
+                record_limit=record_limit,
             )
         else:
             stats = run_linux_entry(
@@ -398,6 +464,7 @@ def main(
                 filter_workers=filter_workers,
                 screen_kind=screen_kind,
                 sentence_dedup_window=sentence_dedup_window,
+                record_limit=record_limit,
             )
 
         # 两个平台共用同一个成功出口：语料文件已原子替换后才写漏斗日志。

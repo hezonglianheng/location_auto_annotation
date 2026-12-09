@@ -33,7 +33,7 @@
                   产出：正式标注 JSONL（schema_version = "1.3"）+ CSV + Summary
    │
    ├──▶ 4. evaluate       以 annotate 结果为参考，对模型运行 0–4 五档同义一致性评测
-   └──▶ analyze_tools     离线导出 CSV、Stanza 句法分析、对比多轮运行差异（不调用 LLM）
+   └──▶ analyze_tools     离线导出 CSV、Stanza/spaCy 句法分析、对比多轮运行差异（不调用 LLM）
 ```
 
 ### 支持的两类研究对象
@@ -201,8 +201,8 @@ python pipeline.py --config path/to/your_pipeline.json5 --corpus-type localizati
 
 ## 离线分析与常用工具
 
-离线审查脚本**不调用 LLM、不修改输入文件**；`stanza_analysis` 会加载本地 Stanza
-句法模型并固定使用 CPU。更多参数见
+离线审查脚本**不调用 LLM、不修改输入文件**；`stanza_analysis` 与 `spacy_analysis`
+会分别加载本地 Stanza / spaCy 句法模型并固定使用 CPU。更多参数见
 [`analyze_tools/README.md`](analyze_tools/README.md)
 （下例中的 `run_a.jsonl`、`run_b.jsonl`、`old.jsonl` 均为用户自备的本地输入，
 `new.jsonl` / `new.csv` 为输出）：
@@ -230,6 +230,12 @@ python analyze_tools/stanza_analysis/analyze_stanza.py --download-model
 python analyze_tools/stanza_analysis/analyze_stanza.py --download-model --refresh-resources --lang zh-hans
 python analyze_tools/stanza_analysis/analyze_stanza.py --sentence "他从屋里走出来。"
 python analyze_tools/stanza_analysis/analyze_stanza.py --input-file sentences.txt
+
+# spaCy 句法分析：分词 / 词性 / lemma / 依存句法，输出文本、CSV 与 SVG；模型目录取 config.SPACY_MODEL_DIR（默认 spacy_models/），输出 analyze_results/spacy_analysis/
+python analyze_tools/spacy_analysis/analyze_spacy.py --sentence "他从屋里走出来。"
+python analyze_tools/spacy_analysis/analyze_spacy.py --input-file sentences.txt
+# --download-model 委托根目录 download_spacy_models.py 的共享实现
+python analyze_tools/spacy_analysis/analyze_spacy.py --download-model
 
 # 其他实用工具：按词分层抽样 / 补筛 extract 错误条目 / 仅迁移 ID 与重排 CSV（保留原 schema_version，不补齐缺失证据）/ 查看 agent 列表
 python -m extract.word_sampler --help
@@ -262,10 +268,10 @@ python -m annotate.spatial_agents --list
 ├── evaluate/                       # 独立评测：0–4 五档同义评测、导入与补跑
 │
 ├── config_files/
-│   ├── localization/               # 方位词词表、匹配/替换规则、特征/图式/判定表与示例
+│   ├── localization/               # 方位词词表、匹配/替换规则、分词修正表、特征/图式/判定表与示例
 │   └── direction/                  # 趋向动词词表、匹配规则及当前空骨架配置
 ├── system_prompt/                  # 各阶段提示词模板（维护索引见 system_prompt/README.md）
-├── analyze_tools/                  # extract / replace / annotate / evaluate 离线 CSV 导出与对比；stanza_analysis 句法分析（输出 grammar_analysis）
+├── analyze_tools/                  # extract / replace / annotate / evaluate 离线 CSV 导出与对比；stanza_analysis / spacy_analysis 句法分析
 └── LOCAL_MODEL_SERVICE.md          # extract / replace 本地推理服务自动启停说明
 ```
 
@@ -274,7 +280,7 @@ python -m annotate.spatial_agents --list
 ## 常见坑点与延伸文档
 
 1. **包入口与导入规范（旧脚本已删除）**：旧根目录转发脚本（`sentence_extract.py`、`sentence_replace.py`、`spatial_runner.py`、`all_in_one.py`、`word_sampler.py`、`migrate_result_ids.py` 等）已移除。请勿 `cd` 进子包目录运行或把子目录单独加入 `PYTHONPATH`；请统一在仓库根目录运行 `python -m extract`、`python -m replace`、`python -m annotate`、`python -m evaluate` 或 `python pipeline.py`，外部 Python 脚本应使用完整包路径导入（如 `from annotate import spatial_runner`）。
-2. **调整分词切分配置须整批重跑**：[`config.py`](config.py) 的 `LOCATIVE_SPLIT_ENABLED` 默认开启（`True`）。改变切分开关、后缀排除集或黑名单会引起 token 下标位移，旧数据不可增量续跑。
+2. **调整分词切分配置须整批重跑**：新链路按语料类型读取各自配置目录下的 `split_rules.json5`（方位词 `config_files/localization/`、趋向动词 `config_files/direction/`）；某类目录没有该文件时跳过切分并继续执行。显式 `--split-config` 会覆盖本次运行的所有类型，指向不存在的路径仍会报错；混合两类且需要不同规则时请分两次运行。改变切分规则会引起 token 下标位移，旧数据不可增量续跑。旧 `--nlp-backend ltp` 链路仍使用 [`config.py`](config.py) 的 `LOCATIVE_SPLIT_*` 常量，与本表相互独立。
 3. **两类语料的 HowNet 语义边界**：规则与词表严格面向**汉语**。虽 [`config_files/localization/reality.txt`](config_files/localization/reality.txt) 包含物理/心理/信息空间判据，但前置 HowNet grounding 会过滤不满足义原树的句子：`localization` 检查目标物与参照物（见 `extract/localization_grounding.py`），`direction` 仅检查目标物是否为 `physical|物质` 子树、不筛选动词与参照物（见 `extract/direction_grounding.py`）。
 4. **提示词、Batch 续跑与本地服务范围**：
    - `annotate` 提示词按链路存放在 [`system_prompt/annotate/`](system_prompt/annotate/) 下的 `pair/`、`synonym/`、`all_in_one/` 及共享片段 `annotate_shared_feature_*.txt`；[`system_prompt/evaluate/`](system_prompt/evaluate/) 为历史留存模板，当前 `evaluate` 统一复用 `annotate` 提示词与查表资源。
@@ -282,6 +288,7 @@ python -m annotate.spatial_agents --list
    - `local_service` 自动启停仅挂在 `extract`、`replace` 与 `extract.rescreen`，在 `annotate`/`evaluate` 中使用本地模型前请自行启动服务。
 
 **延伸文档：**
+- 依存规则 `dependency_rules.json5` 字段与写法：[`config_files/dependency_rules.md`](config_files/dependency_rules.md)
 - 本地模型服务生命周期管理：[`LOCAL_MODEL_SERVICE.md`](LOCAL_MODEL_SERVICE.md)
 - 提示词模板索引与占位符规范：[`system_prompt/README.md`](system_prompt/README.md)
-- 离线导出、对比与 Stanza 句法分析手册：[`analyze_tools/README.md`](analyze_tools/README.md)
+- 离线导出、对比与 Stanza / spaCy 句法分析手册：[`analyze_tools/README.md`](analyze_tools/README.md)

@@ -149,10 +149,9 @@ def _run_new_backend(
     spacy_model_dir: str | None,
     stanza_model_dir: str | None,
     stanza_lang: str | None,
+    language: str | None = None,
 ):
     """新链路：外部依赖规则 + Stanza/spaCy 后端。"""
-    from dataclasses import replace
-
     from extract import runner
     from extract.rule_config import (
         RuleConfigError,
@@ -211,15 +210,44 @@ def _run_new_backend(
         )
         screeners[family].warm()
 
+    # 语言：--language 优先（ISO 639-3/常用别名）；未给时从 --stanza-lang 兼容推断，
+    # 再回退到 config.DEFAULT_LANGUAGE（中文）。语言决定句法模型与词网包。
+    raw_language = language
+    if not raw_language and stanza_lang:
+        try:
+            raw_language = config.normalize_language(stanza_lang)
+        except ValueError:
+            raw_language = None
+    iso_language = config.normalize_language(
+        raw_language or config.DEFAULT_LANGUAGE
+    )
+    if language and stanza_lang:
+        try:
+            stanza_iso = config.normalize_language(stanza_lang)
+        except ValueError:
+            stanza_iso = None
+        if stanza_iso and stanza_iso != iso_language:
+            raise ValueError(
+                f"--language {language!r} 与 --stanza-lang {stanza_lang!r} 指向不同语言；"
+                "请只保留一个，或让二者一致"
+            )
+    profile = config.language_profile(iso_language)
+    backend_name = str(nlp_backend or config.NLP_BACKEND or "stanza").lower()
     settings = runner._settings_from_config(
         {
             "backend": nlp_backend,
             "device": nlp_device,
-            "model_name": spacy_model,
+            "model_name": spacy_model
+            or (profile.spacy_model if backend_name == "spacy" else None),
             "spacy_model_dir": spacy_model_dir,
             "model_dir": stanza_model_dir,
-            "language": stanza_lang,
+            "language": stanza_lang or profile.stanza_code,
+            "iso_language": iso_language,
         }
+    )
+    print(
+        f"[语言] {profile.label}（{profile.iso3}）："
+        f"Stanza {settings.language} / 词网 {profile.wn_lexicon}"
     )
     # 分词修正表按语料类型取：每类读取自己目录下的 split_rules.json5，缺失时跳过切分。
     # 显式 --split-config 覆盖本次运行的所有类型（与历史单文件用法一致）；混合两类且
@@ -296,6 +324,7 @@ def main(
     spacy_model_dir: str | None = None,
     stanza_model_dir: str | None = None,
     stanza_lang: str | None = None,
+    language: str | None = None,
 ):
     """提取语料中包含指定语言现象的句子
 
@@ -319,6 +348,8 @@ def main(
             0 或负数表示不限制
         log_dir (str | None): 筛选日志目录；None = 项目根下的 log/（不存在会自动创建）
         spacy_model_dir (str | None): spaCy 模型目录；None 取 config.SPACY_MODEL_DIR
+        language (str | None): 语料语言（ISO 639-3 或 zh/en/ja 等别名）；None 默认中文。
+            决定 Stanza/spaCy 模型与 OMW 词网包，三者自动按语言准备。
     """
     filter_configs = _normalize_paths(filter_config_path) or ([DEFAULT_FILTER_CONFIG] if DEFAULT_FILTER_CONFIG else [])
     vocab_configs = _normalize_paths(vocab_config_path)
@@ -361,6 +392,14 @@ def main(
         raise ValueError(f"未知 --nlp-backend {backend!r}；可选 stanza、spacy、ltp")
 
     if backend == "ltp":
+        # 旧 LTP 链路没有 lemma/UPOS，词表与规则也只面向中文；显式拒绝其他语言，
+        # 避免 --language 被静默忽略后用中文资源处理外文语料。
+        iso3 = config.normalize_language(language or config.DEFAULT_LANGUAGE)
+        if iso3 != "cmn":
+            raise ValueError(
+                "旧 --nlp-backend ltp 链路仅支持中文（cmn）；"
+                "其他语言请使用 --nlp-backend stanza 或 spacy"
+            )
         # 显式旧链路：让当前进程与 spawn 子进程都用旧缓存实现。
         import os
 
@@ -390,6 +429,7 @@ def main(
             spacy_model_dir=spacy_model_dir,
             stanza_model_dir=stanza_model_dir,
             stanza_lang=stanza_lang,
+            language=language,
         )
         return None
 

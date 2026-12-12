@@ -122,12 +122,38 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--spacy-model", default=None, help="spaCy 模型名，默认 zh_core_web_sm")
     parser.add_argument("--spacy-model-dir", default=None, help="spaCy 模型目录，默认 config.SPACY_MODEL_DIR")
     parser.add_argument("--stanza-model-dir", default=None, help="Stanza 模型目录")
-    parser.add_argument("--stanza-lang", default=None, help="Stanza 语言代码，默认 zh-hans")
+    parser.add_argument("--stanza-lang", default=None, help="Stanza 语言代码，默认按 --language 推断")
+    parser.add_argument(
+        "--language",
+        default=None,
+        help="语料语言：ISO 639-3（cmn/eng/jpn），也接受 zh/en/ja、zh-hans、中文名等别名；"
+        "省略时默认中文（cmn）。决定句法模型与 OMW 词网包，缺资源会自动下载。",
+    )
     return parser
 
 
 def parse_args(argv=None) -> argparse.Namespace:
     return build_parser().parse_args(argv)
+
+
+def prompt_language() -> str | None:
+    """交互终端下询问语言；非 TTY（CI/管道）直接返回 None，避免阻塞。
+
+    回车空输入表示使用默认语言（config.DEFAULT_LANGUAGE，中文）。返回值保持用户
+    原样输入，由下游 ``config.normalize_language`` 统一校验别名。
+    """
+    import sys
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    try:
+        answer = input(
+            f"请输入语料语言（ISO 639-3：cmn/eng/jpn，默认 {config.DEFAULT_LANGUAGE}）："
+        ).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    return answer or None
 
 
 def main(argv=None):
@@ -148,6 +174,9 @@ def main(argv=None):
         value = getattr(args, key)
         if value is not None:
             extra[key] = value
+    language = args.language or prompt_language()
+    if language is not None:
+        extra["language"] = language
     return sentence_extract.main(
         args.src_path,
         args.tgt_path,

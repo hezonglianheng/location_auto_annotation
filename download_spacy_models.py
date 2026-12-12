@@ -27,8 +27,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "--model",
-        default=config.SPACY_MODEL,
-        help=f"spaCy 模型名，默认 {config.SPACY_MODEL}",
+        default=None,
+        help=f"spaCy 模型名，默认按 --language 或 {config.SPACY_MODEL} 推断",
+    )
+    parser.add_argument(
+        "--language",
+        default=None,
+        help="语料语言（ISO 639-3：cmn/eng/jpn，也接受 zh/en/ja）；用于选择默认模型",
     )
     parser.add_argument(
         "--model-dir",
@@ -57,9 +62,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     from syntax_backend.model_downloads import ensure_spacy_model
 
+    model = args.model
+    if not model:
+        model = (
+            config.language_profile(args.language).spacy_model
+            if args.language
+            else config.SPACY_MODEL
+        )
     try:
         directory = ensure_spacy_model(
-            args.model,
+            model,
             args.model_dir,
             force=args.force,
             version=args.version,

@@ -28,8 +28,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "--lang",
-        default=config.STANZA_LANG,
-        help=f"Stanza 语言代码，默认 {config.STANZA_LANG}",
+        default=None,
+        help=f"Stanza 语言代码，默认按 --language 或 {config.STANZA_LANG} 推断",
+    )
+    parser.add_argument(
+        "--language",
+        default=None,
+        help="语料语言（ISO 639-3：cmn/eng/jpn，也接受 zh/en/ja）；给出时覆盖 --lang",
     )
     parser.add_argument(
         "--model-dir",
@@ -53,9 +58,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     from syntax_backend.model_downloads import ensure_stanza_models
 
+    language = args.lang
+    if args.language:
+        language = config.language_profile(args.language).stanza_code
+    language = language or config.language_profile(None).stanza_code
     try:
         directory = ensure_stanza_models(
-            args.lang,
+            language,
             args.model_dir,
             args.package,
             refresh_resources=args.refresh_resources,

@@ -37,8 +37,12 @@ def replacement_grounding(grounding: dict | None, index: int, replacement: str) 
     for role in ("target", "reference", "verb", "figure", "ground", "event"):
         if isinstance(result.get(role), dict) and result[role].get("index") == index:
             result[role]["word"] = replacement
-    # 机械替换后没有重新查 HowNet；不能把原 true 当成已重新验证。
-    result["hownet_reverified"] = False
+            # 机械替换后原 lemma/upos 与语义证据都不再可信，必须一并失效。
+            result[role]["lemma"] = replacement
+            result[role].pop("semantic", None)
+            result[role].pop("target_semantic", None)
+    # 机械替换后没有重新查词网；不能把原 true 当成已重新验证。
+    result["semantic_reverified"] = False
     return result
 
 

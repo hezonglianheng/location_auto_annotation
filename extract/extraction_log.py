@@ -247,7 +247,7 @@ def render_log(
         lines.append(f"趋向动词目标物语义闸门: {direction_grounding}")
         policy = stats.get("direction_sememe_policy") or {}
         if policy:
-            lines.append(f"  义原口径: {policy}")
+            lines.append(f"  语义口径: {policy}")
     return "\n".join(lines) + "\n"
 
 

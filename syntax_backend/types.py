@@ -36,11 +36,16 @@ class TextBlock:
 
 @dataclass(frozen=True)
 class LexicalToken:
-    """句内半开区间的词；不修改原文。"""
+    """句内半开区间的词；不修改原文。
+
+    ``lemma`` 可选：只有能提供可靠词形还原的分词器（如日语 Sudachi）才填入；
+    其余后端留空，由后续 lemmatizer / 表面词回退。
+    """
 
     text: str
     start: int
     end: int
+    lemma: str | None = None
 
 
 @dataclass(frozen=True)
@@ -124,12 +129,14 @@ class BackendSettings:
     package: str = "default"
     split_config_path: str | None = None
     batch_size: int = 32
+    iso_language: str | None = None
 
     def fingerprint_payload(self) -> dict[str, Any]:
         return {
             "backend": self.backend,
             "device": self.device,
             "language": self.language,
+            "iso_language": self.iso_language,
             "model_dir": self.model_dir,
             "model_name": self.model_name,
             "spacy_model_dir": self.spacy_model_dir,
@@ -150,13 +157,19 @@ class Anchor:
 
 @dataclass(frozen=True)
 class RoleValue:
-    """一个语义角色的取值。"""
+    """一个语义角色的取值。
+
+    ``lemma`` / ``upos`` 来自角色 head token（句法后端已提供）；语义闸门只使用
+    lemma 查词网，``word`` 仅用于显示与对齐。默认值保证旧调用方无需改动。
+    """
 
     head_index: int
     word: str
     token_indices: tuple[int, ...]
     char_spans: tuple[tuple[int, int], ...]
     phrase: str
+    lemma: str | None = None
+    upos: str | None = None
 
 
 @dataclass(frozen=True)

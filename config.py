@@ -6,6 +6,7 @@
 
 import hashlib
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 SENTENCE_LEN_LOWER_BOUND = 10
@@ -411,37 +412,28 @@ LOCAL_MODEL_SERVICE_EXTRA_ENV = {}
 其他变量（例如 STARTUP_IDLE_TIMEOUT）可按需写在这里或 local_service.extra_env。
 """
 
-# ---- 趋向动词三元组的目标物义原闸门（用户可直接改这一节）----
-# 判定口径：
-#   目标物：至少一个义项的义原沿 hypernym 到达 DIRECTION_TARGET_SEMEME_ROOTS 之一。
-#   动词  ：仍会抽取并写入三元组，但**不参与语义筛选**（可以为空）。
-#   参照物：仍会抽取并写入三元组，但**不参与语义筛选**（可以为空）。
-# 写法一律用 HowNet 的「英文|中文」义原名。写根义原会同时接受它的全部下位义原。
-# 改动后重新跑筛选即可；旧语料不会自动回溯重判。改完请把
-# DIRECTION_SEMEME_POLICY_VERSION 加 1，日志里才能区分是哪一版口径跑出来的。
+# ---- 语义闸门（义原/词网根概念）----
+# 需要校验哪些角色、每个角色允许哪些义原/词网根概念，全部由各语料类型目录下的
+# ``role_lexeme.json5`` 控制（localization / direction 各一份），代码里不再写死
+# 角色与义原类型。默认走 Open Multilingual Wordnet；HowNet 只作为可选兼容后端。
+# 修改 role_lexeme.json5 后重新跑筛选即可；旧语料不会自动回溯重判。请同步把该文件
+# 的 ``version`` 加 1，日志里才能区分是哪一版口径跑出来的。
+ROLE_LEXEME_FILENAME = "role_lexeme.json5"
+"""各语料类型配置目录下的语义角色/词网根概念文件名。"""
 
-DIRECTION_TARGET_SEMEME_ROOTS = frozenset({"physical|物质"})
-"""目标物（发生位移的物体）必须是实际物体；只认 physical|物质 子树。
+DIRECTION_SEMEME_POLICY_VERSION = 3
+"""语义口径版本号（会写进每条语料与筛选日志）。
 
-人的义原链是 human|人 → AnimalHuman|动物 → animate|生物 → physical|物质，因此
-「他/她/孩子」这类会通过；organization|组织、fact|事情、mental|精神等不会通过。
-"""
-
-DIRECTION_SEMEME_POLICY_VERSION = 2
-"""本版义原口径的版本号；改上面的集合后请加 1（会写进每条语料与筛选日志）
-
-版本 2：移除动词义原筛选，只保留目标物 physical|物质 判定。
+版本 3：义原类型从代码迁移到 ``config_files/*/role_lexeme.json5``；
+        语义后端从 HowNet 换成 Open Multilingual Wordnet（可配置兼容 HowNet）。
 """
 
 
 def direction_sememe_policy() -> dict:
-    """当前趋向动词义原口径的可序列化快照，供语料与日志留痕"""
-    return {
-        "version": DIRECTION_SEMEME_POLICY_VERSION,
-        "target_roots": sorted(DIRECTION_TARGET_SEMEME_ROOTS),
-        "verb_filtering": False,
-        "reference_filtering": False,
-    }
+    """当前趋向动词语义口径的可序列化快照，供语料与日志留痕"""
+    from extract import semantic_gate
+
+    return semantic_gate.policy_snapshot("direction")
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parent
@@ -531,6 +523,142 @@ SPACY_MODEL_DIR = os.environ.get("SPACY_MODEL_DIR") or str(
 `download_spacy_models.py` 会把官方 wheel 中的模型数据解压到
 `spacy_models/<模型名>/`。extract 使用 spaCy 后端时首次需要模型会自动下载；
 也可用 SPACY_MODEL_DIR 环境变量覆盖。该目录已在 .gitignore 中忽略。"""
+
+# ---- 多语言（ISO 639）与词网资源 ----
+# 语言标准采用 ISO 639-3（https://iso639-3.sil.org/）：cmn=普通话、eng=英语、
+# jpn=日语。命令行也可用常见的 ISO 639-1 别名（zh/en/ja）、BCP-47 变体
+# （zh-hans/zh-cn）或中文名。统一在这里转换，不在后端散落语言分支。
+DEFAULT_LANGUAGE = "cmn"
+"""默认语言（ISO 639-3）：普通话。"""
+
+WORDNET_DATA_DIR = os.environ.get("WN_DATA_DIR") or str(_PROJECT_ROOT / "wn_data")
+"""wn/OMW 词网的本地数据目录，默认项目根目录下的 wn_data/。
+
+目录内包含 ``wn.db``（wn 客户端导入后的 SQLite 库）、``downloads/``（原始归档缓存，
+内含各子词网的 LICENSE）与 ``resources.json``（来源清单）。首次按语言使用时通过
+``wn.download`` 自动下载；也可用 WN_DATA_DIR 环境变量覆盖。该目录已在 .gitignore
+中忽略。"""
+
+WORDNET_ANCHOR_LEXICON = "omw-en:2.0"
+"""跨语言根概念锚定与上位关系扩展所用的英文词网（固定版本，保证可复现）。
+
+OMW 的多数非英语词网只提供词条与 ILI 链接，上位关系由英文词网提供；因此
+查询非英语词条时必须同时加载本词网作为 ``expand`` 词网。
+"""
+
+WORDNET_CILI_RESOURCE = "cili:1.0"
+"""跨语言概念索引（CILI）资源标识。
+
+``download_wn_models.py`` 默认一并安装，用于把词网引用的 ILI 从 PRESUPPOSED
+升级为 ACTIVE，并保留 ILI 释义与状态；语义闸门本身只比较 ILI 标识，不依赖它。
+"""
+
+SEMANTIC_OOV_POLICY = "uncertain"
+"""词网查不到词条时的默认策略：``uncertain``（记为疑惑并放行）/ ``reject``。"""
+
+SEMANTIC_SKIP_UPOS = frozenset({"PROPN", "PRON"})
+"""这些词性跳过语义校验：专名与代词不依赖词网义项，交给专名/指代规则处理。"""
+
+
+@dataclass(frozen=True)
+class LanguageProfile:
+    """一种语言在句法后端、spaCy 与词网之间的映射。"""
+
+    iso3: str
+    label: str
+    stanza_code: str
+    spacy_model: str
+    spacy_lang: str
+    wn_lexicon: str
+    wn_expand: str = WORDNET_ANCHOR_LEXICON
+
+
+LANGUAGE_PROFILES: dict[str, LanguageProfile] = {
+    "cmn": LanguageProfile(
+        iso3="cmn",
+        label="中文（普通话）",
+        stanza_code="zh-hans",
+        spacy_model="zh_core_web_sm",
+        spacy_lang="zh",
+        wn_lexicon="omw-cmn:2.0",
+    ),
+    "eng": LanguageProfile(
+        iso3="eng",
+        label="English",
+        stanza_code="en",
+        spacy_model="en_core_web_sm",
+        spacy_lang="en",
+        wn_lexicon="omw-en:2.0",
+    ),
+    "jpn": LanguageProfile(
+        iso3="jpn",
+        label="日本語",
+        stanza_code="ja",
+        spacy_model="ja_core_news_sm",
+        spacy_lang="ja",
+        wn_lexicon="omw-ja:2.0",
+    ),
+}
+"""中/英/日语言转换表；键为 ISO 639-3。新增语言时在这里补一项即可。"""
+
+LANGUAGE_ALIASES: dict[str, str] = {
+    # 中文
+    "cmn": "cmn",
+    "zh": "cmn",
+    "zho": "cmn",
+    "chi": "cmn",
+    "zh-hans": "cmn",
+    "zh-cn": "cmn",
+    "zh-sg": "cmn",
+    "zh-hant": "cmn",
+    "zh-tw": "cmn",
+    "zh-hk": "cmn",
+    "chinese": "cmn",
+    "中文": "cmn",
+    "汉语": "cmn",
+    "普通话": "cmn",
+    # 英文
+    "eng": "eng",
+    "en": "eng",
+    "english": "eng",
+    "英文": "eng",
+    "英语": "eng",
+    # 日文
+    "jpn": "jpn",
+    "ja": "jpn",
+    "jp": "jpn",
+    "japanese": "jpn",
+    "日文": "jpn",
+    "日语": "jpn",
+    "日本語": "jpn",
+}
+
+
+def normalize_language(value: str | None) -> str:
+    """把命令行/配置里的语言写法归一成 ISO 639-3。
+
+    Raises:
+        ValueError: 语言为空或不在支持列表里；在下载任何资源前就失败。
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("语言不能为空；可用：" + "、".join(sorted(LANGUAGE_PROFILES)))
+    key = raw.replace("_", "-").lower()
+    if key not in LANGUAGE_ALIASES:
+        raise ValueError(
+            f"不支持的语言 {value!r}；可用 ISO 639-3："
+            + "、".join(sorted(LANGUAGE_PROFILES))
+            + "（也接受 zh/en/ja 等别名）"
+        )
+    return LANGUAGE_ALIASES[key]
+
+
+def language_profile(value: str | None = None) -> LanguageProfile:
+    """返回语言档案；None 或空值退回 ``DEFAULT_LANGUAGE``。"""
+    iso3 = normalize_language(value or DEFAULT_LANGUAGE)
+    return LANGUAGE_PROFILES[iso3]
+
+
 TOKEN_SPLIT_CONFIG = "config_files/localization/split_rules.json5"
 """方位词分词修正/保护词配置的默认路径（兼容别名；业务代码请用 token_split_config_path）。
 
@@ -561,9 +689,25 @@ def token_split_config_path(corpus_type: str | None = None) -> str | None:
     return f"config_files/{CORPUS_TYPE_DIRS[kind]}/{TOKEN_SPLIT_CONFIG_FILENAME}"
 
 
-HOWNET_WORD_CACHE_MAX_SIZE = 10000
-"""HowNet 词级缓存上限。"""
-HOWNET_ANCESTOR_CACHE_MAX_SIZE = 10000
-"""HowNet 义原祖先路径缓存上限。"""
-EXTRACT_SCHEMA_VERSION = "2.0"
-"""新语料记录 schema 版本。"""
+def role_lexeme_path(corpus_type: str | None = None) -> str:
+    """返回该语料类型默认的语义角色/词网根概念配置路径。
+
+    与分词修正表不同，``role_lexeme.json5`` 是语义闸门的必需配置：文件缺失
+    会在闸门初始化时明确报错，而不是静默跳过语义检查。
+    """
+    from corpus_metadata import CORPUS_TYPE_DIRS, normalize_corpus_type
+
+    kind = normalize_corpus_type(corpus_type)
+    return f"config_files/{CORPUS_TYPE_DIRS[kind]}/{ROLE_LEXEME_FILENAME}"
+
+
+SEMANTIC_WORD_CACHE_MAX_SIZE = 10000
+"""词网查询结果缓存上限（按语言/词网/词性/政策区分）。"""
+SEMANTIC_ANCESTOR_CACHE_MAX_SIZE = 10000
+"""词网上位路径缓存上限。"""
+EXTRACT_SCHEMA_VERSION = "2.1"
+"""新语料记录 schema 版本。
+
+2.1：语义闸门从 HowNet 迁移到 Open Multilingual Wordnet；新增 lemma/upos 证据与
+      ``uncertain``（词网查不到、记为疑惑并放行）标记。
+"""

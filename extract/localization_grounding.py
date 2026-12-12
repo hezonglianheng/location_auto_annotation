@@ -22,18 +22,19 @@
                仍找不到时置 null（动词不是结构必需项）。
                **目标物是结构必需项**：参照物语义合格但找不到目标物时，该方位词位置仍会被剔除。
 
-2. **参照物 / 目标物语义闸门**（OpenHowNet）
-   参照物和目标物都必须至少有一个义项（sense），且该义项中至少一个义原沿 hypernym
-   到达各自允许的根义原。
-   - 参照物：`REFERENCE_SEMEME_ROOTS`（`physical|物质` + 地点类放宽）。
-   - 目标物：`TARGET_SEMEME_ROOTS`，只认 `physical|物质` 子树。
-   HowNet 没有该词条、或词条没有任何允许的义原时，该候选被剔除。
+3. **语义闸门**（Open Multilingual Wordnet）
+   需要校验哪些角色、允许哪些词网根概念，由 ``config_files/localization/
+   role_lexeme.json5`` 控制；本模块不再写死角色或义原类型。
+   - 参照物：默认放宽到 physical + place + institution_place。
+   - 目标物：默认只认 physical。
+   查询使用句法后端给出的 lemma；``PROPN`` / ``PRON`` 直接跳过。词网查不到词条时
+   记为 ``uncertain``（疑惑）并放行；只有查到义项但未命中允许的根概念才剔除。
 
-为什么参照物还含 ``place|地方`` 与 ``InstitutePlace|场所``：
+为什么参照物还含 place 与 institution_place：
    学校/图书馆/公司这类地标在 HowNet 里归入 InstitutePlace（organization 分支），
    并不在 physical 子树下；但它们是现实空间里的可指称参照物，按「实际物体」处理。
-   目标物不额外接受 `InstitutePlace|场所`：学校、公司这类只有该分支义项的目标物会被
-   `target_not_physical` 剔除；`place|地方` 本身就在 physical 子树下，因此城市、国家仍可通过。
+   目标物不额外接受 institution_place：学校、公司这类只有该分支义项的目标物会被
+   ``target_not_physical`` 剔除；place 本身在 physical 子树下，因此城市、国家仍可通过。
    抽象组织（organization）、时间（time）、精神（mental）、事情（fact）等均不通过。
 
 异常口径：
@@ -46,6 +47,8 @@ from collections import defaultdict
 from typing import Any
 
 from pipeline_utils import prune_tree
+
+from extract import semantic_gate
 
 # --------------------------------------------------------------------------
 # 一、词性与角色常量
@@ -111,21 +114,9 @@ NON_PHYSICAL_NOUNS = frozenset({
 })
 """常用事件/抽象名词，只用于 REL/SELF 中心语，不用于普通 EXP/PAT/AGT。
 
-参照物本身是否「实际物体」由 OpenHowNet 判定，不再依赖这份词表——同一个词可能
-既有抽象义项又有实体义项（如「组织」的 tissue 义项）。
+参照物本身是否「实际物体」由语义闸门（role_lexeme.json5）判定，不再依赖这份词表——
+同一个词可能既有抽象义项又有实体义项（如「组织」的 tissue 义项）。
 """
-
-REFERENCE_SEMEME_ROOTS = frozenset({"physical|物质", "place|地方", "InstitutePlace|场所"})
-"""参照物义原向上追溯到这些根之一，即视为「实际物体」。
-
-`place|地方` 与 `InstitutePlace|场所` 是为学校、图书馆、公司这类现实地标放宽的。
-"""
-
-TARGET_SEMEME_ROOTS = frozenset({"physical|物质"})
-"""目标物义原只认 `physical|物质` 子树，不沿用参照物的地点类放宽。"""
-
-PHYSICAL_SEMEME_ROOTS = REFERENCE_SEMEME_ROOTS
-"""旧名保留：等同于参照物根义原集合；目标物请用 TARGET_SEMEME_ROOTS。"""
 
 # --------------------------------------------------------------------------
 # 二、统计块
@@ -558,160 +549,111 @@ def _verb_for(
 
 
 # --------------------------------------------------------------------------
-# 五、OpenHowNet 参照物语义闸门
+# 五、语义闸门（Open Multilingual Wordnet）
 # --------------------------------------------------------------------------
 
 
-class HowNetUnavailable(RuntimeError):
-    """OpenHowNet 数据不可用；属于工程故障，必须中止本轮而不是静默丢弃语料。"""
+HowNetUnavailable = semantic_gate.SemanticGateUnavailable
 
 
-class PhysicalGate:
-    """判断一个词是否至少有一个义项的义原表示「实际物体」。
+class PhysicalGate(semantic_gate.WordNetGate):
+    """兼容旧名的语义闸门：默认检查方位词链路的 figure / ground。
 
-    初始化与查询都只读本地 ~/.openhownet；没有网络请求。构造时显式校验数据已加载，
-    因为 OpenHowNet 2.0 在数据缺失时只打印 FileNotFoundError 而不抛异常——不校验就会
-    把整批参照物静默判成「没有义项」。
+    语义类型不再写死在本模块：读取 ``config_files/localization/role_lexeme.json5``。
+    旧调用方可以继续传 ``hownet=`` 参数（已忽略），便于平滑迁移到 OMW。
     """
 
-    def __init__(self, hownet=None):
-        if hownet is None:
-            try:
-                import OpenHowNet
-            except Exception as exc:  # noqa: BLE001 —— 缺依赖是环境问题，必须让调用方看到
-                raise HowNetUnavailable(f"无法导入 OpenHowNet：{exc!r}") from exc
-            try:
-                hownet = OpenHowNet.HowNetDict()
-            except Exception as exc:  # noqa: BLE001
-                raise HowNetUnavailable(f"OpenHowNet 初始化失败：{exc!r}") from exc
-        if not getattr(hownet, "sense_dic", None) or not getattr(hownet, "zh_map", None):
-            raise HowNetUnavailable(
-                "OpenHowNet 数据未加载（~/.openhownet/resources 不完整）；"
-                "请先运行 OpenHowNet.download() 或补齐数据"
-            )
-        self.hownet = hownet
-        from collections import OrderedDict
-
-        self._word_cache: OrderedDict[tuple[str, frozenset[str]], dict[str, Any]] = OrderedDict()
-        self._ancestor_cache: OrderedDict[tuple[str, frozenset[str]], list[str] | None] = OrderedDict()
-        self._word_cache_limit = 10000
-        self._ancestor_cache_limit = 10000
-        try:
-            import config
-
-            self._word_cache_limit = int(config.HOWNET_WORD_CACHE_MAX_SIZE)
-            self._ancestor_cache_limit = int(config.HOWNET_ANCESTOR_CACHE_MAX_SIZE)
-        except Exception:  # noqa: BLE001 —— 配置不可用时退回有界默认值
-            pass
-
-    def _path_to_root(self, sememe, roots: frozenset[str]) -> list[str] | None:
-        """从一个义原沿 hypernym 向上找 ``roots`` 之一，返回路径（含起点与根）"""
-        start = sememe.en_zh
-        cache_key = (start, roots)
-        cached = self._ancestor_cache.get(cache_key, ...)
-        if cached is not ...:
-            self._ancestor_cache.move_to_end(cache_key)
-            return cached
-        queue: list[tuple[Any, list[str]]] = [(sememe, [])]
-        seen: set[str] = set()
-        while queue:
-            current, path = queue.pop(0)
-            key = current.en_zh
-            if key in seen:
-                continue
-            seen.add(key)
-            current_path = path + [key]
-            if key in roots:
-                self._ancestor_cache[cache_key] = current_path
-                self._trim_cache(self._ancestor_cache, self._ancestor_cache_limit)
-                return current_path
-            for parent in current.related_sememes.get("hypernym", []):
-                queue.append((parent, current_path))
-        self._ancestor_cache[cache_key] = None
-        self._trim_cache(self._ancestor_cache, self._ancestor_cache_limit)
-        return None
-
-    @staticmethod
-    def _trim_cache(cache: Any, limit: int) -> None:
-        while limit > 0 and len(cache) > limit:
-            cache.popitem(last=False)
-
-    def _check(self, word: Any, roots: frozenset[str], prefix: str) -> dict[str, Any]:
-        """按给定根义原检查一个词；失败原因用 ``<prefix>_no_sense`` / ``<prefix>_not_physical``。"""
-        text = str(word or "").strip()
-        cache_key = (text, roots)
-        cached = self._word_cache.get(cache_key)
-        if cached is not None:
-            self._word_cache.move_to_end(cache_key)
-            return dict(cached)
-        if not text:
-            result = {
-                "ok": False,
-                "reason": f"{prefix}_no_sense",
-                "sense_id": None,
-                "sememe": None,
-                "path": [],
-            }
-            self._remember_word(cache_key, result)
-            return dict(result)
-
-        try:
-            senses = sorted(self.hownet.get_sense(text, language="zh", strict=True), key=lambda s: s.No)
-            if not senses:
-                result = {
-                    "ok": False,
-                    "reason": f"{prefix}_no_sense",
-                    "sense_id": None,
-                    "sememe": None,
-                    "path": [],
-                }
-                self._remember_word(cache_key, result)
-                return dict(result)
-
-            for sense in senses:
-                for sememe in sense.sememes:
-                    path = self._path_to_root(sememe, roots)
-                    if path:
-                        result = {
-                            "ok": True,
-                            "reason": "ok",
-                            "sense_id": sense.No,
-                            "sememe": sememe.en_zh,
-                            "path": path,
-                        }
-                        self._remember_word(cache_key, result)
-                        return dict(result)
-        except HowNetUnavailable:
-            raise
-        except Exception as exc:  # noqa: BLE001 —— 词典数据异常是工程故障，不能当作「没有义项」
-            raise HowNetUnavailable(f"检查 {prefix} 词 {text!r} 时 OpenHowNet 数据异常：{exc!r}") from exc
-
-        result = {
-            "ok": False,
-            "reason": f"{prefix}_not_physical",
-            "sense_id": None,
-            "sememe": None,
-            "path": [],
-        }
-        self._remember_word(cache_key, result)
-        return dict(result)
-
-    def _remember_word(self, cache_key: Any, result: dict[str, Any]) -> None:
-        self._word_cache[cache_key] = result
-        self._trim_cache(self._word_cache, self._word_cache_limit)
-
-    def check(self, word: Any) -> dict[str, Any]:
-        """参照物检查：`physical|物质` 或 `place|地方` / `InstitutePlace|场所` 均通过。"""
-        return self._check(word, REFERENCE_SEMEME_ROOTS, "reference")
-
-    def check_located(self, word: Any) -> dict[str, Any]:
-        """目标物检查：只认 `physical|物质` 子树，不沿用参照物的地点类放宽。"""
-        return self._check(word, TARGET_SEMEME_ROOTS, "target")
+    def __init__(
+        self,
+        hownet: Any = None,
+        *,
+        kind: str = "localization",
+        language: str | None = None,
+        policy=None,
+        lexicon: str | None = None,
+        anchor_lexicon: str | None = None,
+        data_dir=None,
+        wn_module=None,
+        ensure_resources: bool = True,
+        allow_download: bool = True,
+    ) -> None:
+        del hownet  # 旧参数：语义后端已迁移到 Open Multilingual Wordnet
+        super().__init__(
+            kind,
+            language=language,
+            policy=policy,
+            lexicon=lexicon,
+            anchor_lexicon=anchor_lexicon,
+            data_dir=data_dir,
+            wn_module=wn_module,
+            ensure_resources=ensure_resources,
+            allow_download=allow_download,
+        )
 
 
 # --------------------------------------------------------------------------
 # 六、单候选校验与批量落盘
 # --------------------------------------------------------------------------
+
+
+def _role_enabled(gate: Any, role: str) -> bool:
+    """旧链路也遵守 role_lexeme 的角色开关；没有该能力的测试桩按启用处理。"""
+    resolver = getattr(gate, "role_policy", None)
+    if not callable(resolver):
+        return True
+    try:
+        spec = resolver(role)
+    except Exception:  # noqa: BLE001
+        return True
+    return True if spec is None else bool(getattr(spec, "enabled", True))
+
+
+def _ltp_upos(context: dict[str, Any], index: int) -> str:
+    """把 LTP 中文词性近似映射为 UD UPOS，供旧链路做 PROPN/PRON 豁免。"""
+    pos = context.get("pos") or []
+    if not (0 <= index < len(pos)):
+        return ""
+    tag = str(pos[index]).lower()
+    if tag == "r":
+        return "PRON"
+    if tag in {"nh", "ni", "ns", "nz"}:
+        return "PROPN"
+    if tag.startswith("n"):
+        return "NOUN"
+    if tag.startswith("v"):
+        return "VERB"
+    if tag.startswith("a"):
+        return "ADJ"
+    return ""
+
+
+def _check_configured_role(
+    gate: Any,
+    role: str,
+    word: Any,
+    *,
+    upos: str = "",
+    prefer_target: bool = False,
+) -> dict[str, Any]:
+    """按角色政策检查；禁用角色返回三态 ``ok=None``（不是失败）。"""
+    if gate is None:
+        return {"ok": True, "reason": "ok"}
+    if not _role_enabled(gate, role):
+        return {"ok": None, "reason": "not_checked"}
+    query = semantic_gate.RoleQuery(word, lemma=str(word), upos=upos)
+    checker = getattr(gate, "check_role", None)
+    if callable(checker):
+        return checker(role, query)
+    if role == "figure":
+        if prefer_target:
+            target_checker = getattr(gate, "check_target", None)
+            if callable(target_checker):
+                return target_checker(query)
+        located = getattr(gate, "check_located", None)
+        if callable(located):
+            return located(query)
+        return gate.check(query)
+    return gate.check(query)
 
 
 def check_target(
@@ -721,22 +663,21 @@ def check_target(
     *,
     gate: PhysicalGate | None = None,
 ) -> dict[str, Any]:
-    """整理一个候选方位词，并用 OpenHowNet 检查参照物语义。
+    """整理一个候选方位词，并用语义闸门检查参照物语义。
 
     keep:
-        True  参照物和目标物都通过 OpenHowNet 的 physical 检查
+        True  参照物和目标物都通过语义检查
         False 结构缺失（没有参照物 / 参照物不是空间角色 / 找不到目标物）、参照物不合格，
-              或目标物没有 `physical|物质` 义原
+              或目标物没有允许的义项（默认 physical）
         None  工程异常，调用方应保留记录待复核
 
-    目标物是结构必需项：参照物即使通过 OpenHowNet 检查，只要同一 SDP 中心语下找不到
-    可用的目标物，该方位词位置仍会被剔除。目标物还必须至少有一个义项的义原沿 hypernym
-    到达 `physical|物质`；参照物的 `place|地方` / `InstitutePlace|场所` 放宽不适用于目标物。
-    动词不是必需项，找不到时允许为 null。
+    目标物是结构必需项：参照物即使通过语义检查，只要同一 SDP 中心语下找不到
+    可用的目标物，该方位词位置仍会被剔除。目标物还必须至少有一个义项的义原/词网概念
+    到达允许的根概念；参照物的地点类放宽不适用于目标物。动词不是必需项，找不到时允许为 null。
 
     Returns:
         dict: 可 JSON 序列化的判定明细，含
-            index/word/reference/target/verb/hownet/target_hownet/keep/reason/detail。
+            index/word/reference/target/verb/semantic/target_semantic/keep/reason/detail。
     """
     exclude = set(exclude or ())
     index = target.get("index")
@@ -749,8 +690,8 @@ def check_target(
         "reference": None,
         "target": None,
         "verb": None,
-        "hownet": None,
-        "target_hownet": None,
+        "semantic": None,
+        "target_semantic": None,
     }
     if not isinstance(index, int) or isinstance(index, bool) or not (0 <= index < size):
         return base | {"reason": "error", "detail": f"目标词下标非法：{index!r}"}
@@ -777,8 +718,13 @@ def check_target(
             "word": context["words"][reference_index],
             "sdp": context["sdp_labels"][reference_index],
         }
-        semantic = gate.check(reference["word"]) if gate is not None else {"ok": True, "reason": "ok"}
-        if not semantic.get("ok"):
+        semantic = _check_configured_role(
+            gate,
+            "ground",
+            reference["word"],
+            upos=_ltp_upos(context, reference_index),
+        )
+        if semantic.get("ok") is False:
             failures.append((reference, semantic, str(semantic.get("reason") or "reference_not_physical")))
             continue
 
@@ -792,24 +738,69 @@ def check_target(
         if located_candidates:
             # 同一角色可能有并列目标物；逐个检查，取第一个通过 physical 的。
             for located in located_candidates:
-                target_semantic = (
-                    gate.check_located(located["word"])
-                    if gate is not None
-                    else {"ok": True, "reason": "ok", "sense_id": None, "sememe": None, "path": []}
+                target_semantic = _check_configured_role(
+                    gate,
+                    "figure",
+                    located["word"],
+                    upos=_ltp_upos(context, located["index"]),
                 )
-                if target_semantic.get("ok"):
+                if target_semantic.get("ok") is not False:
+                    if (
+                        gate is not None
+                        and verb is not None
+                        and _role_enabled(gate, "event")
+                        and callable(getattr(gate, "check_role", None))
+                    ):
+                        event_check = gate.check_role(
+                            "event",
+                            semantic_gate.RoleQuery(
+                                verb["word"],
+                                lemma=str(verb["word"]),
+                                upos=_ltp_upos(context, verb["index"]),
+                            ),
+                        )
+                        if event_check.get("ok") is False:
+                            if target_fallback is None:
+                                target_fallback = base | {
+                                    "keep": False,
+                                    "reference": reference,
+                                    "target": located,
+                                    "verb": verb,
+                                    "semantic": semantic,
+                                    "target_semantic": target_semantic,
+                                    "reason": str(
+                                        event_check.get("reason") or "event_not_checked"
+                                    ),
+                                    "detail": (
+                                        f"动词「{verb['word']}」有词网义项，"
+                                        "但没有义项到达允许的根概念"
+                                    ),
+                                }
+                            continue
                     return base | {
                         "keep": True,
                         "reference": reference,
                         "target": located,
                         "verb": verb,
-                        "hownet": semantic,
-                        "target_hownet": target_semantic,
+                        "semantic": semantic,
+                        "target_semantic": target_semantic,
                         "reason": "ok",
                         "detail": (
-                            f"参照物「{reference['word']}」的义原 {semantic.get('sememe')} 属于实际物体；"
-                            f"目标物「{located['word']}」以 {located['role']} 角色出现，"
-                            f"其义原 {target_semantic.get('sememe')} 属于 physical|物质"
+                            f"参照物「{reference['word']}」"
+                            + (
+                                "未启用语义校验；"
+                                if semantic.get("ok") is None
+                                else "命中允许的词网根概念"
+                                f"（{semantic.get('lexeme') or semantic.get('sememe')}）；"
+                            )
+                            + f"目标物「{located['word']}」以 {located['role']} 角色出现，"
+                            + (
+                                "未启用语义校验"
+                                if target_semantic.get("ok") is None
+                                else "词网概念 "
+                                f"{target_semantic.get('lexeme') or target_semantic.get('sememe')}"
+                                " 命中允许的根概念"
+                            )
                         ),
                     }
                 # 目标物找到了但语义不合格：先记下，继续试并列目标物/其他参照物候选。
@@ -820,14 +811,14 @@ def check_target(
                         "reference": reference,
                         "target": located,
                         "verb": verb,
-                        "hownet": semantic,
-                        "target_hownet": target_semantic,
+                        "semantic": semantic,
+                        "target_semantic": target_semantic,
                         "reason": target_reason,
                         "detail": (
-                            f"目标物「{located['word']}」在 HowNet 中没有可用义项"
-                            if target_reason == "target_no_sense"
-                            else f"目标物「{located['word']}」没有义项的义原沿 hypernym 到达 "
-                            "physical|物质（参照物的地点类放宽不适用于目标物）"
+                            f"目标物「{located['word']}」在词网中没有可用义项"
+                            if target_reason in ("target_no_sense", "uncertain_no_lexeme")
+                            else f"目标物「{located['word']}」有词网义项，但没有义项到达 "
+                            "允许的根概念（参照物的地点类放宽不适用于目标物）"
                         ),
                     }
             continue
@@ -840,7 +831,7 @@ def check_target(
                 "reference": reference,
                 "target": None,
                 "verb": verb,
-                "hownet": semantic,
+                "semantic": semantic,
                 "reason": "no_located",
                 "detail": (
                     f"参照物「{reference['word']}」属于实际物体，但同一 SDP 中心语下"
@@ -856,14 +847,14 @@ def check_target(
     failures.sort(key=lambda item: 0 if item[2] == "reference_not_physical" else 1)
     reference, semantic, reason = failures[0]
     detail = (
-        "参照物在 HowNet 中没有义项的义原属于实际物体"
+        "参照物有词网义项，但没有义项到达允许的根概念"
         if reason == "reference_not_physical"
-        else "参照物在 HowNet 中没有可用义项"
+        else "参照物在词网中没有可用义项"
     )
     return base | {
         "keep": False,
         "reference": reference,
-        "hownet": semantic,
+        "semantic": semantic,
         "reason": reason,
         "detail": detail,
     }
@@ -885,7 +876,7 @@ def apply_grounding(
         record: 已带 sentence/filter_methods/match_tree 的记录（match_tree 是 simplify_tree 的字典形状）
         vocab: 本规则族的方位词词表（word_sampler.derive_vocab）
         tokens/pos/dep/sdp: 该句已预填充的 LTP 结果
-        gate: OpenHowNet 闸门；None 时只做结构整理（测试/降级用）
+        gate: 语义闸门；None 时只做结构整理（测试/降级用）
 
     Returns:
         (保留的记录或 None, 统计块)。返回 None 表示所有候选词都不合格，整条记录不进入下一步。
@@ -959,8 +950,8 @@ def apply_grounding(
                 "reference": None,
                 "target": None,
                 "verb": None,
-                "hownet": None,
-                "target_hownet": None,
+                "semantic": None,
+                "target_semantic": None,
                 "reason": "error",
                 "detail": repr(exc),
             }
@@ -987,7 +978,7 @@ def apply_grounding(
         record["match_tree"] = prune_tree(record.get("match_tree") or [], invalid, valid | unknown)
     stats["kept_records"] = 1
     record["localization_grounding"] = {
-        "source": "hownet",
+        "source": "semantic",
         "valid": True if valid else None if unknown else False,
         "candidates": verdicts,
     }
@@ -1004,7 +995,7 @@ def attach_analysis(
     """按语料类型把该句的 POS/DEP/SDP 附到记录上，供主进程做整理与语义闸门。
 
     方位词写 ``_locative_analysis``，趋向动词转交 direction_grounding 写
-    ``_direction_analysis``。这里不导入 OpenHowNet，因此可以安全地在多进程 worker 中调用。
+    ``_direction_analysis``。这里不加载词网/OpenHowNet，因此可以安全地在多进程 worker 中调用。
     """
     if kind == "趋向动词":
         from extract import direction_grounding
@@ -1030,10 +1021,11 @@ def prepare_families(
     classify_family,
     *,
     kind: str | None = None,
+    language: str | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """为每个规则族准备词类型/目标词表，并在需要时初始化一次 OpenHowNet。
+    """为每个规则族准备词类型/目标词表，并在需要时初始化语义闸门。
 
-    方位词与趋向动词各有一道语义闸门；两类同时出现时共用一个 HowNetDict，避免重复加载。
+    方位词与趋向动词各有一道语义闸门；语义类型由各自的 ``role_lexeme.json5`` 控制。
     返回的第二个值是 ``{"localization": PhysicalGate|None, "direction": DirectionGate|None}``。
     ``kind`` 是命令行 ``--screen-kind`` 的显式覆盖，优先级高于按文件名推断。
     """
@@ -1061,15 +1053,12 @@ def prepare_families(
         metas[family] = {"kind": resolved, "vocab": vocab}
 
     gates: dict[str, Any] = {"localization": None, "direction": None}
-    if need_locative or need_direction:
-        hownet = None
-        if need_locative:
-            gates["localization"] = PhysicalGate()
-            hownet = gates["localization"].hownet
-        if need_direction:
-            from extract import direction_grounding
+    if need_locative:
+        gates["localization"] = PhysicalGate(language=language)
+    if need_direction:
+        from extract import direction_grounding
 
-            gates["direction"] = direction_grounding.DirectionGate(hownet=hownet)
+        gates["direction"] = direction_grounding.DirectionGate(language=language)
     return metas, gates
 
 

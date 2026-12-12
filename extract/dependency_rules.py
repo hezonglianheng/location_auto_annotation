@@ -75,6 +75,8 @@ def _role_value(doc: Doc, token: Token, spec: RoleSpec) -> RoleValue | None:
         token_indices=indices,
         char_spans=spans,
         phrase=phrase,
+        lemma=str(getattr(token, "lemma_", "") or token.text),
+        upos=str(getattr(token, "pos_", "") or ""),
     )
 
 

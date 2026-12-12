@@ -12,7 +12,7 @@ import jsonlines
 
 import config
 from extract.dependency_rules import DependencyRuleEngine
-from extract.localization_grounding import HowNetUnavailable, PhysicalGate
+from extract.localization_grounding import HowNetUnavailable
 from extract.record_limit import RecordBudget, iter_with_budget
 from extract.rejection_report import (
     JsonlTempWriter,
@@ -47,8 +47,25 @@ def _settings_from_config(overrides: dict[str, Any] | None = None) -> BackendSet
         "package": config.STANZA_PACKAGE,
         "batch_size": config.NLP_BATCH_SIZE,
     }
-    if overrides:
-        values.update({key: value for key, value in overrides.items() if value is not None})
+    explicit = {
+        key: value for key, value in (overrides or {}).items() if value is not None
+    }
+    values.update(explicit)
+    raw_iso = explicit.get("iso_language")
+    if raw_iso:
+        iso3 = config.normalize_language(raw_iso)
+        profile = config.language_profile(iso3)
+        values["iso_language"] = iso3
+        # 语言是资源选择的主键：未显式覆盖后端语言/模型时按语言档案取默认值。
+        if "language" not in explicit:
+            values["language"] = profile.stanza_code
+        if str(values.get("backend") or "").lower() == "spacy" and "model_name" not in explicit:
+            values["model_name"] = profile.spacy_model
+    else:
+        try:
+            values["iso_language"] = config.normalize_language(values.get("language"))
+        except ValueError:
+            values["iso_language"] = None
     return BackendSettings(**values)
 
 
@@ -124,14 +141,11 @@ def _family_names(rule_sets: list[RuleSet], paths: list[Path], kind: str | None)
     return names
 
 
-def _default_gate(kind: str):
-    if kind == "localization":
-        return PhysicalGate()
-    if kind == "direction":
-        from extract.direction_grounding import DirectionGate
+def _default_gate(kind: str, *, language: str | None = None):
+    from extract import semantic_gate
 
-        return DirectionGate()
-    raise ValueError(f"未知语料类型：{kind!r}")
+    normalized = config.normalize_language(language or config.DEFAULT_LANGUAGE)
+    return semantic_gate.WordNetGate(kind, language=normalized)
 
 
 def _jsonable_event(payload: dict) -> dict:
@@ -157,6 +171,8 @@ def _role_record(role, index_map: dict[int, int] | None = None) -> dict | None:
         "index": head,
         "head_index": head,
         "word": role.word,
+        "lemma": getattr(role, "lemma", None) or role.word,
+        "upos": getattr(role, "upos", None) or "",
         "token_indices": indices,
         "char_spans": [list(span) for span in role.char_spans],
         "phrase": role.phrase,
@@ -222,6 +238,15 @@ def _selected_record(
         if rule_set.kind == "direction"
         else "localization_grounding"
     )
+    provider = getattr(gate_used, "provider_name", None) or (
+        "semantic" if gate_used else "structural"
+    )
+    uncertain = any(
+        attempt.get("uncertain")
+        for result in selections
+        for attempt in result.attempts
+        if attempt.get("ok")
+    )
     record = {
         "extract_schema_version": config.EXTRACT_SCHEMA_VERSION,
         "sentence": [token.text for token in lexical],
@@ -233,8 +258,9 @@ def _selected_record(
         "filter_methods": filter_methods,
         "match_tree": anchor_nodes,
         block_key: {
-            "source": "hownet" if gate_used else "structural",
+            "source": provider,
             "valid": True,
+            "uncertain": uncertain,
             "candidates": candidates,
         },
         "extraction": {
@@ -256,7 +282,7 @@ def _sentence_rejection(unit: TokenizedSentence, attempts: list[dict], reason: s
         article_span=unit.article_span,
         sentence_no=unit.sentence_no,
         attempts=attempts,
-        detail="所有锚点均未通过规则/HowNet 检查",
+        detail="所有锚点均未通过规则/语义检查",
     ).to_dict()
 
 
@@ -281,7 +307,7 @@ def run_extraction(
     length_upper: int | None = None,
     stats: dict[str, Any] | None = None,
 ) -> dict:
-    """运行新链路；调用方负责 LLM 筛选器与 HowNet 闸门注入。"""
+    """运行新链路；调用方负责 LLM 筛选器与语义闸门注入。"""
     if len(filter_config_paths) != len(output_paths):
         raise ValueError("规则配置数与输出路径数不一致")
     paths = [Path(path) for path in filter_config_paths]
@@ -400,11 +426,14 @@ def run_extraction(
 
     try:
         engines = []
+        spacy_lang = config.language_profile(
+            settings.iso_language or settings.language
+        ).spacy_lang
         for rule_set in rule_sets:
             try:
                 import spacy
 
-                vocab = spacy.blank("zh").vocab
+                vocab = spacy.blank(spacy_lang).vocab
             except Exception:
                 from spacy.vocab import Vocab
 
@@ -421,8 +450,16 @@ def run_extraction(
             if gates is not None and rule_set.kind in gates:
                 return gates[rule_set.kind]
             if rule_set.kind not in gate_cache:
-                gate_cache[rule_set.kind] = _default_gate(rule_set.kind)
+                gate_cache[rule_set.kind] = _default_gate(
+                    rule_set.kind,
+                    language=settings.iso_language or settings.language,
+                )
             return gate_cache[rule_set.kind]
+
+        # 启动阶段就准备语义资源（缺词网会在这里下载），避免处理到一半才失败。
+        # 注入闸门的测试/离线运行不会触发下载。
+        for rule_set in rule_sets:
+            gate_for(rule_set)
 
         def emit_rejection(payload: dict, family_index: int | None = None) -> None:
             if family_index is not None:
@@ -443,6 +480,7 @@ def run_extraction(
                     unit.text,
                     int(config.SENTENCE_LEN_LOWER_BOUND if length_lower is None else length_lower),
                     int(config.SENTENCE_LEN_UPPER_BOUND if length_upper is None else length_upper),
+                    language=settings.iso_language,
                 )
                 if not allowed:
                     stats["filtered_sentences"] += 1

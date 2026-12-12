@@ -1,6 +1,6 @@
 # encoding: utf8
 
-"""趋向动词结构整理、目标物/参照物/动词三元组与 HowNet 语义闸门。
+"""趋向动词结构整理、目标物/参照物/动词三元组与语义闸门。
 
 规则筛选只回答「这个句子像不像趋向动词语料」，并不保证句子里真的出现了移动物体、
 位移参照，也不保证依附动词是表示移动的动词。本模块在规则命中之后、LLM 筛选与落盘之前
@@ -18,26 +18,28 @@
               SDP 的 LOC/DATV/FEAT 名词（从屋里跑出来 → 屋里）。找不到时置 null：本任务没有把
               参照物列为必需项。
 
-2. **HowNet 语义闸门（只筛目标物）**
-   目标物必须至少有一个义项的义原沿 hypernym 到达 ``config.DIRECTION_TARGET_SEMEME_ROOTS``
-   （默认只有 physical|物质）。
-   动词和参照物仍会抽取并写入三元组，但**不参与语义筛选**：动词为空合法，参照物缺失也合法。
-   根义原清单、含义与修改方式见 config.py 的「趋向动词三元组的目标物义原闸门」一节。
-   HowNet 没有目标物词条或没有允许义原时该候选被剔除；词典加载/查询故障按工程问题中止本轮。
+2. **语义闸门（默认只筛目标物）**
+   需要校验哪些角色、允许哪些词网根概念，由 ``config_files/direction/
+   role_lexeme.json5`` 控制。默认只校验 figure，根概念为 physical_entity。
+   查询使用句法后端给出的 lemma；``PROPN`` / ``PRON`` 直接跳过。词网查不到词条时
+   记为 ``uncertain``（疑惑）并放行；只有查到义项但未命中根概念才剔除。
+   动词和参照物仍会抽取并写入三元组，是否参与筛选也由该文件控制。
+   资源加载/查询故障按工程问题中止本轮。
 
 3. **判定明细落盘**
    ``record["direction_grounding"]`` 的 candidates 每项含 index/word/keep/reason/detail、
-   target/reference/verb、target_hownet。与方位词链路一样，keep=False 也保留证据；
+   target/reference/verb、target_semantic。与方位词链路一样，keep=False 也保留证据；
    keep=None 表示工程异常（fail-open，待复核），不能当成「已通过硬筛」。
 
-异常口径与 localization_grounding 一致：单条记录形状异常 fail-open；HowNet 全局不可用抛
-``HowNetUnavailable`` 中止本轮，不能把整批静默判成「没有义项」。
+异常口径与 localization_grounding 一致：单条记录形状异常 fail-open；语义资源全局不可用抛
+``SemanticGateUnavailable`` 中止本轮，不能把整批静默判成「没有义项」。
 """
 
 from typing import Any
 
 import config
 from extract import localization_grounding as lg
+from extract import semantic_gate
 from pipeline_utils import prune_tree
 
 # --------------------------------------------------------------------------
@@ -99,21 +101,24 @@ def policy_snapshot() -> dict:
 
 
 # --------------------------------------------------------------------------
-# 二、OpenHowNet 义原闸门
+# 二、语义闸门（Open Multilingual Wordnet）
 # --------------------------------------------------------------------------
 
 
 class DirectionGate(lg.PhysicalGate):
-    """趋向动词的语义闸门：只检查目标物的 physical 义原。
+    """趋向动词的语义闸门：默认只检查目标物（figure）。
 
-    复用 PhysicalGate 的 OpenHowNet 加载、hypernym 追溯与缓存；构造时也可以传入
-    已经加载好的 HowNetDict，避免与方位词闸门各加载一份词典。动词与参照物不参与
-    语义筛选，因此本类不提供 check_verb。
+    语义类型不再写死在本类：读取 ``config_files/direction/role_lexeme.json5``。
+    动词与参照物是否参与校验也由该文件控制，因此本类不提供 check_verb。
     """
 
-    def check_target(self, word: Any) -> dict[str, Any]:
-        """目标物检查：只认 config.DIRECTION_TARGET_SEMEME_ROOTS（默认 physical|物质）"""
-        return self._check(str(word or ""), config.DIRECTION_TARGET_SEMEME_ROOTS, "target")
+    def __init__(self, hownet: Any = None, *, language: str | None = None, **kwargs):
+        super().__init__(
+            hownet,
+            kind="direction",
+            language=language,
+            **kwargs,
+        )
 
 
 # --------------------------------------------------------------------------
@@ -151,7 +156,7 @@ def _role_order(rule_kind: str | None) -> tuple[str, ...]:
 
     注意：动词义原筛选已移除。若连动句只命中 manner 规则（如「他抱着孩子走进屋」的
     LOC 挂在「走」上），这里会按 manner 优先 AGT，目标物取「他」；不会再借「抱」的
-    HowNet 类别改选「孩子」。这是本版明确的行为口径。
+    语义类别改选「孩子」。这是本版明确的行为口径。
     """
     if rule_kind in ("cause", "accompany"):
         return ("PAT", "EXP", "AGT", "CONT")
@@ -334,15 +339,15 @@ def _verb_payload(index: int | None, context: dict[str, Any]) -> dict[str, Any] 
 
 
 def _target_roots_text() -> str:
-    """把目标物允许的根义原渲染成日志文本，避免改配置后 detail 仍写死 physical|物质"""
-    return "、".join(sorted(config.DIRECTION_TARGET_SEMEME_ROOTS))
+    """把目标物允许的根概念渲染成日志文本，避免改配置后 detail 仍写死 physical。"""
+    return semantic_gate.roots_text("direction", "figure")
 
 
 def _target_failure_detail(word: str, semantic: dict[str, Any]) -> str:
-    if semantic.get("reason") == "target_no_sense":
-        return f"目标物「{word}」在 HowNet 中没有可用义项"
+    if semantic.get("reason") in ("target_no_sense", "uncertain_no_lexeme"):
+        return f"目标物「{word}」在词网中没有可用义项（已按疑惑放行）"
     return (
-        f"目标物「{word}」没有义项的义原沿 hypernym 到达 {_target_roots_text()}"
+        f"目标物「{word}」有词网义项，但没有义项到达 {_target_roots_text()}"
         "（目标物必须是实际物体）"
     )
 
@@ -356,14 +361,14 @@ def check_target(
     direction_vocab: set[str] | None = None,
     filter_methods: Any = (),
 ) -> dict[str, Any]:
-    """整理一个候选趋向动词，并用 HowNet **只检查目标物**。
+    """整理一个候选趋向动词，并用语义闸门**只检查配置启用的角色**。
 
     keep:
-        True  目标物通过 physical 检查
-        False 找不到目标物，或目标物不是实际物体
+        True  目标物通过语义检查（或词网查不到、按疑惑放行）
+        False 找不到目标物，或目标物有义项但未命中允许的根概念
         None  工程异常（调用方保留记录待复核）
 
-    动词和参照物仍会抽取并写入三元组，但不参与语义筛选：动词为空合法，参照物缺失也合法。
+    动词和参照物仍会抽取并写入三元组；是否参与语义筛选由 role_lexeme.json5 控制。
     """
     exclude = set(exclude or ())
     index = target.get("index")
@@ -376,7 +381,7 @@ def check_target(
         "target": None,
         "reference": None,
         "verb": None,
-        "target_hownet": None,
+        "target_semantic": None,
         "verb_optional": True,
         "rule_kind": _rule_kind(filter_methods),
     }
@@ -411,16 +416,19 @@ def check_target(
 
     first_target_failure: dict[str, Any] | None = None
     for candidate in candidates:
-        if gate is None:
-            target_semantic = {"ok": True, "reason": "ok", "sememe": None, "path": []}
-        else:
-            target_semantic = gate.check_target(candidate["word"])
-        if not target_semantic.get("ok"):
+        target_semantic = lg._check_configured_role(
+            gate,
+            "figure",
+            candidate["word"],
+            upos=lg._ltp_upos(context, candidate["index"]),
+            prefer_target=True,
+        )
+        if target_semantic.get("ok") is False:
             if first_target_failure is None:
                 first_target_failure = base | {
                     "target": candidate,
                     "verb": verb,
-                    "target_hownet": target_semantic,
+                    "target_semantic": target_semantic,
                     "keep": False,
                     "reason": str(target_semantic.get("reason") or "target_not_physical"),
                     "detail": _target_failure_detail(candidate["word"], target_semantic),
@@ -434,22 +442,63 @@ def check_target(
             exclude | {index, candidate["index"]},
         )
         reference = references[0] if references else None
+        # 旧链路也执行 role_lexeme 中启用的其他角色（默认 ground/event 关闭）。
+        extra_checks: dict[str, Any] = {}
+        for extra_role, payload in (("ground", reference), ("event", verb)):
+            if payload is None or gate is None:
+                continue
+            if not lg._role_enabled(gate, extra_role):
+                continue
+            checker = getattr(gate, "check_role", None)
+            if not callable(checker):
+                continue
+            extra_check = checker(
+                extra_role,
+                semantic_gate.RoleQuery(
+                    payload["word"],
+                    lemma=str(payload["word"]),
+                    upos=lg._ltp_upos(context, payload["index"]),
+                ),
+            )
+            extra_checks[extra_role] = extra_check
+            if extra_check.get("ok") is False:
+                return base | {
+                    "keep": False,
+                    "target": candidate,
+                    "reference": reference,
+                    "verb": verb,
+                    "target_semantic": target_semantic,
+                    "reason": str(extra_check.get("reason") or f"{extra_role}_not_checked"),
+                    "detail": (
+                        f"角色「{extra_role}」词「{payload['word']}」有词网义项，"
+                        "但没有义项到达允许的根概念"
+                    ),
+                }
         if verb is None:
             verb_text = "趋向动词独立作谓语，未依附其他动词（允许为空）"
         else:
-            verb_text = f"动词「{verb['word']}」已抽取（本版不校验动词义原）"
+            verb_text = f"动词「{verb['word']}」已抽取"
         reference_text = f"；参照物「{reference['word']}」" if reference else "；句中未识别到参照物"
+        checked_text = (
+            "；额外角色：" + "、".join(sorted(extra_checks)) if extra_checks else ""
+        )
         return base | {
             "keep": True,
             "target": candidate,
             "reference": reference,
             "verb": verb,
-            "target_hownet": target_semantic,
+            "target_semantic": target_semantic,
             "reason": "ok" if verb is not None else "ok_no_verb",
             "detail": (
                 f"目标物「{candidate['word']}」以 {candidate['role']} 角色出现，"
-                f"义原 {target_semantic.get('sememe')} 沿 hypernym 到达 {_target_roots_text()}；"
-                f"{verb_text}{reference_text}"
+                f"lemma「{target_semantic.get('lemma') or candidate['word']}」"
+                + (
+                    "未启用语义校验"
+                    if target_semantic.get("ok") is None
+                    else f"经词网概念 {target_semantic.get('lexeme') or target_semantic.get('sememe')}"
+                    f" 命中 {_target_roots_text()}"
+                )
+                + f"；{verb_text}{reference_text}{checked_text}"
             ),
         }
 
@@ -484,7 +533,7 @@ def apply_grounding(
         record: 已带 sentence/filter_methods/match_tree 的记录
         vocab: 趋向动词词表（word_sampler.derive_vocab(..., ("direction_verb_",))）
         tokens/pos/dep/sdp: 该句已预填充的 LTP 结果
-        gate: OpenHowNet 闸门；None 时只做结构整理（测试/降级用）
+        gate: 语义闸门；None 时只做结构整理（测试/降级用）
 
     Returns:
         (保留的记录或 None, 统计块)。所有候选都不合格时返回 None；
@@ -566,7 +615,7 @@ def apply_grounding(
                 "target": None,
                 "reference": None,
                 "verb": None,
-                "target_hownet": None,
+                "target_semantic": None,
                 "verb_optional": True,
                 "reason": "error",
                 "detail": repr(exc),
@@ -593,7 +642,7 @@ def apply_grounding(
         record["match_tree"] = prune_tree(record.get("match_tree") or [], invalid, valid | unknown)
     stats["kept_records"] = 1
     record["direction_grounding"] = {
-        "source": "hownet",
+        "source": "semantic",
         "valid": True if valid else None if unknown else False,
         "policy": policy_snapshot(),
         "candidates": verdicts,
@@ -610,7 +659,7 @@ def attach_analysis(
 ) -> dict[str, Any]:
     """把该句的 POS/DEP/SDP 附到记录上，供主进程做三元组整理与语义闸门。
 
-    只在趋向动词语料上附加；这里不导入 OpenHowNet，可以安全地在多进程 worker 中调用。
+    只在趋向动词语料上附加；这里不加载词网，可以安全地在多进程 worker 中调用。
     """
     if kind != "趋向动词" or not isinstance(sentence, str) or not sentence:
         return record

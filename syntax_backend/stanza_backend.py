@@ -89,6 +89,7 @@ class StanzaBackend:
             "backend": "stanza",
             "stanza_version": version,
             "language": self.settings.language,
+            "iso_language": self.settings.iso_language,
             "model_dir": self.settings.model_dir,
             "package": self.settings.package,
             "processors": list(_PROCESSORS),

@@ -217,9 +217,9 @@ def _validate_role(
     if not isinstance(required, bool):
         raise RuleConfigError(f"{where}.roles.{name}.required 必须是布尔值")
     if kind == "direction" and name == "figure" and not required:
-        raise RuleConfigError(f"{where}.roles.figure 与 HowNet 必检政策冲突")
+        raise RuleConfigError(f"{where}.roles.figure 与语义必检政策冲突（role_lexeme.json5）")
     if kind == "localization" and name == "figure" and not required:
-        raise RuleConfigError(f"{where}.roles.figure 与 HowNet 必检政策冲突")
+        raise RuleConfigError(f"{where}.roles.figure 与语义必检政策冲突（role_lexeme.json5）")
     if node is None:
         if required:
             raise RuleConfigError(

@@ -148,7 +148,30 @@ def preblock_texts(text: str) -> list[str]:
     return [block.text for block in iter_preblocks(text, source) if isinstance(block, TextBlock)]
 
 
-def sentence_allowed(text: str, lower: int, upper: int) -> tuple[bool, str | None]:
+def _script_allowed(sentence: str, language: str | None) -> bool:
+    """按语言判断句子是否含有可分析的文字，避免把非中文语料误判为 no_chinese。"""
+    try:
+        iso3 = config.normalize_language(language or config.DEFAULT_LANGUAGE)
+    except ValueError:
+        iso3 = config.DEFAULT_LANGUAGE
+    if iso3 == "cmn":
+        # 保持历史口径：纯 ASCII 或含汉字。
+        return sentence.isascii() or bool(re.search(r"[\u4e00-\u9fff]", sentence))
+    if iso3 == "jpn":
+        return bool(
+            re.search(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]", sentence)
+        )
+    if iso3 == "eng":
+        return bool(re.search(r"[A-Za-z\u00c0-\u024f]", sentence))
+    return any(ch.isalpha() for ch in sentence)
+
+
+def sentence_allowed(
+    text: str,
+    lower: int,
+    upper: int,
+    language: str | None = None,
+) -> tuple[bool, str | None]:
     """独立于 5000 预分块上限的最终句长/字符过滤。"""
     sentence = (text or "").strip()
     if not sentence:
@@ -157,8 +180,8 @@ def sentence_allowed(text: str, lower: int, upper: int) -> tuple[bool, str | Non
         return False, "too_short"
     if len(sentence) > upper:
         return False, "too_long"
-    if not (sentence.isascii() or re.search(r"[\u4e00-\u9fff]", sentence)):
-        return False, "no_chinese"
+    if not _script_allowed(sentence, language):
+        return False, "no_letters"
     if _MISSING_MARKER in sentence:
         return False, "missing_text"
     return True, None
@@ -178,6 +201,7 @@ def split_sentences(
     *,
     lower_bound: int | None = None,
     upper_bound: int | None = None,
+    language: str | None = None,
 ) -> list[str]:
     """兼容外观：预分块 + 最终句长过滤 + 词表初筛。
 
@@ -190,7 +214,7 @@ def split_sentences(
     for block in iter_preblocks(article or "", source):
         if not isinstance(block, TextBlock):
             continue
-        allowed, _reason = sentence_allowed(block.text, lower, upper)
+        allowed, _reason = sentence_allowed(block.text, lower, upper, language=language)
         if allowed:
             sentences.append(block.text)
     return filter_by_vocab(sentences, vocabs)

@@ -328,17 +328,18 @@ def filter_sentences_streaming(
 		if screeners and family in screeners:
 			print(f"[LLM 筛选] {screeners[family].describe()}")
 
-	# 方位词/趋向动词两族各备好目标词表与 OpenHowNet 闸门；两类同时跑时共用一份词典。
+	# 方位词/趋向动词两族各备好目标词表与语义闸门；语义类型由各自 role_lexeme.json5 控制。
 	family_meta, gates = localization_grounding.prepare_families(
 		_as_list(filter_config_paths), sentence_screening.classify_family, kind=screen_kind
 	)
 	localization_total = localization_grounding.empty_stats()
 	direction_total = direction_grounding.empty_stats()
 	if gates.get("localization") is not None:
-		print("[方位词语义闸门] OpenHowNet 已就绪：逐词检查参照物是否至少有一个义项的义原表示实际物体")
+		print("[方位词语义闸门] 语义闸门已就绪：按 role_lexeme.json5 检查参照物/目标物的词网根概念")
 	if gates.get("direction") is not None:
 		print(
-			"[趋向动词目标物语义闸门] OpenHowNet 已就绪：只检查目标物 physical 义原；动词、参照物不参与筛选"
+			"[趋向动词目标物语义闸门] 语义闸门已就绪：按 role_lexeme.json5 检查目标物；"
+			"动词、参照物是否参与筛选也由该文件控制"
 		)
 	for family, meta in family_meta.items():
 		if meta.get("kind") is None:

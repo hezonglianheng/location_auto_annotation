@@ -3,6 +3,7 @@ LTP_model
 stanza_resources
 /stanza_models/
 /spacy_models/
+/wn_data/
 .vscode
 __pycache__
 *.pyc

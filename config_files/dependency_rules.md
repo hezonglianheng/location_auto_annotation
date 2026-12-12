@@ -4,7 +4,7 @@
 
 - `extract/rule_config.py`：JSON5 解析、字段校验、`kind` 推导、词表自动发现；
 - `extract/dependency_rules.py`：规则编译成 spaCy `DependencyMatcher`、锚点 `ORTH` 覆盖、完整匹配优先；
-- `extract/spatial_selection.py`：按规则/变体顺序回退与 HowNet 语义确认。
+- `extract/spatial_selection.py`：按规则/变体顺序回退与词网语义确认。
 
 如果实现与本文不一致，**以代码为准**，并请同步更新本文。
 
@@ -29,7 +29,7 @@ config_files/direction/dependency_rules.json5      # 趋向动词
 因此：
 
 - **不要在文件里写 `kind`**。当前实现既不读取它，也不会因它报错，但写了没有任何效果，容易误导后来者。
-- 文件移动目录会改变 `kind`，进而改变 HowNet 检查策略，复制规则时务必确认目标目录。
+- 文件移动目录会改变 `kind`，进而改变 `role_lexeme.json5` 的语义检查策略，复制规则时务必确认目标目录。
 
 ### 1.2 同目录必须恰好一个 `*_vocab.json5`
 
@@ -145,7 +145,7 @@ config_files/direction/dependency_rules.json5      # 趋向动词
 
 - `find_anchors` 用 `token.pos_` 对 `upos`、用 `token.tag_` 对 `xpos` 做过滤。对 Stanza 和 spaCy 两个后端，项目构造的 `Doc` 都把后端 `upos` 写进 `POS`、`xpos` 写进 `TAG`（`syntax_backend/spacy_bridge.py`），所以 `TAG`/`xpos` 在两个后端都表示「细粒度词性」，不是 UPOS。
 - `anchors.upos` / `xpos` 只在**锚点发现**阶段生效；匹配阶段不会再用它们过滤。若还想在匹配阶段约束锚点，可在 `anchor` 节点的 `RIGHT_ATTRS` 里写 `POS` / `TAG`（`ORTH` 除外，它会被词表覆盖）。
-- 锚点词表里的词可能有多重词性。例如 `上` 既可能是方位词也可能是动词；如果 `upos` 为空，动词用法的 `上` 也会成为锚点，需要靠结构规则与 HowNet 过滤。`direction_vocab.json5` 配 `"upos": ["VERB"]`，正是为了排除方位词用法的 `上` / `下`。
+- 锚点词表里的词可能有多重词性。例如 `上` 既可能是方位词也可能是动词；如果 `upos` 为空，动词用法的 `上` 也会成为锚点，需要靠结构规则与词网过滤。`direction_vocab.json5` 配 `"upos": ["VERB"]`，正是为了排除方位词用法的 `上` / `下`。
 
 ---
 
@@ -345,7 +345,7 @@ config_files/direction/dependency_rules.json5      # 趋向动词
 
 - 角色名只允许 `figure`、`ground`、`event`；其他名字报错。
 - 角色对象只允许上述四个键；未知键报错。
-- `roles` 必须声明 `figure`，且 `figure` 必须 `required=true` 并指向真实节点（两种语料都强制，因为 HowNet 必检政策）。`figure` 不能是 `null`。
+- `roles` 必须声明 `figure`，且 `figure` 必须 `required=true` 并指向真实节点（两种语料都强制，因为语义必检政策）。`figure` 不能是 `null`。
 - `node` 为 `null` 时：`required` 必须是 `false`，且不允许写 `span_mode` / `allow_deps`。
 - `node` 非 `null` 时必须能在该 variant 的 `pattern` 中找到。
 - 建议三个角色都显式写出；省略某个角色名不会被当作错误（内部按「可选且缺失」处理），但可读性差，且容易掩盖「忘了写 figure 以外角色」的意图。
@@ -376,7 +376,7 @@ config_files/direction/dependency_rules.json5      # 趋向动词
 }
 ```
 
-角色值最终会记录 head token、token 下标、字符区间与 `phrase`；`head` 模式下的 `word` 就是 head token 的文本，供 HowNet 检查使用。**HowNet 检查用的是角色 head 的 `word`，不是整个 span 的文本**，所以 `span_mode` 主要影响导出/短语，不改变语义闸门的检查对象。
+角色值最终会记录 head token、token 下标、字符区间、`phrase` 与 `lemma`/`upos`；语义闸门使用 head token 的 `lemma` 查词网（`word` 仅用于显示与对齐）。**`span_mode` 主要影响导出/短语，不改变语义闸门的检查对象**。
 
 ### 7.3 可选节点（`required=false`）
 
@@ -385,7 +385,7 @@ config_files/direction/dependency_rules.json5      # 趋向动词
 - `anchor` 不能是可选节点（任何引用 anchor 的角色写 `required=false` 都会报错）。
 - 同一节点被多个角色引用时，这些角色的 `required` 必须一致。
 - 每个 variant 的可选节点数 `n` 会展开成 `2^n` 个匹配模式；加载器限制 `2^n <= 8`，即**最多 3 个可选节点**。超过会报「可选节点组合数 … 超过上限 8」。
-- 可选节点缺失时，对应角色为 `None`，不算失败；但**存在时**，凡是被该语料类型实际执行的 HowNet 检查，都与 required 角色一样有否决权（见 §9.3）。
+- 可选节点缺失时，对应角色为 `None`，不算失败；但**存在时**，凡是被该语料类型实际启用的词网检查，都与 required 角色一样有否决权（见 §9.3）。
 
 例：`locality_nominal_modifier_double` 中 `ground` 是可选叶节点，规则可同时覆盖「桌子上面的书」和「上面的书」两种结构；而 `_single` 中 `ground` 被 `figure` 作为 `LEFT_ID` 引用，因此只能 required。
 
@@ -438,20 +438,22 @@ config_files/direction/dependency_rules.json5      # 趋向动词
 1. 按规则数组顺序取规则；
 2. 无结构匹配 → 记录 `no_structural_match`，试下一条规则；
 3. 有候选 → 按上面的排序逐个做语义确认；
-4. 第一个通过全部适用 HowNet 检查的候选被选中，**该锚点后续规则/候选不再尝试**；
+4. 第一个通过全部适用语义检查的候选被选中，**该锚点后续规则/候选不再尝试**；
 5. 全部失败 → 该锚点 `rejected`。
 
-语义检查的实际范围（`_check_role`）：
+语义检查的实际范围由各语料类型目录下的 `role_lexeme.json5` 控制（下表是仓库默认值）：
 
 | 语料类型 | `figure` | `ground` | `event` |
 | --- | --- | --- | --- |
-| `localization` | 检查（`check_located`） | 检查（`check`） | 不检查 |
-| `direction` | 检查（`check_target`，无则退回 `check_located`） | 不检查 | 不检查 |
+| `localization` | 检查 | 检查 | 不检查 |
+| `direction` | 检查 | 不检查 | 不检查 |
 
+- 查询使用角色 head token 的 **lemma** 与 `upos`；`PROPN`/`PRON` 按配置跳过（`upos_exempt`）；
+- 词网查不到词条时记为 `uncertain`（疑惑）并放行；查到义项但未命中根概念才否决；
 - 可选角色**存在**时，若其检查结果为 `ok=false`，候选同样被否决；
 - 可选角色**缺失**时记为 `optional_absent`，不算失败；
-- `event`（以及 direction 的 ground/event）记为 `not_checked`，不算失败；
-- HowNet 不可用等工程异常会原样抛出，**不会**被当作语义不通过继续回退。
+- 未启用角色记为 `not_checked`，不算失败；
+- 语义资源不可用等工程异常会原样抛出，**不会**被当作语义不通过继续回退。
 
 ---
 
@@ -730,7 +732,7 @@ UD 官方把下列子类型列为**半强制**（语言存在该现象就应使�
 1. `anchor = 进`：词表命中 `进`，`anchors.upos = ["VERB"]` 保证它是动词用法。
 2. `anchor > figure` + `DEP=nsubj`：`进` 是 `他` 的直接 head，且 `他→进` 是 `nsubj` → `figure = 他`。
 3. `anchor > ground` + `DEP ∈ {obj, iobj, obl}`：`进` 是 `教室` 的直接 head，`教室→进` 是 `obj` → `ground = 教室`。
-4. `event` 为 `null`：本变体没有独立的事件动词，`event` 角色缺失不算失败；direction 的 HowNet 只检查 `figure`（§9.3），因此 `ground=教室` 不参与义原检查。
+4. `event` 为 `null`：本变体没有独立的事件动词，`event` 角色缺失不算失败；direction 默认只检查 `figure`（§9.3），因此 `ground=教室` 默认不参与词网检查。
 5. spaCy 分支几乎相同，只是 `ground.DEP` 写成 `{"IN": ["obj", "dobj", "iobj", "obl"]}`：spaCy 中文模型把宾语标成 `dobj`，**不能**照抄 Stanza 的 `obj` 而不加 `dobj`。
 
 同一文件的 `direction_verb_as_complement` 展示了另一种结构（`跑 + 进 + 教室`，前提是外部切词把「跑进」拆成两个 token）：
@@ -886,7 +888,7 @@ UD 官方把下列子类型列为**半强制**（语言存在该现象就应使�
    处理：该角色改 `true`；需要「可选的锚点」本身在语义上不成立。
 
 3. **缺 `figure` 或 `figure` 不可选**
-   现象：加载报错「roles 必须声明 figure」或「与 HowNet 必检政策冲突」。
+   现象：加载报错「roles 必须声明 figure」或「与语义必检政策冲突」。
    原因：漏写 figure，或把 figure 写成 `null` / `required=false`。
    处理：figure 必须指向真实节点且 `required=true`。
 

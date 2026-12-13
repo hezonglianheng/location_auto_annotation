@@ -33,7 +33,9 @@ extract 原句 JSONL
 
 ## 输入与输出
 
-**输入**：[`extract`](../extract/README.md) 输出的原句 JSONL。`sentence` 应为 token 列表，并带有可定位目标词的规则或筛选证据；不能直接传入普通文章或已生成的句对。
+**输入**：[`extract`](../extract/README.md) 输出的原句 JSONL。新格式按 `candidates[]` 的 `pass`/`no_llm` 位置展开，旧格式（v2/legacy）仍按原有筛选证据读取；不能直接传入普通文章或已生成的句对。
+
+v3 记录同时带 `sentence`（保留空白的原文）与 `tokens`（非空白 token），`candidates[].span` 是原文字符区间。替换与筛选提示都优先使用原文：`pair.a/b.sentence` 仍是 `join_slice(slice)` 的字符串、`slice` 仍是 token 列表，原文另存在顶层 `raw_sentence` / `replacement_raw_sentence`。旧记录没有原文时按 `join_slice(tokens)` 回退；有原文却定位不到目标词（span/word 与原文不一致）会明确报错，不会静默拼一句无空白文本给模型。
 
 **输出**：一行一个候选句对，契约版本为 `pair_schema_version="1.0"`。
 
@@ -42,9 +44,12 @@ extract 原句 JSONL
 | `candidate_key` | 用于跨步骤对齐句对的稳定标识 |
 | `corpus_type`、`candidate` | 语料类型、替换词、词位及候选编号 |
 | `focus_word`、`focus_word_b` | A/B 两侧关注的目标词 |
-| `pair.a`、`pair.b` | 两侧文本、token 切片和空间角色 |
+| `pair.a`、`pair.b` | 两侧文本、token 切片和空间角色；`sentence` 为拼接字符串、`slice` 为 token 列表 |
+| `raw_sentence`、`replacement_raw_sentence` | A/B 两侧保留空白的原文；旧记录没有这两个字段 |
 | `pair_screening.a`、`pair_screening.b` | 两侧检查证据 |
 | `pair_screening.status` | 句对的汇总检查状态 |
+
+`corpus_pairs.is_prepared_pair` 复核切片与单位置替换关系；句对带 raw 时还核对「B 原文 = A 原文在 focus span 处替换」以及两侧非目标部分是否一致。没有 raw 的旧句对不受这条新增校验影响。
 
 汇总状态分为 `true`、`false`、`error`、`limit`、`no_llm`。**输出文件不是纯合格集**；下游还会复核两侧判定、词位、切片及单位置替换关系，不能只看行级 `status`。
 

@@ -573,6 +573,9 @@ def read_corpus(
             if not (judge_only or prepared_only) and line_no <= offset:
                 continue
             record = json.loads(line)
+            from spatial_records import consumer_view
+
+            record = consumer_view(record)
             if judge_only or prepared_only:
                 if prepared_only:
                     from replace import corpus_pairs
@@ -773,6 +776,180 @@ def join_slice(sentence_slice: Iterable[str]) -> str:
     return "".join(sentence_slice)
 
 
+def _raw_span_pair(value: Any) -> tuple[int, int] | None:
+    """把候选里的字符区间收成 (start, end)；长度、类型或边界不对时给 None
+
+    这里刻意只认整数：token 下标与原文的字符偏移是两套坐标，布尔值和浮点数
+    都不该被当作字符位置静默转换。
+    """
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    start, end = value
+    if isinstance(start, bool) or isinstance(end, bool):
+        return None
+    if not isinstance(start, int) or not isinstance(end, int):
+        return None
+    return start, end
+
+
+def raw_sentence(record: dict) -> str | None:
+    """记录里保留空白的原文；旧记录没有原文时返回 None
+
+    认三种形状，都是现有数据里真实存在的：
+
+    - v3 的 consumer 视图：``sentence`` 是 token 列表，原文在 ``raw_sentence``；
+    - 直接读入的 v3 记录：``sentence`` 是原文，``tokens`` 是非空白 token；
+    - replace 句对：原文在顶层 ``raw_sentence``（b 侧见 pair_raw_sentence）。
+
+    返回值是原文，**不是** ``join_slice(tokens)``：中文标点、英文句内空格、
+    日文全角空格都要原样保留给模型。旧记录确实没有原文时才由调用方回退
+    ``join_slice``，这里不替它造一份。
+    """
+    if not isinstance(record, dict):
+        return None
+    raw = record.get("raw_sentence")
+    if isinstance(raw, str) and raw:
+        return raw
+    sentence = record.get("sentence")
+    tokens = record.get("tokens")
+    if isinstance(sentence, str) and sentence and isinstance(tokens, list):
+        return sentence
+    return None
+
+
+def pair_raw_sentence(record: dict, side: str) -> str | None:
+    """句对某一侧的原文：a 侧是 ``raw_sentence``，b 侧是 ``replacement_raw_sentence``
+
+    没有 raw 字段的旧句对返回 None，调用方再用 ``pair[side]["sentence"]``
+    （= ``join_slice(pair[side]["slice"])``）回退。也认 ``pair.a/b.raw_sentence``
+    这种按侧存放的形状，读取顺序是顶层契约字段优先。
+    """
+    if side not in ("a", "b"):
+        raise ValueError(f"句对侧必须是 'a' 或 'b'，收到 {side!r}")
+    if not isinstance(record, dict):
+        return None
+    if side == "a":
+        raw = raw_sentence(record)
+        if raw is not None:
+            return raw
+    else:
+        replacement = record.get("replacement_raw_sentence")
+        if isinstance(replacement, str) and replacement:
+            return replacement
+    pair = record.get("pair")
+    if isinstance(pair, dict):
+        side_data = pair.get(side)
+        if isinstance(side_data, dict):
+            value = side_data.get("raw_sentence")
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+def raw_span_for_focus(tokens: list[str], raw: str, focus: dict) -> list[int] | None:
+    """关注词在原文里的字符区间 [start, end)；定位不了返回 None（绝不拿 token 下标冒充字符偏移）
+
+    定位分两层：
+
+    1. 先用 ``filter_funcs.token_char_spans`` 按 token 顺序在原文里逐字定位。成功时
+       以 ``focus["index"]`` 那一次出现为准——重复词（两个「上」）各对应自己的 span。
+       若 focus 自带的 span 与它不一致，**直接抛 ValueError**，不猜、也不静默改用
+       另一个出现位置。
+    2. helper 失败（旧记录 tokens 形状不满足“token 间只有空白”）时，才退回
+       ``raw == join_slice(tokens)`` 的累计 token 长度，保持旧数据兼容。
+
+    ``focus["span"]`` 在旧版 match_tree 里可能是 token 下标列表（如 [4, 5]）；它不会
+    被当作字符偏移使用。验证失败的字符区间会被拒绝，而不是把相邻两个 token 当原文
+    区间替换。
+    """
+    if not isinstance(raw, str) or not raw or not isinstance(focus, dict):
+        return None
+    word = focus.get("word")
+    if not isinstance(word, str) or not word:
+        return None
+    declared = _raw_span_pair(focus.get("span"))
+
+    spans = filter_funcs.token_char_spans(raw, tokens) if isinstance(tokens, list) else None
+    if spans is not None:
+        index = focus.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(spans):
+            return None
+        expected = [spans[index][0], spans[index][1]]
+        if spans[index][0] >= spans[index][1] or raw[expected[0]:expected[1]] != word:
+            raise ValueError(
+                f"focus.index={index} 处的 token 与目标词 {word!r} 不一致"
+                f"（原文该区间为 {raw[expected[0]:expected[1]]!r}）"
+            )
+        if declared is not None and declared != tuple(expected):
+            raise ValueError(
+                f"focus.span={list(declared)} 与 token 位置冲突："
+                f"index={index} 对应的原文区间应为 {expected}"
+            )
+        return expected
+
+    # 旧记录兼容：只有原文与无空白 token 拼接完全一致时，两种坐标才可以互换。
+    if not isinstance(tokens, list) or not tokens:
+        return None
+    if not all(isinstance(token, str) for token in tokens):
+        return None
+    if join_slice(tokens) != raw:
+        return None
+    index = focus.get("index")
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(tokens):
+        return None
+    if tokens[index] != word:
+        return None
+    start = sum(len(token) for token in tokens[:index])
+    end = start + len(word)
+    if raw[start:end] != word:
+        return None
+    if declared is not None and declared != (start, end):
+        raise ValueError(
+            f"focus.span={list(declared)} 与 token 位置冲突："
+            f"index={index} 对应的原文区间应为 [{start}, {end}]"
+        )
+    return [start, end]
+
+
+def replace_raw(
+    raw: str, span: tuple[int, int] | list[int], replacement: str, expected_word: str
+) -> str:
+    """在原文的字符区间里做机械替换，保留区间外的全部空白与标点
+
+    与 ``alter_sentence`` 的切片替换同一条约束：只动 span 覆盖的那一段。定位不符
+    （区间越界、原文那一段不是 expected_word）时抛 ValueError，**不静默回退**到
+    无空白拼接——那会让模型看到与原文不同的一句话，而且错位不会被任何日志发现。
+    """
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("原文必须是非空字符串，无法按 span 替换")
+    pair = _raw_span_pair(span)
+    if pair is None:
+        raise ValueError(f"原文 span 必须是两个整数，收到 {span!r}")
+    start, end = pair
+    if not 0 <= start < end <= len(raw):
+        raise ValueError(f"原文 span 越界：{span!r}，原文长度 {len(raw)}")
+    actual = raw[start:end]
+    if actual != expected_word:
+        raise ValueError(
+            f"原文 span 与目标词不一致：raw[{start}:{end}]={actual!r}，"
+            f"期望 {expected_word!r}"
+        )
+    if not isinstance(replacement, str) or not replacement:
+        raise ValueError(f"替换词必须是非空字符串，收到 {replacement!r}")
+    return raw[:start] + replacement + raw[end:]
+
+
+def pair_raw_consistency(record: dict) -> bool:
+    """句对的原文与切片/目标位置是否彼此一致；旧句对没有 raw 时视为通过
+
+    真正的校验在 ``replace.corpus_pairs.pair_raw_consistency``：它同时服务句对
+    读取侧（不依赖模型）与这里。这个包装只为让图/工具侧有一个同名的入口。
+    """
+    from replace import corpus_pairs as cp
+
+    return cp.pair_raw_consistency(record)
+
+
 def normalize(text: str) -> str:
     """规范化句子文本，用于查表、去重和比较
 
@@ -885,12 +1062,26 @@ def focus_kind(
 def _focus_entry(node: dict, source: str, filter_methods: Iterable[str], vocab: dict[str, set[str]]) -> dict:
     """把节点收成向下传的那三样：index、词本身、类别（刻意不带 children 与规则组信息）"""
     word = node.get("word")
-    return {
+    entry = {
         "index": node.get("index"),
         "word": word,
         "kind": focus_kind(word, filter_methods, vocab),
         "source": source,
     }
+    # 只有 v3 候选的 span 才是原文字符区间；旧 match_tree 的 span 是 token 下标列表
+    # （如 [4, 5]），不能混进 focus 让下游当字符偏移用。v3 投影与 word_sampler 都会
+    # 带上 candidate_index，正好是区分两套坐标的稳定标记。
+    span = node.get("span")
+    if (
+        "candidate_index" in node
+        and isinstance(span, (list, tuple))
+        and len(span) == 2
+    ):
+        entry["span"] = list(span)
+    candidate_index = node.get("candidate_index")
+    if isinstance(candidate_index, int) and not isinstance(candidate_index, bool):
+        entry["candidate_index"] = candidate_index
+    return entry
 
 
 def pick_focus_word(record: dict, vocab: dict[str, set[str]] | None = None) -> dict | None:
@@ -957,6 +1148,9 @@ def pick_focus_words(record: dict, vocab: dict[str, set[str]] | None = None) -> 
     （single / pair / alter_check / synonym）与 all_in_one 都从这一个函数取关注词；
     同一条消息的拼法因此只有一处，缓存键也自然把标注算进去。
     """
+    from spatial_records import consumer_view
+
+    record = consumer_view(record)
     return [_with_grounding(entry, record) for entry in _pick_focus_words(record, vocab)]
 
 
@@ -1089,6 +1283,9 @@ def select_grounding(record: dict, index, word: str | None = None) -> dict | Non
         "verb_optional", "ambiguous"}``；target/reference/verb 保留原 dict（含下标、角色、sdp）。
         ``ambiguous`` 为 True 表示同一位置有多条标注，调用方应如实说明。
     """
+    from spatial_records import consumer_view
+
+    record = consumer_view(record)
     matched: list[dict] = []
     for block_key in GROUNDING_BLOCK_KEYS:
         block = record.get(block_key)
@@ -1138,6 +1335,9 @@ def select_screening(record: dict, index, word: str | None = None) -> dict | Non
     与 select_grounding 同一套精确匹配口径：只按 index（给了 word 时再核对词形），
     不回落。agent 链路据此直接复用筛选结果，不再各问一次模型。
     """
+    from spatial_records import consumer_view
+
+    record = consumer_view(record)
     return sentence_screening.verdict_for_target(record, index, word)
 
 

@@ -425,7 +425,9 @@ def alter_init_states(records: list[dict], agents, output_file: str) -> list[dic
         sentence_slice = record.get("sentence") or []
         candidates = []
         if isinstance(sentence_slice, list) and sentence_slice:
-            candidates, _ = alter.expand_positions(sentence_slice, st.pick_focus_words(record))
+            candidates, _ = alter.expand_positions(
+                sentence_slice, st.pick_focus_words(record), raw_sentence=st.raw_sentence(record)
+            )
 
         if not candidates:
             # 展开不出待选句也得跑一个状态，否则这条语料不会留下任何记录
@@ -518,8 +520,11 @@ def prepared_pair_node(state: dict) -> dict:
         }
     return {
         "stage": "semantic_ok", "status_reason": "",
-        "slice_a": pair["a"]["slice"], "sentence_a": pair["a"]["sentence"],
-        "slice_b": pair["b"]["slice"], "sentence_b": pair["b"]["sentence"],
+        # slice 仍是 token 列表；进入模型的是保留空白的原文，旧句对没有 raw 才回退。
+        "slice_a": pair["a"]["slice"],
+        "sentence_a": st.pair_raw_sentence(record, "a") or pair["a"]["sentence"],
+        "slice_b": pair["b"]["slice"],
+        "sentence_b": st.pair_raw_sentence(record, "b") or pair["b"]["sentence"],
         "focus_word": record["focus_word"], "focus_word_b": record["focus_word_b"],
         "candidate": record["candidate"], "alter": pair["b"].get("alter") or {},
         "reality": {"is_spatial_scene": True, "source": "preparation",
@@ -557,10 +562,14 @@ def reality_queries_alter(records: list[dict], agents) -> list[tuple[str, dict |
         sentence_slice = record.get("sentence") or []
         if not isinstance(sentence_slice, list) or not sentence_slice:
             continue  # bad_record：a 侧句子都拼不出来，闸门无从判起
-        candidates, _ = alter.expand_positions(sentence_slice, st.pick_focus_words(record))
+        raw = st.raw_sentence(record)
+        candidates, _ = alter.expand_positions(
+            sentence_slice, st.pick_focus_words(record), raw_sentence=raw
+        )
         if not candidates:
             continue
-        sentence = st.join_slice(sentence_slice)  # 同一条语料只拼一次，几个候选共用同一份
+        # 同一条语料只取一次原句，几个候选共用同一份：有原文用原文，旧记录才拼接。
+        sentence = raw or st.join_slice(sentence_slice)
         queries.extend((sentence, candidate["focus_word"]) for candidate in candidates)
     return queries
 
@@ -575,7 +584,9 @@ def reality_queries_single(records: list[dict], agents) -> list[tuple[str, dict 
         sentence_slice = record.get("sentence") or []
         if not isinstance(sentence_slice, list) or not sentence_slice:
             continue
-        queries.append((st.join_slice(sentence_slice), st.pick_focus_word(record)))
+        queries.append(
+            (st.raw_sentence(record) or st.join_slice(sentence_slice), st.pick_focus_word(record))
+        )
     return queries
 
 
@@ -765,12 +776,16 @@ def alter_node(agent) -> Callable[[dict], dict]:
         # 还没选定位置时（本题记 bad_record、或候选下标越界）用最靠前的那个位置：
         # alter_missed 的记录也照常带一份关注词，落盘口径与正常记录一致
         focus_word = state.get("focus_word") or (focus_words[0] if focus_words else None)
-        sentence_a = st.join_slice(sentence_slice)
+        raw = st.raw_sentence(record)
+        sentence_a = raw or st.join_slice(sentence_slice)
         elapsed = round(time.perf_counter() - started, 2)
 
-        # 与展开同源（同一个纯函数），句内每个位置各一批候选，这里只挑本状态那一条
+        # 与展开同源（同一个纯函数），句内每个位置各一批候选，这里只挑本状态那一条。
+        # raw 与 alter_init_states / reality_queries_alter / pair_plan 传的是同一份。
         try:
-            candidates, details = agent.expand_positions(sentence_slice, focus_words)
+            candidates, details = agent.expand_positions(
+                sentence_slice, focus_words, raw_sentence=raw
+            )
         except BaseException as exc:
             _log_agent_run(
                 agent,
@@ -1412,6 +1427,8 @@ def _serialize_pair_common(state: dict, *, mode: str, status: str, admission: di
             "source_document_no": record.get("source_document_no"),
             "source_line_no": record.get("source_line_no"),
             "input_line_no": record.get("input_line_no"),
+            "sentence_span": record.get("sentence_span"),
+            "raw_sentence": record.get("raw_sentence"),
             "filter_methods": record.get("filter_methods"),
             "match_tree": record.get("match_tree"),
         },
@@ -1471,8 +1488,13 @@ def pair_plan(records: list[dict], agents) -> list[str]:
         sentence_slice = record.get("sentence") or []
         if not sentence_slice:
             continue
-        sentences.append(st.join_slice(sentence_slice))
-        sentences.extend(alter.plan_all_positions(sentence_slice, st.pick_focus_words(record)))
+        raw = st.raw_sentence(record)
+        sentences.append(raw or st.join_slice(sentence_slice))
+        sentences.extend(
+            alter.plan_all_positions(
+                sentence_slice, st.pick_focus_words(record), raw_sentence=raw
+            )
+        )
     return sentences
 
 
@@ -1688,8 +1710,9 @@ def single_entry_node(state: dict) -> dict:
     return {
         "stage": "read",
         "status_reason": "",
+        # slice 保持 token 列表，模型读的是原文（旧记录没有原文才拼接）。
         "slice": sentence_slice,
-        "sentence": st.join_slice(sentence_slice),
+        "sentence": st.raw_sentence(record) or st.join_slice(sentence_slice),
         # 这张图不改写，但语义/特征/schema 仍要知道这一句是为哪个词抽的，理由同 alter_node
         "focus_word": state.get("focus_word") or st.pick_focus_word(record),
         "history": [_step("read", stage="read", elapsed=round(time.perf_counter() - started, 2))],
@@ -1818,8 +1841,12 @@ def serialize_single(state: SingleSentenceState) -> dict:
 
 
 def single_plan(records: list[dict], agents) -> list[str]:
-    """这张图只把原句喂给模型"""
-    return [st.join_slice(r.get("sentence") or []) for r in records if r.get("sentence")]
+    """这张图只把原句喂给模型（有原文用原文，旧记录才拼接）"""
+    return [
+        st.raw_sentence(r) or st.join_slice(r.get("sentence") or [])
+        for r in records
+        if r.get("sentence")
+    ]
 
 
 def single_tally(record: dict, counters: dict[str, Counter]) -> None:

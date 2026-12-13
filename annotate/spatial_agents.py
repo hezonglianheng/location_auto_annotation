@@ -2025,22 +2025,66 @@ class AlterAgent(BaseAgent):
         """兼容旧名（spatial_runner 的告警、文档里都这么叫）：与 table_path 同一个值"""
         return self.table_path
 
-    def run(self, sentence_slice: list[str], focus_word: dict) -> dict:
+    def _replacement_sentence(
+        self,
+        sentence_slice: list[str],
+        focus_word: dict,
+        replacement: str,
+        raw_block: str | None,
+        replacement_slice: list[str],
+    ) -> str:
+        """生成一个候选的 b 侧句子：有原文时按 focus span 替换，否则拼接改写后的切片
+
+        ``raw_block`` 传入的是**保留空白的原句**；有它就必须在原文里定位成功，定位
+        失败时由 ``st.raw_span_for_focus`` / ``st.replace_raw`` 明确报错，而不是让 a
+        侧看原文、b 侧看拼接结果。旧记录没有原文时用 ``replacement_slice`` 拼接——
+        不能拼回原切片，否则 b 侧会原样重复 a 句、替换词根本不出现。
+        """
+        if raw_block is None:
+            return st.join_slice(replacement_slice)
+        span = st.raw_span_for_focus(sentence_slice, raw_block, focus_word)
+        if span is None:
+            raise ValueError(
+                f"改写句无法按原文定位目标词 {focus_word.get('word')!r}"
+                f"（index={focus_word.get('index')!r}，span={focus_word.get('span')!r}）"
+            )
+        return st.replace_raw(raw_block, span, replacement, focus_word.get("word"))
+
+    def run(
+        self, sentence_slice: list[str], focus_word: dict, raw_sentence: str | None = None
+    ) -> dict:
         """按**一个**位置改写出全部待选句：slices 是"词的列表的列表"，sentences 是对应的句子字符串
 
         句内多个位置各出一批候选是 expand_positions 的事，本方法只管一个位置（口径见
         spatial_tools.alter_sentence：只动 index 处的那个 token）。
+
+        ``raw_sentence`` 是保留空白的原文：给了就用它生成 b 侧句子，a 侧也应由调用方
+        原样传入同一份原文；没给（旧记录）才退回 ``join_slice(改写后的切片)``，保证 b
+        侧仍是替换后的句子而不是 a 句的副本。
         """
         slices, detail = st.alter_sentence(sentence_slice, focus_word or {}, self.rules)
+        focus = focus_word or {}
         return {
             "slices": slices,
-            "sentences": [st.join_slice(s) for s in slices],
+            "sentences": [
+                self._replacement_sentence(
+                    sentence_slice,
+                    focus,
+                    candidate["replacement"],
+                    raw_sentence,
+                    slice_,
+                )
+                for candidate, slice_ in zip(detail["candidates"], slices)
+            ],
             "applied": bool(detail["applied"]),
             "detail": detail,
         }
 
     def expand_positions(
-        self, sentence_slice: list[str], focus_words: list[dict]
+        self,
+        sentence_slice: list[str],
+        focus_words: list[dict],
+        raw_sentence: str | None = None,
     ) -> tuple[list[dict], list[dict]]:
         """把句内**每个**目标词位置各展开成一批待选句，摊平成一条待选句一项
 
@@ -2055,6 +2099,11 @@ class AlterAgent(BaseAgent):
              "focus_word": {"index": 2, "word": "上", "kind": "方位词", ...},
              "slice": [...], "sentence": "在硬件中说…", "replacement": "中",
              "source": "groups[0]", "group": ["上", "中", "里"]}   # group 是该组的 words 命中集
+
+        ``raw_sentence`` 是保留空白的原文：给了它，每项的 ``sentence`` 就是原文在
+        focus span 处替换后的字符串，``slice`` 仍是 token 列表；没给（旧记录）时
+        ``sentence`` 退回 ``join_slice(slice)``。图、预规划与 PairPreparer 必须传同一份
+        原文，否则预填充看到的是另一批字符串。
 
         focus_index / focus_word 标明"这一条改的是哪个位置上的哪个词"：同一条语料里
         `上@3` 与 `上@5` 会有各自的一批候选，只有带着位置才分得开（见 spatial_graphs.alter_node）。
@@ -2083,7 +2132,7 @@ class AlterAgent(BaseAgent):
             # 每个目标词位置都占一个号：第二段要回答「句内第几个目标词位置」，
             # 不是「第几个展开出候选的位置」。空位置照样占号，所以同句 id 会出现跳号。
             focus_order += 1
-            result = self.run(sentence_slice, focus_word)
+            result = self.run(sentence_slice, focus_word, raw_sentence)
             detail = result["detail"]
             details.append({"focus_word": focus_word, "detail": detail})
             if not detail["candidates"]:
@@ -2113,28 +2162,50 @@ class AlterAgent(BaseAgent):
             candidate["candidate_total"] = len(candidates)
         return candidates, details
 
-    def expand(self, sentence_slice: list[str], focus_word: dict) -> tuple[list[dict], dict]:
+    def expand(
+        self,
+        sentence_slice: list[str],
+        focus_word: dict,
+        raw_sentence: str | None = None,
+    ) -> tuple[list[dict], dict]:
         """只按一个位置改写（expand_positions 的单位置薄包装）
 
         保留给"只关心一个关注词"的调用点；跑批链路走 expand_positions（句内每个位置各一批）。
         返回 (待选句列表, 该位置的 detail)；没有待选句时列表为空，原因在 detail["reason"]。
         """
-        candidates, details = self.expand_positions(sentence_slice, [focus_word or {}])
+        candidates, details = self.expand_positions(
+            sentence_slice, [focus_word or {}], raw_sentence=raw_sentence
+        )
         return candidates, (details[0]["detail"] if details else {})
 
-    def plan_all_positions(self, sentence_slice: list[str], focus_words: list[dict]) -> list[str]:
+    def plan_all_positions(
+        self,
+        sentence_slice: list[str],
+        focus_words: list[dict],
+        raw_sentence: str | None = None,
+    ) -> list[str]:
         """只算出全部位置的全部待选句、无任何副作用
 
         供图在跑批之前统计"整批会出现哪些句子"，以便一次性预填充 LTP（见 spatial_graphs.*_plan）。
         与 run()/expand_positions() 同源，保证预填充的句子和图里真正会用到的一致：漏掉任何一个
         待选句，它就会在线程池里第一次遇到时才做句法分析，而推理在锁外，多线程下就是并发调同一份 LTP。
+        传入的原文也必须与节点里使用的那一份相同，否则预规划看到的是另一批字符串。
         """
-        candidates, _ = self.expand_positions(sentence_slice, focus_words)
+        candidates, _ = self.expand_positions(
+            sentence_slice, focus_words, raw_sentence=raw_sentence
+        )
         return [candidate["sentence"] for candidate in candidates]
 
-    def plan_all(self, sentence_slice: list[str], focus_word: dict) -> list[str]:
+    def plan_all(
+        self,
+        sentence_slice: list[str],
+        focus_word: dict,
+        raw_sentence: str | None = None,
+    ) -> list[str]:
         """只算出一个位置的全部待选句（plan_all_positions 的单位置薄包装）"""
-        return self.plan_all_positions(sentence_slice, [focus_word or {}])
+        return self.plan_all_positions(
+            sentence_slice, [focus_word or {}], raw_sentence=raw_sentence
+        )
 
     def describe(self) -> str:
         groups = self.rules.get("groups") or []

@@ -267,6 +267,15 @@ def _check_spacy_requirements(model_dir: Path, model_name: str) -> None:
         )
 
 
+def _validate_spacy_model(model_dir: Path, expected_language: str | None) -> None:
+    """下载/加载前的语言校验；未指定期望语言时不做任何事。"""
+    if not expected_language:
+        return
+    from syntax_backend.spacy_language import check_model_language
+
+    check_model_language(model_dir, expected_language)
+
+
 def ensure_spacy_model(
     model: str = "zh_core_web_sm",
     model_dir: str | Path | None = None,
@@ -274,16 +283,22 @@ def ensure_spacy_model(
     force: bool = False,
     version: str | None = None,
     wheel: str | Path | None = None,
+    expected_language: str | None = None,
 ) -> Path:
     """确保 spaCy 模型位于 ``model_dir/<模型名>/``，返回可直接加载的目录。
 
     已存在的完整目录不会重复下载；``force`` 强制重新下载/替换。
     ``wheel`` 可指定本地 wheel，用于离线环境。
+    ``expected_language`` 非空时，在下载权重或发布模型之前校验模型声明语言；
+    语言不一致会抛 ``ModelLanguageMismatch``。仅当官方 meta 因网络不可达/超时/
+    连接错误而无法读取时打印警告并继续下载；官方 meta 损坏/缺字段仍在下载前
+    直接失败。发布前始终用解压出的 config.cfg/meta.json 强校验。
     """
     model_name = str(model or "zh_core_web_sm")
     raw = Path(model_name).expanduser()
     if raw.is_dir():
         if _is_spacy_model_dir(raw):
+            _validate_spacy_model(raw, expected_language)
             _check_spacy_requirements(raw, model_name)
             return raw.resolve()
         raise RuntimeError(f"指定的 spaCy 模型目录不完整：{raw}")
@@ -294,6 +309,7 @@ def ensure_spacy_model(
     root = Path(model_dir).expanduser() if model_dir else default_spacy_model_dir()
     target = root / model_name
     if _is_spacy_model_dir(target) and not force:
+        _validate_spacy_model(target, expected_language)
         _check_spacy_requirements(target, model_name)
         return target
 
@@ -301,12 +317,14 @@ def ensure_spacy_model(
     with _file_lock(root / ".spacy-download.lock"):
         # 等锁期间可能已有其他进程完成下载。
         if _is_spacy_model_dir(target) and not force:
+            _validate_spacy_model(target, expected_language)
             _check_spacy_requirements(target, model_name)
             return target
 
         if wheel is None and not force:
             installed = _installed_spacy_model_dir(model_name)
             if installed is not None:
+                _validate_spacy_model(installed, expected_language)
                 _check_spacy_requirements(installed, model_name)
                 print(f"[spaCy] 复用已安装模型数据：{installed}")
                 with tempfile.TemporaryDirectory(
@@ -321,12 +339,35 @@ def ensure_spacy_model(
             dir=root, prefix=f".{model_name}-staging-"
         ) as temp:
             temp_root = Path(temp)
+            resolved_version: str | None = None
             if wheel is not None:
                 wheel_path = Path(wheel).expanduser()
                 if not wheel_path.is_file():
                     raise FileNotFoundError(f"找不到本地模型 wheel：{wheel_path}")
             else:
                 resolved_version = version or _resolve_spacy_version(model_name)
+                # 下载权重之前先确认官方模型声明的语言：语言不一致或官方
+                # meta 损坏都立即失败；只有网络不可达才降级为警告，且发布前的
+                # 本地 config.cfg/meta.json 强校验不可跳过。
+                if expected_language:
+                    from syntax_backend.spacy_language import (
+                        RemoteMetadataUnavailable,
+                        check_remote_model_language,
+                    )
+
+                    try:
+                        check_remote_model_language(
+                            model_name,
+                            expected_language,
+                            version=resolved_version,
+                        )
+                    except RemoteMetadataUnavailable as exc:
+                        print(
+                            f"[spaCy] 警告：网络不可达，无法读取官方模型 "
+                            f"{model_name}-{resolved_version} 的 meta，跳过下载前预检；"
+                            "下载后将用本地 config.cfg/meta.json 强校验"
+                            f"（{exc}）"
+                        )
                 import spacy.about
 
                 base = spacy.about.__download_url__.rstrip("/")
@@ -347,6 +388,8 @@ def ensure_spacy_model(
                 raise RuntimeError(
                     f"模型 wheel {wheel_path.name!r} 解压后缺少 config.cfg/meta.json"
                 )
+            # 本地 wheel / 刚下载的权重都在发布到缓存前再核对一次。
+            _validate_spacy_model(staging, expected_language)
             _check_spacy_requirements(staging, model_name)
             _publish_dir(staging, target)
     return target
@@ -421,23 +464,56 @@ def ensure_stanza_models(
     *,
     refresh_resources: bool = False,
     processors: tuple[str, ...] | None = None,
+    expected_language: str | None = None,
 ) -> Path:
-    """确保当前 Stanza 语言/处理器模型位于 ``model_dir``，返回模型根目录。"""
+    """确保当前 Stanza 语言/处理器模型位于 ``model_dir``，返回模型根目录。
+
+    ``expected_language`` 非空时，在下载权重前读取（或在缺失时获取）资源清单，
+    校验请求语言、package 与处理器；不一致会抛 ``ModelLanguageMismatch``。
+    """
     import config
 
     language = str(lang or config.STANZA_LANG)
     root = Path(model_dir).expanduser() if model_dir else default_stanza_model_dir()
     package_name = str(package or config.STANZA_PACKAGE)
     processor_names = tuple(processors or STANZA_PROCESSORS)
+    manifest = root / "resources.json"
 
-    # 先做只读检查：模型齐全时连锁文件都不创建，只读共享目录也能直接使用。
-    if not refresh_resources and _stanza_ready(
-        language, root, package_name, processor_names
-    ):
-        return root
+    def _check_manifest() -> None:
+        if not expected_language:
+            return
+        from syntax_backend.stanza_language import check_language
+
+        # 清单缺失时会先获取 resources.json；这一步早于任何权重下载。
+        check_language(
+            expected_language,
+            language,
+            model_dir=root,
+            package=package_name,
+            processors=processor_names,
+            allow_fetch=not manifest.is_file(),
+        )
 
     root.mkdir(parents=True, exist_ok=True)
+    if not refresh_resources:
+        _check_manifest()
+        # 只读检查：模型齐全时连锁文件都不创建，只读共享目录也能直接使用。
+        if _stanza_ready(language, root, package_name, processor_names):
+            return root
+
     with _file_lock(root / ".stanza-download.lock"):
+        if refresh_resources:
+            # 先刷新清单，再对刷新后的清单做校验；随后下载时不再二次刷新。
+            from stanza.resources.common import download_resources_json
+
+            try:
+                download_resources_json(model_dir=str(root))
+            except Exception as exc:
+                raise RuntimeError(
+                    f"刷新 Stanza 资源清单失败（dir={str(root)!r}）："
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+        _check_manifest()
         if not refresh_resources and _stanza_ready(
             language, root, package_name, processor_names
         ):
@@ -455,7 +531,9 @@ def ensure_stanza_models(
             "model_dir": str(root),
             "package": package_name,
             "processors": ",".join(processor_names),
-            "download_json": refresh_resources,
+            # 刷新已在上方单独完成；其余路径即使清单缺失，stanza.download
+            # 也会按其内部规则补取，保持既有调用语义（避免改变已注入的 fake）。
+            "download_json": False,
             "verbose": False,
         }
         try:

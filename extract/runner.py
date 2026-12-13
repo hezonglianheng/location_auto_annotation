@@ -11,6 +11,9 @@ from typing import Any, Iterable
 import jsonlines
 
 import config
+import language_check
+from extract import candidate_screening
+from extract import records as record_schema
 from extract.dependency_rules import DependencyRuleEngine
 from extract.localization_grounding import HowNetUnavailable
 from extract.record_limit import RecordBudget, iter_with_budget
@@ -33,7 +36,13 @@ from extract.spatial_selection import select_for_anchor
 from file_paths import collect_jsonl_inputs
 from syntax_backend.cache import SyntaxService
 from syntax_backend.spacy_bridge import to_spacy_doc
-from syntax_backend.types import BackendSettings, ParsedSentence, TextBlock, TokenizedSentence
+from syntax_backend.types import (
+    BackendSettings,
+    ParsedSentence,
+    SelectionResult,
+    TextBlock,
+    TokenizedSentence,
+)
 
 
 def _settings_from_config(overrides: dict[str, Any] | None = None) -> BackendSettings:
@@ -46,6 +55,8 @@ def _settings_from_config(overrides: dict[str, Any] | None = None) -> BackendSet
         "spacy_model_dir": config.SPACY_MODEL_DIR,
         "package": config.STANZA_PACKAGE,
         "batch_size": config.NLP_BATCH_SIZE,
+        "language_tag": None,
+        "language_explicit": False,
     }
     explicit = {
         key: value for key, value in (overrides or {}).items() if value is not None
@@ -53,8 +64,8 @@ def _settings_from_config(overrides: dict[str, Any] | None = None) -> BackendSet
     values.update(explicit)
     raw_iso = explicit.get("iso_language")
     if raw_iso:
-        iso3 = config.normalize_language(raw_iso)
-        profile = config.language_profile(iso3)
+        iso3 = language_check.normalize_language(raw_iso)
+        profile = language_check.language_profile(iso3)
         values["iso_language"] = iso3
         # 语言是资源选择的主键：未显式覆盖后端语言/模型时按语言档案取默认值。
         if "language" not in explicit:
@@ -63,7 +74,7 @@ def _settings_from_config(overrides: dict[str, Any] | None = None) -> BackendSet
             values["model_name"] = profile.spacy_model
     else:
         try:
-            values["iso_language"] = config.normalize_language(values.get("language"))
+            values["iso_language"] = language_check.normalize_language(values.get("language"))
         except ValueError:
             values["iso_language"] = None
     return BackendSettings(**values)
@@ -144,7 +155,7 @@ def _family_names(rule_sets: list[RuleSet], paths: list[Path], kind: str | None)
 def _default_gate(kind: str, *, language: str | None = None):
     from extract import semantic_gate
 
-    normalized = config.normalize_language(language or config.DEFAULT_LANGUAGE)
+    normalized = language_check.normalize_language(language or language_check.DEFAULT_LANGUAGE)
     return semantic_gate.WordNetGate(kind, language=normalized)
 
 
@@ -160,26 +171,14 @@ def _jsonable_event(payload: dict) -> dict:
 
 
 def _role_record(role, index_map: dict[int, int] | None = None) -> dict | None:
-    if role is None:
-        return None
-    indices = list(role.token_indices)
-    head = role.head_index
-    if index_map is not None:
-        indices = [index_map[index] for index in indices]
-        head = index_map[head]
-    return {
-        "index": head,
-        "head_index": head,
-        "word": role.word,
-        "lemma": getattr(role, "lemma", None) or role.word,
-        "upos": getattr(role, "upos", None) or "",
-        "token_indices": indices,
-        "char_spans": [list(span) for span in role.char_spans],
-        "phrase": role.phrase,
-    }
+    """兼容旧调用名；实现收归 ``extract.records.role_record``。"""
+    return record_schema.role_record(role, index_map)
 
 
-def _candidate_record(candidate, index_map: dict[int, int] | None = None) -> dict:
+def _candidate_record(
+    candidate, index_map: dict[int, int] | None = None
+) -> dict:
+    """旧 v2 候选字典，仅供历史调用方；v3 由 ``_sentence_record`` 生成。"""
     event_optional = candidate.requirements.get("event", False) is False
     anchor_index = candidate.anchor.index
     if index_map is not None:
@@ -200,77 +199,100 @@ def _candidate_record(candidate, index_map: dict[int, int] | None = None) -> dic
     }
 
 
-def _selected_record(
+def _candidate_error(result, backend: str) -> dict | None:
+    for attempt in result.attempts:
+        stage = attempt.get("stage")
+        reason = attempt.get("reason")
+        if isinstance(stage, str) and isinstance(reason, str):
+            return {"stage": stage, "reason": reason}
+    return None
+
+
+def _sentence_record(
     unit: TokenizedSentence,
     parsed: ParsedSentence,
     rule_set: RuleSet,
     selections,
-    gate_used: bool,
+    backend: str = "stanza",
 ) -> dict:
-    anchor_nodes = []
-    candidates = []
-    filter_methods: list[str] = []
-    attempts = []
+    """把一次句法分析的全部锚点写成一条 v3 记录（含未通过前序的候选）。"""
     lexical = [token for token in parsed.tokens if not token.is_space]
     index_map = {token.i: index for index, token in enumerate(lexical)}
+    filter_methods: list[str] = []
+    candidates: list[dict] = []
     for result in selections:
-        attempts.extend(result.attempts)
-        if result.status != "selected" or result.selected is None:
-            continue
-        anchor_nodes.append(
-            {
-                "index": index_map[result.anchor.index],
+        token_index = index_map[result.anchor.index]
+        token = parsed.tokens[result.anchor.index]
+        if result.status == "error":
+            evidence = record_schema.stage_evidence(result, index_map, backend)
+            structured = any("candidate_id" in attempt for attempt in result.attempts)
+            role_extract = evidence["role_extract"] if structured else {
+                "status": "skip",
+                "tools": backend,
+                "roles": {},
+                "rule": {},
+            }
+            candidate = {
+                "index": len(candidates) + 1,
                 "word": result.anchor.word,
-                "children": [],
-                "char_spans": [
-                    [
-                        parsed.tokens[result.anchor.index].start,
-                        parsed.tokens[result.anchor.index].end,
-                    ]
-                ],
+                "token_index": token_index,
+                "span": [token.start, token.end],
+                "role_extract": role_extract,
+                "lexeme_check": evidence["lexeme_check"],
+                "screening": candidate_screening.new_screening(
+                    status="skip", reason="前序步骤发生工程异常，未送 LLM"
+                ),
+                "attempts": evidence["attempts"],
+            }
+            error = _candidate_error(result, backend)
+            if error is not None:
+                candidate["error"] = error
+            candidates.append(candidate)
+            continue
+        evidence = record_schema.stage_evidence(result, index_map, backend)
+        if evidence["role_extract"]["status"] == "pass" and evidence["lexeme_check"]["status"] == "pass":
+            screening = candidate_screening.new_screening(status="no_llm")
+        else:
+            screening = candidate_screening.new_screening(
+                status="skip", reason="前序步骤未通过，未送 LLM"
+            )
+        candidates.append(
+            {
+                "index": len(candidates) + 1,
+                "word": result.anchor.word,
+                "token_index": token_index,
+                "span": [token.start, token.end],
+                "role_extract": evidence["role_extract"],
+                "lexeme_check": evidence["lexeme_check"],
+                "screening": screening,
+                "attempts": evidence["attempts"],
             }
         )
-        candidates.append(_candidate_record(result.selected, index_map))
-        if result.selected.rule_id not in filter_methods:
-            filter_methods.append(result.selected.rule_id)
-    block_key = (
-        "direction_grounding"
-        if rule_set.kind == "direction"
-        else "localization_grounding"
-    )
-    provider = getattr(gate_used, "provider_name", None) or (
-        "semantic" if gate_used else "structural"
-    )
-    uncertain = any(
-        attempt.get("uncertain")
-        for result in selections
-        for attempt in result.attempts
-        if attempt.get("ok")
-    )
-    record = {
-        "extract_schema_version": config.EXTRACT_SCHEMA_VERSION,
-        "sentence": [token.text for token in lexical],
-        "raw_sentence": unit.text,
-        "source_file": unit.source.source_file,
-        "source_line_no": unit.source.source_line_no,
-        "source_document_no": unit.source.source_document_no,
-        "sentence_span": list(unit.article_span),
+        if result.status == "selected" and result.selected is not None:
+            if result.selected.rule_id not in filter_methods:
+                filter_methods.append(result.selected.rule_id)
+
+    candidates.sort(key=lambda item: item["token_index"])
+    for order, candidate in enumerate(candidates, start=1):
+        candidate["index"] = order
+    source_file = unit.source.source_file
+    if not Path(source_file).is_absolute():
+        source_file = str(Path(source_file).resolve())
+    return {
+        "version": record_schema.program_version(),
+        "schema_version": record_schema.SCHEMA_VERSION,
+        "kind": rule_set.kind,
+        "sentence": unit.text,
+        "tokens": [token.text for token in lexical],
+        "sources": {
+            "source_file": source_file,
+            "source_line_no": unit.source.source_line_no,
+            "source_document_no": unit.source.source_document_no,
+            "sentence_span": list(unit.article_span),
+        },
         "filter_methods": filter_methods,
-        "match_tree": anchor_nodes,
-        block_key: {
-            "source": provider,
-            "valid": True,
-            "uncertain": uncertain,
-            "candidates": candidates,
-        },
-        "extraction": {
-            "schema_version": config.EXTRACT_SCHEMA_VERSION,
-            "attempts": attempts,
-            "anchors": len(selections),
-            "selected": len(candidates),
-        },
+        "candidates": candidates,
     }
-    return record
 
 
 def _sentence_rejection(unit: TokenizedSentence, attempts: list[dict], reason: str) -> dict:
@@ -415,6 +437,7 @@ def run_extraction(
         "program_selected": 0,
         "duplicate_sentences": 0,
         "filtered_sentences": 0,
+        "zero_anchor_sentences": 0,
     }.items():
         stats.setdefault(key, default)
 
@@ -426,7 +449,7 @@ def run_extraction(
 
     try:
         engines = []
-        spacy_lang = config.language_profile(
+        spacy_lang = language_check.language_profile(
             settings.iso_language or settings.language
         ).spacy_lang
         for rule_set in rule_sets:
@@ -445,6 +468,9 @@ def run_extraction(
             int(config.SENTENCE_DEDUP_WINDOW if dedup_window is None else dedup_window)
         )
         batch: list[TextBlock] = []
+        family_candidate_counts = [
+            {"total": 0, "sentences": 0, "by_screening_status": {}} for _ in rule_sets
+        ]
 
         def gate_for(rule_set: RuleSet):
             if gates is not None and rule_set.kind in gates:
@@ -519,23 +545,9 @@ def run_extraction(
                         doc = to_spacy_doc(parsed, engine.vocab)
                         anchors = engine.find_anchors(doc)
                         stats["anchors"] += len(anchors)
-                        selections = []
-                        for anchor in anchors:
-                            result = select_for_anchor(
-                                anchor,
-                                engine,
-                                doc,
-                                gate_for(rule_set),
-                                kind=rule_set.kind,
-                            )
-                            selections.append(result)
-                            stats["rules_attempted"] += len(result.attempts)
-                            stats["candidates_checked"] += sum(
-                                1 for attempt in result.attempts if "candidate_id" in attempt
-                            )
                     except HowNetUnavailable:
                         raise
-                    except Exception as exc:  # noqa: BLE001 —— 工程错误单独审计
+                    except Exception as exc:  # noqa: BLE001 —— 发现锚点前的整句失败
                         stats["error_units"] += 1
                         emit_rejection(
                             RejectedEvent(
@@ -550,12 +562,68 @@ def run_extraction(
                             family_index,
                         )
                         continue
+                    selections = []
+                    for anchor in anchors:
+                        try:
+                            result = select_for_anchor(
+                                anchor,
+                                engine,
+                                doc,
+                                gate_for(rule_set),
+                                kind=rule_set.kind,
+                            )
+                        except HowNetUnavailable:
+                            raise
+                        except Exception as exc:  # noqa: BLE001 —— 单锚点故障隔离
+                            stats["error_units"] += 1
+                            result = SelectionResult(
+                                anchor=anchor,
+                                status="error",
+                                attempts=({"stage": "role_extract", "reason": repr(exc)},),
+                            )
+                            emit_rejection(
+                                RejectedEvent(
+                                    scope="anchor",
+                                    status="error",
+                                    reason="analysis_error",
+                                    source=unit.source,
+                                    article_span=unit.article_span,
+                                    sentence_no=unit.sentence_no,
+                                    anchor={
+                                        "index": anchor.index,
+                                        "word": anchor.word,
+                                        "kind": anchor.kind,
+                                    },
+                                    detail=repr(exc),
+                                ).to_dict(),
+                                family_index,
+                            )
+                        selections.append(result)
+                        stats["rules_attempted"] += len(result.attempts)
+                        stats["candidates_checked"] += sum(
+                            1 for attempt in result.attempts if "candidate_id" in attempt
+                        )
+                    if not selections:
+                        stats["zero_anchor_sentences"] += 1
+                        emit_rejection(
+                            RejectedEvent(
+                                scope="sentence",
+                                status="rejected",
+                                reason="no_anchor",
+                                source=unit.source,
+                                article_span=unit.article_span,
+                                sentence_no=unit.sentence_no,
+                                detail="句中未发现词表锚点",
+                            ).to_dict(),
+                            family_index,
+                        )
+                        continue
 
                     selected = [item for item in selections if item.status == "selected"]
-                    failed = [item for item in selections if item.status != "selected"]
+                    failed = [item for item in selections if item.status == "rejected"]
                     stats["selected_anchors"] += len(selected)
                     stats["rejected_anchors"] += len(failed)
-                    if not selected:
+                    if not selected and failed:
                         emit_rejection(
                             _sentence_rejection(
                                 unit,
@@ -564,44 +632,48 @@ def run_extraction(
                             ),
                             family_index,
                         )
-                        continue
-                    record = _selected_record(
+                    elif selected:
+                        for result in failed:
+                            emit_rejection(
+                                RejectedEvent(
+                                    scope="anchor",
+                                    status="rejected",
+                                    reason="no_candidate_passed",
+                                    source=unit.source,
+                                    article_span=unit.article_span,
+                                    sentence_no=unit.sentence_no,
+                                    anchor={
+                                        "index": result.anchor.index,
+                                        "word": result.anchor.word,
+                                        "kind": result.anchor.kind,
+                                    },
+                                    attempts=list(result.attempts),
+                                ).to_dict(),
+                                family_index,
+                            )
+                    record = _sentence_record(
                         unit,
                         parsed,
                         rule_set,
                         selections,
-                        gate_used=rule_set.kind in gate_cache
-                        or (gates is not None and rule_set.kind in gates),
+                        backend=str(settings.backend).strip().lower(),
                     )
-                    for result in failed:
-                        emit_rejection(
-                            RejectedEvent(
-                                scope="anchor",
-                                status="rejected",
-                                reason="no_candidate_passed",
-                                source=unit.source,
-                                article_span=unit.article_span,
-                                sentence_no=unit.sentence_no,
-                                anchor={
-                                    "index": result.anchor.index,
-                                    "word": result.anchor.word,
-                                    "kind": result.anchor.kind,
-                                },
-                                attempts=list(result.attempts),
-                            ).to_dict(),
-                            family_index,
-                        )
-                    stats["program_selected"] += 1
+                    record_schema.validate_record(record)
                     screener = screeners.get(family) if screeners else None
-                    if screener is None:
-                        from extract import sentence_screening
-
-                        rows = sentence_screening.annotate_no_llm([record])
-                    else:
-                        rows = screener.screen_rows([record])
-                    for row in rows:
-                        main_writers[family_index].write(row)
-                        stats["written_sentences"] += 1
+                    candidate_screening.screen_candidates([record], screener)
+                    record_schema.validate_record(record)
+                    counts = family_candidate_counts[family_index]
+                    counts["sentences"] += 1
+                    for candidate in record["candidates"]:
+                        counts["total"] += 1
+                        status = candidate["screening"]["status"]
+                        counts["by_screening_status"][status] = (
+                            counts["by_screening_status"].get(status, 0) + 1
+                        )
+                    if selected:
+                        stats["program_selected"] += 1
+                    main_writers[family_index].write(record)
+                    stats["written_sentences"] += 1
 
         record_budget = RecordBudget(record_limit)
         for input_file in input_files:
@@ -615,7 +687,7 @@ def run_extraction(
                     from syntax_backend.types import SourceRef
 
                     source = SourceRef(
-                        source_file=str(input_file),
+                        source_file=str(input_file.resolve()),
                         source_line_no=line_no,
                         source_document_no=None,
                     )
@@ -650,11 +722,12 @@ def run_extraction(
             family_service = family_services[index]
             manifest = {
                 "run_id": run_id,
-                "schema_version": config.EXTRACT_SCHEMA_VERSION,
+                "schema_version": record_schema.SCHEMA_VERSION,
                 "backend": settings.backend,
                 "settings": settings.fingerprint_payload(),
                 "analysis_signature": getattr(family_service, "namespace", None),
                 "family": families[index],
+                "candidate_counts": family_candidate_counts[index],
                 "rules": [
                     {
                         "path": str(path),

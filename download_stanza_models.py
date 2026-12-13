@@ -22,6 +22,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import config
+import language_check
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -29,12 +30,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--lang",
         default=None,
-        help=f"Stanza 语言代码，默认按 --language 或 {config.STANZA_LANG} 推断",
+        help="Stanza 语言代码（如 zh-hans、ja）；给出时同样启用下载前语言校验。"
+        f"省略时取 --language 的语言，二者都省略则取 {config.STANZA_LANG}",
     )
     parser.add_argument(
         "--language",
         default=None,
-        help="语料语言（ISO 639-3：cmn/eng/jpn，也接受 zh/en/ja）；给出时覆盖 --lang",
+        help="语料语言（ISO 639-1/2/3、BCP 47 或项目别名，如 cmn、zho、chi、zh-Hant、en、ja）；"
+        "据此确定 Stanza 语言并启用下载前校验。与 --lang 同时给出时必须一致，"
+        "不一致直接报错",
     )
     parser.add_argument(
         "--model-dir",
@@ -58,16 +62,39 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     from syntax_backend.model_downloads import ensure_stanza_models
 
-    language = args.lang
-    if args.language:
-        language = config.language_profile(args.language).stanza_code
-    language = language or config.language_profile(None).stanza_code
     try:
+        language = args.lang
+        expected_language = None
+        if args.language:
+            expected = language_check.stanza_language_code(args.language)
+            if args.lang:
+                try:
+                    requested = language_check.stanza_language_code(args.lang)
+                except ValueError:
+                    requested = None
+                if requested is None or requested != expected:
+                    raise ValueError(
+                        f"--language {args.language!r} 与 --lang {args.lang!r} "
+                        f"指向不同语言（{expected} / {args.lang}）；请只保留一个，或让二者一致"
+                    )
+            language = expected
+        elif language:
+            # --lang 也接受项目已知别名；未知代码交给清单校验。
+            try:
+                language = language_check.stanza_language_code(language)
+            except ValueError:
+                pass
+        else:
+            # 未给任何语言参数时沿用 config.STANZA_LANG；此时不启用显式语言校验。
+            language = config.STANZA_LANG
+        if args.language or args.lang:
+            expected_language = language
         directory = ensure_stanza_models(
             language,
             args.model_dir,
             args.package,
             refresh_resources=args.refresh_resources,
+            expected_language=expected_language,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)

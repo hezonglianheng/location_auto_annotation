@@ -188,6 +188,8 @@ langchain-protocol==0.0.19
     # via
     #   langchain-core
     #   langgraph-sdk
+langcodes==3.5.1
+    # via direction-verb-extraction
 langgraph==1.2.12
     # via
     #   direction-verb-extraction

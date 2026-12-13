@@ -7,6 +7,7 @@
 import argparse
 
 import config
+import language_check
 from corpus_metadata import SCREEN_PROMPT_FILES
 from extract.cli_constants import DEFAULT_FILTER_CONFIG, LEGACY_OUTPUT_NAME
 
@@ -119,15 +120,15 @@ def build_parser() -> argparse.ArgumentParser:
         "显式传入的路径不存在则报错；仅 stanza/spacy 链路读取，旧 ltp 链路忽略",
     )
     parser.add_argument("--input-max-chars", type=int, default=None, help="预分块字符上限，默认 5000")
-    parser.add_argument("--spacy-model", default=None, help="spaCy 模型名，默认 zh_core_web_sm")
+    parser.add_argument("--spacy-model", default=None, help="spaCy 模型名，默认按 --language 选择（zh/en/ja_core_*_sm）；显式指定时会校验模型语言")
     parser.add_argument("--spacy-model-dir", default=None, help="spaCy 模型目录，默认 config.SPACY_MODEL_DIR")
     parser.add_argument("--stanza-model-dir", default=None, help="Stanza 模型目录")
-    parser.add_argument("--stanza-lang", default=None, help="Stanza 语言代码，默认按 --language 推断")
     parser.add_argument(
         "--language",
         default=None,
-        help="语料语言：ISO 639-3（cmn/eng/jpn），也接受 zh/en/ja、zh-hans、中文名等别名；"
-        "省略时默认中文（cmn）。决定句法模型与 OMW 词网包，缺资源会自动下载。",
+        help="语料语言：ISO 639（1/2/3，如 cmn/eng/jpn、zho/chi）、BCP 47（zh-Hans、zh-Hant、zh-CN、en-US）"
+        "或项目别名（zh/en/ja、中文/英语/日本語 等）；省略时默认中文（cmn）。"
+        "决定句法模型与 OMW 词网包；指定后会在下载模型前校验模型声明语言。",
     )
     return parser
 
@@ -139,8 +140,8 @@ def parse_args(argv=None) -> argparse.Namespace:
 def prompt_language() -> str | None:
     """交互终端下询问语言；非 TTY（CI/管道）直接返回 None，避免阻塞。
 
-    回车空输入表示使用默认语言（config.DEFAULT_LANGUAGE，中文）。返回值保持用户
-    原样输入，由下游 ``config.normalize_language`` 统一校验别名。
+    回车空输入表示使用默认语言（language_check.DEFAULT_LANGUAGE，中文）。返回值保持用户
+    原样输入，由下游 ``language_check.normalize_language`` 统一校验别名。
     """
     import sys
 
@@ -148,7 +149,7 @@ def prompt_language() -> str | None:
         return None
     try:
         answer = input(
-            f"请输入语料语言（ISO 639-3：cmn/eng/jpn，默认 {config.DEFAULT_LANGUAGE}）："
+            f"请输入语料语言（ISO 639-3：cmn/eng/jpn，默认 {language_check.DEFAULT_LANGUAGE}）："
         ).strip()
     except (EOFError, KeyboardInterrupt):
         print()
@@ -169,7 +170,6 @@ def main(argv=None):
         "spacy_model",
         "spacy_model_dir",
         "stanza_model_dir",
-        "stanza_lang",
     ):
         value = getattr(args, key)
         if value is not None:

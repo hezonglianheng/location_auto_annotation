@@ -25,6 +25,7 @@ from typing import Any
 import json5
 
 import config
+import language_check
 from extract import wordnet_resources
 
 # 兼容旧调用方：原先的 HowNet 异常名仍可用，但语义已泛化为「语义闸门不可用」。
@@ -322,7 +323,7 @@ def policy_snapshot(kind: str) -> dict[str, Any]:
         "path": policy.path.as_posix(),
         "provider": "wordnet",
         "language_lexicons": {
-            iso3: profile.wn_lexicon for iso3, profile in config.LANGUAGE_PROFILES.items()
+            iso3: profile.wn_lexicon for iso3, profile in language_check.LANGUAGE_PROFILES.items()
         },
         "anchor_lexicon": config.WORDNET_ANCHOR_LEXICON,
         "roles": {name: spec.as_dict() for name, spec in policy.roles.items()},
@@ -405,8 +406,8 @@ class WordNetGate:
         force_load: bool = False,
     ) -> None:
         self.kind = kind
-        self.language = config.normalize_language(language or config.DEFAULT_LANGUAGE)
-        profile = config.language_profile(self.language)
+        self.language = language_check.normalize_language(language or language_check.DEFAULT_LANGUAGE)
+        profile = language_check.language_profile(self.language)
         if policy is None:
             path = Path(config.role_lexeme_path(kind))
             if not path.is_absolute():

@@ -1,14 +1,15 @@
 """按语言准备 Open Multilingual Wordnet（OMW）词网到项目内的 wn_data/。
 
-默认语言取 ``config.DEFAULT_LANGUAGE``（中文），语言解析与 ``extract --language``
+默认语言取 ``language_check.DEFAULT_LANGUAGE``（中文），语言解析与 ``extract --language``
 一致：ISO 639-3（cmn/eng/jpn），也接受 zh/en/ja、zh-hans、中文名等别名。资源计划
 由 ``extract.wordnet_resources`` 统一编排：目标语言词网 + 英文锚定词网 + CILI
-跨语言索引，版本全部取 ``config.LANGUAGE_PROFILES`` / ``config.WORDNET_CILI_RESOURCE``
+跨语言索引，版本全部取 ``language_check.LANGUAGE_PROFILES`` / ``config.WORDNET_CILI_RESOURCE``
 里的固定 spec（如 ``omw-cmn:2.0``、``cili:1.0``），不使用 ``latest``。
 
 设计要点：
 
-- **固定版本**：词网与索引的版本只来自 config，脚本不写死版本号或下载 URL。
+- **固定版本**：目标语言词网与英文锚定词网的版本来自 ``language_check.LANGUAGE_PROFILES``，
+  跨语言索引来自 ``config.WORDNET_CILI_RESOURCE``；脚本不写死版本号或下载 URL。
 - **离线导入**：有外网的机器下载完 ``downloads/`` 后，可把归档拷到目标机器，用
   ``--archive`` 导入；``--offline`` 则保证绝不联网，缺资源直接报错退出。
 - **来源清单**：每次成功准备都会写 ``resources.json``（spec、候选 URL、缓存归档、
@@ -37,6 +38,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import config
+import language_check
 from extract import semantic_gate
 from extract import wordnet_resources as resources
 
@@ -45,8 +47,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "--language",
-        default=config.DEFAULT_LANGUAGE,
-        help=f"语料语言（ISO 639-3：cmn/eng/jpn，也接受 zh/en/ja、中文名），默认 {config.DEFAULT_LANGUAGE}",
+        default=language_check.DEFAULT_LANGUAGE,
+        help=f"语料语言（ISO 639-3：cmn/eng/jpn，也接受 zh/en/ja、中文名），默认 {language_check.DEFAULT_LANGUAGE}",
     )
     parser.add_argument(
         "--kind",
@@ -141,14 +143,14 @@ def main(argv: list[str] | None = None) -> int:
 
     # 1. 语言解析必须在创建目录、联网或写文件之前完成。
     try:
-        iso3 = config.normalize_language(args.language)
+        iso3 = language_check.normalize_language(args.language)
     except ValueError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
 
     try:
         # 2. 生成资源计划：目标语言词网 + 英文锚定词网 + CILI。
-        profile = config.language_profile(iso3)
+        profile = language_check.language_profile(iso3)
         data_dir = resources.resolve_data_dir(args.data_dir)
         plan = resources.build_plan(profile, include_ili=not args.no_cili)
 

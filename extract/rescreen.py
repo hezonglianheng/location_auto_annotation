@@ -47,7 +47,9 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import config
-from extract import local_model_service, sentence_screening
+from extract import candidate_screening, local_model_service, sentence_screening
+from extract import records as record_schema
+from corpus_metadata import normalize_corpus_type
 from file_paths import atomic_write_text, validate_output_paths
 
 
@@ -123,6 +125,11 @@ class ErrorSelector:
     def matches_verdict(self, verdict: Any) -> bool:
         if not isinstance(verdict, dict):
             return False
+        if "grammar" in verdict or "semantic" in verdict:
+            # v3 screening 块：只有 error 才是可补判目标；已 pass/fail 不重跑。
+            if verdict.get("status") != sentence_screening.SCREENING_ERROR:
+                return False
+            return self.matches_reason(verdict.get("reason"))
         if verdict.get("source") == "llm":
             return False
         if sentence_screening.verdict_status(verdict) != sentence_screening.SCREENING_ERROR:
@@ -130,6 +137,24 @@ class ErrorSelector:
         return self.matches_reason(verdict.get("reason"))
 
     def matches_record(self, record: dict) -> bool:
+        if record_schema.is_v3_record(record):
+            if record_schema.summary_status(record) != sentence_screening.SCREENING_ERROR:
+                return False
+            for candidate in record.get("candidates") or ():
+                if not isinstance(candidate, dict):
+                    continue
+                if isinstance(candidate.get("error"), dict):
+                    continue
+                if isinstance(candidate.get("migration"), dict):
+                    if candidate["migration"].get("incomplete") is True:
+                        continue
+                role = (candidate.get("role_extract") or {}).get("status")
+                lexeme = (candidate.get("lexeme_check") or {}).get("status")
+                if role != "pass" or lexeme != "pass":
+                    continue
+                if self.matches_verdict(candidate.get("screening")):
+                    return True
+            return False
         if sentence_screening.screening_status(record) != sentence_screening.SCREENING_ERROR:
             return False
         block = record.get("screening")
@@ -158,8 +183,11 @@ class ErrorSelector:
         return types
 
 
-_CHECKPOINT_VERSION = 2
-"""checkpoint 结构版本；错误选择器不同或旧版 checkpoint 都要求重跑。"""
+_CHECKPOINT_VERSION = 1
+"""checkpoint 结构版本；错误选择器不同或未知版本 checkpoint 都要求重跑。
+
+只新增可选字段时不升版本，旧 checkpoint 缺少 ``record_format`` 仍可续跑。
+"""
 
 
 def _parse_error_types(values: list[str] | None) -> tuple[str, ...]:
@@ -200,6 +228,79 @@ def _encode_record(record: dict, original: bytes) -> bytes:
     return json.dumps(record, ensure_ascii=False).encode("utf-8") + _line_ending(original)
 
 
+def _validate_v3_record(
+    record: dict, input_path: Path, line_no: int, *, stage: str
+) -> None:
+    """声明为 v3 或形如 v3 的记录必须通过数据契约，不能降级成旧格式。"""
+    declared_v3 = record.get("schema_version") == record_schema.SCHEMA_VERSION
+    if not (declared_v3 or record_schema.is_v3_record(record)):
+        return
+    try:
+        record_schema.validate_record(record)
+    except ValueError as exc:
+        raise ValueError(
+            f"输入文件 {input_path} 第 {line_no} 行{stage}的 v3 记录不通过 validate_record：{exc}"
+        ) from exc
+
+
+def _record_format(record: dict) -> str:
+    """单条记录的文件级格式：声明 3.0 或形如 v3 即 v3，其余按旧格式。"""
+    if record.get("schema_version") == record_schema.SCHEMA_VERSION:
+        return "v3"
+    return "v3" if record_schema.is_v3_record(record) else "legacy"
+
+
+def _format_mismatch_error(
+    input_path: Path, line_no: int, current_format: str, known_format: str
+) -> ValueError:
+    return ValueError(
+        f"输入文件 {input_path} 第 {line_no} 行是 {current_format} 记录，"
+        f"但同一文件此前已出现 {known_format} 记录；请先统一格式再补判"
+    )
+
+
+def _note_record_format(
+    stats: dict[str, Any], record: dict, input_path: Path, line_no: int
+) -> None:
+    """维护文件级格式标记；同一文件出现两种格式时立即拒绝。"""
+    current_format = _record_format(record)
+    known_format = stats.get("record_format")
+    if known_format is None:
+        stats["record_format"] = current_format
+    elif known_format != current_format:
+        raise _format_mismatch_error(
+            input_path, line_no, current_format, known_format
+        )
+
+
+def _scan_prefix_format(
+    input_path: Path, input_offset: int
+) -> tuple[str | None, int]:
+    """扫描旧 checkpoint 已处理前缀的格式；返回 (格式, 已扫描物理行数)。
+
+    只有 checkpoint 缺少 ``record_format`` 时才会调用；空行跳过，前缀内部
+    混合格式按与正常读取相同的错误拒绝。返回值用于让续跑后的行号仍指向
+    原文件中的实际行。
+    """
+    with input_path.open("rb") as handle:
+        prefix = handle.read(input_offset)
+    prefix_stats: dict[str, Any] = {"record_format": None}
+    line_no = 0
+    for line_no, raw in enumerate(prefix.splitlines(), start=1):
+        if not raw.strip():
+            continue
+        try:
+            record = json.loads(raw)
+        except Exception as exc:  # noqa: BLE001 —— 前缀无法解析时不能猜格式
+            raise ValueError(
+                f"输入文件 {input_path} 第 {line_no} 行前缀不是合法 JSON：{exc!r}"
+            ) from exc
+        if not isinstance(record, dict):
+            raise ValueError(f"输入文件 {input_path} 第 {line_no} 行前缀不是 JSON 对象")
+        _note_record_format(prefix_stats, record, input_path, line_no)
+    return prefix_stats["record_format"], line_no
+
+
 def _new_stats() -> dict[str, Any]:
     return {
         "input_records": 0,
@@ -224,6 +325,7 @@ def _new_stats() -> dict[str, Any]:
         "rows_rescreened": 0,
         "resumed_from_input_offset": 0,
         "resumed_from_output_offset": 0,
+        "record_format": None,
     }
 
 
@@ -282,7 +384,16 @@ def _build_screener(args: argparse.Namespace) -> sentence_screening.SentenceScre
     if not config_path.is_file():
         raise FileNotFoundError(f"找不到筛选配置文件：{config_path}")
     family = config_path.stem
-    kind = args.screen_kind or sentence_screening.classify_family(family)
+    kind = args.screen_kind
+    if kind is None:
+        try:
+            from extract.rule_config import load_rule_set
+
+            kind = normalize_corpus_type(load_rule_set(str(config_path)).kind)
+        except Exception:  # noqa: BLE001 —— 旧格式再按文件名推断
+            kind = sentence_screening.classify_family(family)
+    else:
+        kind = normalize_corpus_type(kind)
     if kind is None:
         raise ValueError(
             f"无法从配置文件名 {family!r} 判断词类型；请用 --screen-kind 指定"
@@ -326,6 +437,12 @@ def _process(
     progress_every: int,
 ) -> dict[str, Any]:
     started = time.perf_counter()
+    prefix_physical_lines: int | None = None
+    if resume and stats.get("record_format") is None and input_offset > 0:
+        # 旧 checkpoint 没有格式标记：先扫描已处理前缀，避免漏检断点两侧的混合格式。
+        stats["record_format"], prefix_physical_lines = _scan_prefix_format(
+            input_path, input_offset
+        )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     mode = "r+b" if resume else "wb"
     with open(input_path, "rb") as source, open(partial_path, mode) as target:
@@ -338,6 +455,8 @@ def _process(
         source.seek(input_offset)
 
         line_no = stats.get("input_records", 0)
+        if prefix_physical_lines is not None:
+            line_no = max(line_no, prefix_physical_lines)
         chunks_done = 0
         while True:
             raw_lines: list[bytes] = []
@@ -358,6 +477,18 @@ def _process(
                     raise ValueError(f"输入第 {line_no} 行不是合法 JSON：{exc!r}") from exc
                 if not isinstance(record, dict):
                     raise ValueError(f"输入第 {line_no} 行不是 JSON 对象")
+                _note_record_format(stats, record, input_path, line_no)
+                _validate_v3_record(record, input_path, line_no, stage="补判前")
+                if record_schema.is_v3_record(record):
+                    screener_kind = getattr(screener, "kind", None)
+                    if screener_kind:
+                        actual = normalize_corpus_type(record.get("kind"))
+                        expected = normalize_corpus_type(screener_kind)
+                        if actual != expected:
+                            raise ValueError(
+                                f"输入第 {line_no} 行 kind={record.get('kind')!r} "
+                                f"与补判词类型 {screener_kind!r} 不一致"
+                            )
                 records.append(record)
 
             # 必须用改写前的原始字节长度推进输入偏移；否则续跑会从半行开始。
@@ -377,9 +508,20 @@ def _process(
                 selected_records.append(record)
 
             if selected_records:
-                rescreened_rows, retry_stats = screener.rescreen_rows(
-                    selected_records, selector.matches_verdict
-                )
+                v3_flags = [record_schema.is_v3_record(item) for item in selected_records]
+                if any(v3_flags) and not all(v3_flags):
+                    raise ValueError(
+                        "同一输入文件混有 v3 与旧格式记录；请先统一格式再补判"
+                    )
+                if all(v3_flags):
+                    rescreened_rows = selected_records
+                    retry_stats = candidate_screening.screen_candidates(
+                        selected_records, screener, retry=selector.matches_verdict
+                    )
+                else:
+                    rescreened_rows, retry_stats = screener.rescreen_rows(
+                        selected_records, selector.matches_verdict
+                    )
                 if len(rescreened_rows) != len(selected_records):
                     raise RuntimeError(
                         "补判返回行数与输入不一致，拒绝发布可能缺行的输出："
@@ -397,7 +539,20 @@ def _process(
                 for key in ("verdicts_retried", "verdicts_updated", "unmappable_verdicts", "rows_rescreened"):
                     stats[key] += int(retry_stats.get(key, 0))
                 for index, record in zip(selected_indices, rescreened_rows):
-                    status = sentence_screening.screening_status(record)
+                    _validate_v3_record(
+                        record,
+                        input_path,
+                        line_no - len(records) + index + 1,
+                        stage="写回前",
+                    )
+                    if record_schema.is_v3_record(record):
+                        raw_status = record_schema.summary_status(record)
+                        status = {
+                            "pass": sentence_screening.SCREENING_TRUE,
+                            "fail": sentence_screening.SCREENING_FALSE,
+                        }.get(raw_status, raw_status)
+                    else:
+                        status = sentence_screening.screening_status(record)
                     if status == sentence_screening.SCREENING_TRUE:
                         stats["repaired_true"] += 1
                     elif status == sentence_screening.SCREENING_FALSE:

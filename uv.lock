@@ -358,6 +358,7 @@ dependencies = [
     { name = "jsonlines" },
     { name = "langchain" },
     { name = "langchain-core" },
+    { name = "langcodes" },
     { name = "langgraph" },
     { name = "ltp" },
     { name = "matplotlib" },
@@ -403,6 +404,7 @@ requires-dist = [
     { name = "langchain-google-genai", marker = "extra == 'llm'", specifier = ">=4.4,<5" },
     { name = "langchain-openai", marker = "extra == 'llm'", specifier = ">=1.6,<2" },
     { name = "langchain-openrouter", marker = "extra == 'llm'", specifier = ">=0.2,<1" },
+    { name = "langcodes", specifier = ">=3.5,<4" },
     { name = "langgraph", specifier = ">=1.2,<2" },
     { name = "ltp", specifier = ">=4.2.14,<4.3" },
     { name = "matplotlib", specifier = ">=3.11,<3.12" },
@@ -893,6 +895,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/14/56/913599f2f9cec8524868929f12d72b2ede377a6056ca8a40a32bdadfa535/langchain_protocol-0.0.19.tar.gz", hash = "sha256:79d90a1425122ac87e8052e2ec054fbd09c3edbf341bdfb6397112a495c7bf8c", size = 6265, upload-time = "2026-08-26T21:12:00.703Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/80/c9/f6cbf357d48ccbd18bb394433b1fd7ad9be004eed9377ad08bb85777e5e6/langchain_protocol-0.0.19-py3-none-any.whl", hash = "sha256:4cdf879a492a35980fd859ae792d3c65458ccaae504e183c9a10d7eac1f0720f", size = 7327, upload-time = "2026-08-26T21:11:59.781Z" },
+]
+
+[[package]]
+name = "langcodes"
+version = "3.5.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a9/75/f9edc5d72945019312f359e69ded9f82392a81d49c5051ed3209b100c0d2/langcodes-3.5.1.tar.gz", hash = "sha256:40bff315e01b01d11c2ae3928dd4f5cbd74dd38f9bd912c12b9a3606c143f731", size = 191084, upload-time = "2025-12-02T16:22:01.627Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/dd/c1/d10b371bcba7abce05e2b33910e39c33cfa496a53f13640b7b8e10bb4d2b/langcodes-3.5.1-py3-none-any.whl", hash = "sha256:b6a9c25c603804e2d169165091d0cdb23934610524a21d226e4f463e8e958a72", size = 183050, upload-time = "2025-12-02T16:21:59.954Z" },
 ]
 
 [[package]]

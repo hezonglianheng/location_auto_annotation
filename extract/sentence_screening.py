@@ -30,7 +30,8 @@
                      error = LLM 调用/输出异常（落盘，不进入判定）
                      limit = 超出 LLM 发送上限、未判（落盘，不进入判定）
                      no_llm = 未使用 LLM 筛选（落盘，进入判定；旧语料也归入这一类）
-        extractable  true/false 时给布尔值；error/limit/no_llm 时为 None
+                     skip = 候选前序未通过、未送 LLM（v3 候选级，落盘，不进入判定）
+        extractable  true/false 时给布尔值；error/limit/no_llm/skip 时为 None
         verdicts     逐词判定明细。
     所有记录都会落盘；判定工作流按 ``screening_status`` 只取 true/no_llm。
 
@@ -83,9 +84,18 @@ SCREENING_LIMIT = "limit"
 """达到 LLM 发送条数上限、未送模型（仍落盘，但不进入判定工作流）"""
 SCREENING_NO_LLM = "no_llm"
 """未使用 LLM 筛选（提示语为空、--no-llm-screen，或旧语料无 screening 字段）"""
+SCREENING_SKIP = "skip"
+"""候选未送筛（前序步骤未通过）；v3 记录按候选汇总时保留，不折成 false"""
 
 SCREENING_STATUSES = frozenset(
-    {SCREENING_TRUE, SCREENING_FALSE, SCREENING_ERROR, SCREENING_LIMIT, SCREENING_NO_LLM}
+    {
+        SCREENING_TRUE,
+        SCREENING_FALSE,
+        SCREENING_ERROR,
+        SCREENING_LIMIT,
+        SCREENING_NO_LLM,
+        SCREENING_SKIP,
+    }
 )
 JUDGEMENT_SCREENING_STATUSES = frozenset({SCREENING_TRUE, SCREENING_NO_LLM})
 """判定工作流只接受这两类语料"""
@@ -377,13 +387,20 @@ def _sentence_text(record: dict) -> str:
 
 
 def screening_status(record: dict) -> str:
-    """一条语料的筛选状态（五类之一），兼容没有 screening 的旧语料
+    """一条语料的筛选状态（true/false/error/limit/no_llm/skip），兼容旧语料
 
+    v3 记录按候选汇总：pass→true、fail→false，其余状态（error/limit/no_llm/skip）
+    原样返回；skip 表示候选未送筛，不等于模型判假。
     新记录以 ``screening.status`` 为准；旧记录（本轮改造前产出）没有 status，
     按 ``extractable`` 与 ``source`` 推导。只有**完全没有 screening 字段**的旧语料才视为
     no_llm；screening 存在但形状/状态无法识别时一律按 error，避免把元数据损坏的语料放进
     判定工作流。
     """
+    from extract import records as record_schema
+
+    if record_schema.is_v3_record(record):
+        status = record_schema.summary_status(record)
+        return {"pass": SCREENING_TRUE, "fail": SCREENING_FALSE}.get(status, status)
     if "screening" not in record:
         return SCREENING_NO_LLM
     block = record.get("screening")
@@ -410,7 +427,14 @@ def screening_status(record: dict) -> str:
 
 
 def is_judgement_eligible(record: dict) -> bool:
-    """判定工作流是否可以使用这条语料：只接受 true 与 no_llm"""
+    """判定工作流是否可以使用这条语料：只接受 true 与 no_llm
+
+    v3 按候选独立准入：至少一个候选通过前两阶段且筛选为 pass/no_llm。
+    """
+    from extract import records as record_schema
+
+    if record_schema.is_v3_record(record):
+        return bool(record_schema.eligible_candidates(record))
     return screening_status(record) in JUDGEMENT_SCREENING_STATUSES
 
 
@@ -533,6 +557,7 @@ class SentenceScreener:
             "error_records": 0,
             "limit_records": 0,
             "no_llm_records": 0,
+            "skip_records": 0,
             "cache_hits": 0,
             "requests": 0,
             "batches": 0,
@@ -961,12 +986,43 @@ class SentenceScreener:
             SCREENING_ERROR: "error_records",
             SCREENING_LIMIT: "limit_records",
             SCREENING_NO_LLM: "no_llm_records",
+            SCREENING_SKIP: "skip_records",
         }.get(status)
         if key:
             with self._stats_lock:
                 self._stats[key] += 1
 
     # -- 对外 --------------------------------------------------------------
+    def note_candidate_row(self, statuses: list[str]) -> None:
+        """记录一条 v3 记录按候选筛选后的计数（每条记录调用一次）。
+
+        候选级与句级分开：``extractable/not_extractable`` 按候选累加；
+        ``true_records`` 等六个句级分桶按整句汇总状态只加一次。分桶优先级复用
+        ``records.SUMMARY_PRIORITY``，且六个分桶之和恒等于 ``records``：
+        skip（候选全部未送筛）单独成桶，不伪装成 pass/fail。
+        """
+        from extract import records as record_schema
+
+        keys = {
+            SCREENING_TRUE: "true_records",
+            SCREENING_FALSE: "false_records",
+            SCREENING_ERROR: "error_records",
+            SCREENING_LIMIT: "limit_records",
+            SCREENING_NO_LLM: "no_llm_records",
+            SCREENING_SKIP: "skip_records",
+        }
+        summary = next(
+            (status for status in record_schema.SUMMARY_PRIORITY if status in statuses),
+            SCREENING_SKIP,
+        )
+        key = keys[{"pass": SCREENING_TRUE, "fail": SCREENING_FALSE}.get(summary, summary)]
+        with self._stats_lock:
+            self._stats["records"] += 1
+            self._stats["targets"] += len(statuses)
+            self._stats["extractable"] += statuses.count("pass")
+            self._stats["not_extractable"] += statuses.count("fail")
+            self._stats[key] += 1
+
     def screen_items(self, items: list[dict]) -> list[dict]:
         """筛选已明确定位的句子/词/三元组，替换阶段也复用同一批处理、缓存与预算。
 

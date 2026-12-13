@@ -19,6 +19,7 @@ import re
 from typing import Iterable, Iterator
 
 import config
+import language_check
 from syntax_backend.types import SourceRef, TextBlock
 
 WHITESPACE_RE = re.compile(
@@ -151,9 +152,9 @@ def preblock_texts(text: str) -> list[str]:
 def _script_allowed(sentence: str, language: str | None) -> bool:
     """按语言判断句子是否含有可分析的文字，避免把非中文语料误判为 no_chinese。"""
     try:
-        iso3 = config.normalize_language(language or config.DEFAULT_LANGUAGE)
+        iso3 = language_check.normalize_language(language or language_check.DEFAULT_LANGUAGE)
     except ValueError:
-        iso3 = config.DEFAULT_LANGUAGE
+        iso3 = language_check.DEFAULT_LANGUAGE
     if iso3 == "cmn":
         # 保持历史口径：纯 ASCII 或含汉字。
         return sentence.isascii() or bool(re.search(r"[\u4e00-\u9fff]", sentence))

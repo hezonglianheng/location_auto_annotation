@@ -8,12 +8,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 
-import config
+import language_check
 from syntax_backend.alignment import canonicalize_tokens
 from syntax_backend.model_downloads import ensure_spacy_model
 from syntax_backend.types import (
@@ -40,16 +39,24 @@ class SpacyBackend:
                 import spacy
             except Exception as exc:  # noqa: BLE001
                 raise RuntimeError("无法导入 spacy；请先安装 spacy>=3.8,<3.9") from exc
-            profile = config.language_profile(
+            profile = language_check.language_profile(
                 self.settings.iso_language or self.settings.language
             )
             model = self.settings.model_name or profile.spacy_model
-            raw = Path(model).expanduser()
+            expected_language = None
+            if self.settings.language_explicit:
+                raw = self.settings.language_tag or self.settings.iso_language
+                if raw:
+                    expected_language = language_check.spacy_language_code(raw)
             try:
-                model_path = (
-                    raw.resolve()
-                    if raw.is_dir()
-                    else ensure_spacy_model(model, self.settings.spacy_model_dir)
+                model_path = ensure_spacy_model(
+                    model,
+                    self.settings.spacy_model_dir,
+                    **(
+                        {"expected_language": expected_language}
+                        if expected_language
+                        else {}
+                    ),
                 )
                 self._nlp = spacy.load(str(model_path), disable=["ner"])
             except Exception as exc:  # noqa: BLE001

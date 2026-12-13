@@ -130,6 +130,10 @@ class BackendSettings:
     split_config_path: str | None = None
     batch_size: int = 32
     iso_language: str | None = None
+    language_tag: str | None = None
+    """用户显式传入的语言规范化标签；未显式指定时为 None。"""
+    language_explicit: bool = False
+    """是否由用户显式指定了 --language；用于决定是否强制做模型语言预检。"""
 
     def fingerprint_payload(self) -> dict[str, Any]:
         return {
@@ -137,6 +141,8 @@ class BackendSettings:
             "device": self.device,
             "language": self.language,
             "iso_language": self.iso_language,
+            "language_tag": self.language_tag,
+            "language_explicit": self.language_explicit,
             "model_dir": self.model_dir,
             "model_name": self.model_name,
             "spacy_model_dir": self.spacy_model_dir,
@@ -206,10 +212,18 @@ class SelectionResult:
     status: str
     selected: Candidate | None = None
     attempts: tuple[dict[str, Any], ...] = ()
+    attempt_candidates: tuple[Candidate | None, ...] = ()
+    """与 ``attempts`` 等长：每个尝试真正构造出的结构解；无匹配处为 None。
+
+    同一规则同一变体可能产生多个解，``candidate_id`` 会重复，不能拿它当唯一键；
+    这里按尝试顺序保存，供 ``records.stage_evidence`` 取最后一次实际解。
+    """
 
     def __post_init__(self) -> None:
         if self.status not in {"selected", "rejected", "error"}:
             raise ValueError(f"未知 SelectionResult.status：{self.status!r}")
+        if self.attempt_candidates and len(self.attempt_candidates) != len(self.attempts):
+            raise ValueError("attempt_candidates 必须与 attempts 等长")
 
 
 class SyntaxBackend(Protocol):

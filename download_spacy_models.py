@@ -1,12 +1,14 @@
-"""下载 spaCy 中文模型到项目内的 ``spacy_models/``。
+"""下载 spaCy 模型到项目内的 ``spacy_models/``。
 
-默认下载 ``zh_core_web_sm``。脚本把官方 wheel 中的模型数据目录解压到
+默认下载 ``zh_core_web_sm``；可用 ``--language`` 选择中英日默认模型，并在
+下载前校验模型声明的语言。脚本把官方 wheel 中的模型数据目录解压到
 ``spacy_models/<模型名>/``，再交给 ``spacy.load(目录)`` 使用；不会把模型安装进
 当前 Python 环境。已存在完整模型时直接复用，``--force`` 可强制重下。
 
 示例：
     python download_spacy_models.py
     python download_spacy_models.py --model zh_core_web_sm --model-dir spacy_models
+    python download_spacy_models.py --language zh-Hant
     python download_spacy_models.py --wheel ./zh_core_web_sm-3.8.0-py3-none-any.whl
 """
 
@@ -21,6 +23,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import config
+import language_check
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -33,7 +36,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--language",
         default=None,
-        help="语料语言（ISO 639-3：cmn/eng/jpn，也接受 zh/en/ja）；用于选择默认模型",
+        help="语料语言（ISO 639-3/BCP 47/别名，如 cmn、zh-Hant、en、ja）；"
+        "用于选择默认模型，并在下载前校验模型声明语言",
     )
     parser.add_argument(
         "--model-dir",
@@ -62,20 +66,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     from syntax_backend.model_downloads import ensure_spacy_model
 
-    model = args.model
-    if not model:
-        model = (
-            config.language_profile(args.language).spacy_model
-            if args.language
-            else config.SPACY_MODEL
-        )
     try:
+        parsed = language_check.parse_language(args.language) if args.language else None
+        model = args.model or (parsed.profile.spacy_model if parsed else config.SPACY_MODEL)
+        expected_language = parsed.profile.spacy_lang if parsed else None
         directory = ensure_spacy_model(
             model,
             args.model_dir,
             force=args.force,
             version=args.version,
             wheel=args.wheel,
+            expected_language=expected_language,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)

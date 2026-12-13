@@ -6,8 +6,9 @@
 
 import hashlib
 import os
-from dataclasses import dataclass
 from pathlib import Path
+
+# 语言输入的校验与转换在 language_check.py；本文件只保留配置数据。
 
 SENTENCE_LEN_LOWER_BOUND = 10
 """句子长度下界，单位为字符数"""
@@ -524,13 +525,7 @@ SPACY_MODEL_DIR = os.environ.get("SPACY_MODEL_DIR") or str(
 `spacy_models/<模型名>/`。extract 使用 spaCy 后端时首次需要模型会自动下载；
 也可用 SPACY_MODEL_DIR 环境变量覆盖。该目录已在 .gitignore 中忽略。"""
 
-# ---- 多语言（ISO 639）与词网资源 ----
-# 语言标准采用 ISO 639-3（https://iso639-3.sil.org/）：cmn=普通话、eng=英语、
-# jpn=日语。命令行也可用常见的 ISO 639-1 别名（zh/en/ja）、BCP-47 变体
-# （zh-hans/zh-cn）或中文名。统一在这里转换，不在后端散落语言分支。
-DEFAULT_LANGUAGE = "cmn"
-"""默认语言（ISO 639-3）：普通话。"""
-
+# ---- 词网资源与语义策略 ----
 WORDNET_DATA_DIR = os.environ.get("WN_DATA_DIR") or str(_PROJECT_ROOT / "wn_data")
 """wn/OMW 词网的本地数据目录，默认项目根目录下的 wn_data/。
 
@@ -558,105 +553,6 @@ SEMANTIC_OOV_POLICY = "uncertain"
 
 SEMANTIC_SKIP_UPOS = frozenset({"PROPN", "PRON"})
 """这些词性跳过语义校验：专名与代词不依赖词网义项，交给专名/指代规则处理。"""
-
-
-@dataclass(frozen=True)
-class LanguageProfile:
-    """一种语言在句法后端、spaCy 与词网之间的映射。"""
-
-    iso3: str
-    label: str
-    stanza_code: str
-    spacy_model: str
-    spacy_lang: str
-    wn_lexicon: str
-    wn_expand: str = WORDNET_ANCHOR_LEXICON
-
-
-LANGUAGE_PROFILES: dict[str, LanguageProfile] = {
-    "cmn": LanguageProfile(
-        iso3="cmn",
-        label="中文（普通话）",
-        stanza_code="zh-hans",
-        spacy_model="zh_core_web_sm",
-        spacy_lang="zh",
-        wn_lexicon="omw-cmn:2.0",
-    ),
-    "eng": LanguageProfile(
-        iso3="eng",
-        label="English",
-        stanza_code="en",
-        spacy_model="en_core_web_sm",
-        spacy_lang="en",
-        wn_lexicon="omw-en:2.0",
-    ),
-    "jpn": LanguageProfile(
-        iso3="jpn",
-        label="日本語",
-        stanza_code="ja",
-        spacy_model="ja_core_news_sm",
-        spacy_lang="ja",
-        wn_lexicon="omw-ja:2.0",
-    ),
-}
-"""中/英/日语言转换表；键为 ISO 639-3。新增语言时在这里补一项即可。"""
-
-LANGUAGE_ALIASES: dict[str, str] = {
-    # 中文
-    "cmn": "cmn",
-    "zh": "cmn",
-    "zho": "cmn",
-    "chi": "cmn",
-    "zh-hans": "cmn",
-    "zh-cn": "cmn",
-    "zh-sg": "cmn",
-    "zh-hant": "cmn",
-    "zh-tw": "cmn",
-    "zh-hk": "cmn",
-    "chinese": "cmn",
-    "中文": "cmn",
-    "汉语": "cmn",
-    "普通话": "cmn",
-    # 英文
-    "eng": "eng",
-    "en": "eng",
-    "english": "eng",
-    "英文": "eng",
-    "英语": "eng",
-    # 日文
-    "jpn": "jpn",
-    "ja": "jpn",
-    "jp": "jpn",
-    "japanese": "jpn",
-    "日文": "jpn",
-    "日语": "jpn",
-    "日本語": "jpn",
-}
-
-
-def normalize_language(value: str | None) -> str:
-    """把命令行/配置里的语言写法归一成 ISO 639-3。
-
-    Raises:
-        ValueError: 语言为空或不在支持列表里；在下载任何资源前就失败。
-    """
-    raw = str(value or "").strip()
-    if not raw:
-        raise ValueError("语言不能为空；可用：" + "、".join(sorted(LANGUAGE_PROFILES)))
-    key = raw.replace("_", "-").lower()
-    if key not in LANGUAGE_ALIASES:
-        raise ValueError(
-            f"不支持的语言 {value!r}；可用 ISO 639-3："
-            + "、".join(sorted(LANGUAGE_PROFILES))
-            + "（也接受 zh/en/ja 等别名）"
-        )
-    return LANGUAGE_ALIASES[key]
-
-
-def language_profile(value: str | None = None) -> LanguageProfile:
-    """返回语言档案；None 或空值退回 ``DEFAULT_LANGUAGE``。"""
-    iso3 = normalize_language(value or DEFAULT_LANGUAGE)
-    return LANGUAGE_PROFILES[iso3]
 
 
 TOKEN_SPLIT_CONFIG = "config_files/localization/split_rules.json5"
@@ -705,9 +601,11 @@ SEMANTIC_WORD_CACHE_MAX_SIZE = 10000
 """词网查询结果缓存上限（按语言/词网/词性/政策区分）。"""
 SEMANTIC_ANCESTOR_CACHE_MAX_SIZE = 10000
 """词网上位路径缓存上限。"""
-EXTRACT_SCHEMA_VERSION = "2.1"
-"""新语料记录 schema 版本。
+EXTRACT_SCHEMA_VERSION = "3.0"
+"""新语料记录 schema 版本（与 ``extract.records.SCHEMA_VERSION`` 同一口径）。
 
 2.1：语义闸门从 HowNet 迁移到 Open Multilingual Wordnet；新增 lemma/upos 证据与
       ``uncertain``（词网查不到、记为疑惑并放行）标记。
+3.0：句子 + 候选数组；每个候选记录 role_extract / lexeme_check / screening 三阶段，
+      主文件保留所有发现的候选，不再用 match_tree/grounding/verdicts 分块表达。
 """

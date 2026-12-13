@@ -186,6 +186,7 @@ def select_for_anchor(
     """按规则顺序尝试，首次通过即停止该锚点后续规则/候选。"""
     kind = kind or engine.rule_set.kind
     attempts: list[dict[str, Any]] = []
+    attempt_candidates: list[Candidate | None] = []
     for rule in engine.rule_set.rules_for(engine.backend):
         candidates = engine.candidates_for_rule(doc, rule.id, anchor_index=anchor.index)
         if not candidates:
@@ -195,20 +196,46 @@ def select_for_anchor(
                     "status": "no_structural_match",
                 }
             )
+            attempt_candidates.append(None)
             continue
         for candidate in candidates:
-            verdict = confirm_candidate(candidate, gate, kind)
+            try:
+                verdict = confirm_candidate(candidate, gate, kind)
+            except SemanticGateUnavailable:
+                raise
+            except Exception as exc:  # noqa: BLE001 —— 单候选工程故障保留已完成证据
+                attempts.append(
+                    {
+                        "candidate_id": candidate.candidate_id,
+                        "rule_id": candidate.rule_id,
+                        "variant_id": candidate.variant_id,
+                        "stage": "lexeme_check",
+                        "status": "error",
+                        "reason": repr(exc),
+                    }
+                )
+                attempt_candidates.append(candidate)
+                return SelectionResult(
+                    anchor=anchor,
+                    status="error",
+                    selected=None,
+                    attempts=tuple(attempts),
+                    attempt_candidates=tuple(attempt_candidates),
+                )
             attempts.append(verdict)
+            attempt_candidates.append(candidate)
             if verdict["ok"]:
                 return SelectionResult(
                     anchor=anchor,
                     status="selected",
                     selected=candidate,
                     attempts=tuple(attempts),
+                    attempt_candidates=tuple(attempt_candidates),
                 )
     return SelectionResult(
         anchor=anchor,
         status="rejected",
         selected=None,
         attempts=tuple(attempts),
+        attempt_candidates=tuple(attempt_candidates),
     )

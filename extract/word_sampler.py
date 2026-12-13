@@ -144,7 +144,6 @@ def derive_vocab(expressions: str | Path, prefixes: tuple[str, ...] | None) -> t
 
 def target_nodes(record: dict, vocab: set[str]) -> list[dict]:
     """一条记录里被提取出来的目标词节点，按 index 升序返回
-
     递归 walk match_tree 的每个节点与其 children，收 word 落在词表里的节点。子节点也要看：
     *_complement 规则的搭配动词在根上、趋向动词在子节点里（见模块 docstring）。
 
@@ -175,7 +174,10 @@ def target_nodes(record: dict, vocab: set[str]) -> list[dict]:
     哪条筛选规则命中、待改写的词是哪个」，服务于改写环节；本模块要的是「哪个词是方位词/趋向动词」，
     两者在 *_complement 规则上不是同一个词（详见模块 docstring）。
     """
-    by_index: dict[int, str] = {}
+    from spatial_records import consumer_view
+
+    record = consumer_view(record)
+    by_index: dict[int, tuple[str, object, object]] = {}
     stack: list[tuple[object, object | None]] = [(node, None) for node in record.get("match_tree") or []]
     while stack:
         node, parent = stack.pop()
@@ -185,9 +187,17 @@ def target_nodes(record: dict, vocab: set[str]) -> list[dict]:
         word = node.get("word")
         parent_word = parent.get("word") if isinstance(parent, dict) else None
         if isinstance(index, int) and word in vocab and parent_word not in vocab:
-            by_index.setdefault(index, word)
+            by_index.setdefault(index, (word, node.get("span"), node.get("candidate_index")))
         stack.extend((child, node) for child in node.get("children") or [])
-    return [{"index": index, "word": word} for index, word in sorted(by_index.items())]
+    result = []
+    for index, (word, span, candidate_index) in sorted(by_index.items()):
+        node = {"index": index, "word": word}
+        if isinstance(span, (list, tuple)) and len(span) == 2:
+            node["span"] = list(span)
+        if isinstance(candidate_index, int) and not isinstance(candidate_index, bool):
+            node["candidate_index"] = candidate_index
+        result.append(node)
+    return result
 
 
 def target_words(record: dict, vocab: set[str]) -> list[str]:
@@ -254,6 +264,9 @@ def scan_by_word(corpus: Path, vocab: set[str]) -> tuple[dict[str, list[int]], d
                 continue
             counts["total"] += 1
             record = json.loads(line)
+            from spatial_records import consumer_view
+
+            record = consumer_view(record)
             if not is_judgement_eligible(record):
                 counts["ineligible"] += 1
                 continue
@@ -332,10 +345,13 @@ def write_sample(corpus: Path, chosen: dict[int, list[str]], out_path: Path) -> 
             if not words:
                 continue
             record = json.loads(line)
-            if not is_judgement_eligible(record):
+            from spatial_records import consumer_view
+
+            view = consumer_view(record)
+            if not is_judgement_eligible(view):
                 # 正常情况下扫描阶段已排除；这里兜住两遍读取之间文件被换掉的情形。
                 continue
-            source_line_no = record.get("source_line_no")
+            source_line_no = view.get("source_line_no")
             if isinstance(source_line_no, bool) or not isinstance(source_line_no, int) or source_line_no < 1:
                 source_line_no = line_no
             out.write(

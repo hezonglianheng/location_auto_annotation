@@ -48,6 +48,13 @@ class StanzaBackend:
             ) from exc
 
         model_dir = self.settings.model_dir
+        expected_language = None
+        if self.settings.language_explicit:
+            raw = self.settings.language_tag or self.settings.iso_language
+            if raw:
+                import language_check
+
+                expected_language = language_check.stanza_language_code(raw)
         if model_dir:
             # 首次真正需要模型时才检查/补齐；仅导入或 --help 不会触发下载。
             # 用返回目录而不是原始字符串，确保 `~` 等写法与下载位置一致。
@@ -56,6 +63,11 @@ class StanzaBackend:
                     self.settings.language,
                     model_dir,
                     self.settings.package,
+                    **(
+                        {"expected_language": expected_language}
+                        if expected_language
+                        else {}
+                    ),
                 )
             )
 

@@ -17,7 +17,7 @@
 
 - Stanza / spaCy 提取时，`-f` 指向 `dependency_rules.json5`。[规则加载器](../extract/rule_config.py) 根据规则文件所在目录推导语料类型，再由 [`config.role_lexeme_path()`](../config.py) 定位仓库下的 `config_files/<类型>/role_lexeme.json5`。即使把依存规则复制到别处，也不会自动改读副本旁的语义文件。
 - [依存规则](dependency_rules.md)用 `node` 指定角色对应的词，用 `required` 规定角色能否缺失。两类规则都要求 `figure.required` 为 `true`。这里的 `roles.figure.enabled` 只决定找到目标物后是否查词网，关闭检查不会删除目标物，也不会让它变成可选角色。
-- `--language` 选择**待查词**的词网：`cmn` → `omw-cmn:2.0`，`eng` → `omw-en:2.0`，`jpn` → `omw-ja:2.0`。**配置里的根词一律用英文**，在 `omw-en:2.0` 中查找。映射见 [`LANGUAGE_PROFILES`](../config.py)。
+- `--language` 选择**待查词**的词网：`cmn` → `omw-cmn:2.0`，`eng` → `omw-en:2.0`，`jpn` → `omw-ja:2.0`。**配置里的根词一律用英文**，在 `omw-en:2.0` 中查找。映射见 [`LANGUAGE_PROFILES`](../language_check.py)。
 
 ## 2. 照着填一份配置
 

@@ -2,7 +2,7 @@
     // 语义角色 × 词网根概念配置（方位词链路）
     //
     // 语义后端：Open Multilingual Wordnet（OMW）。全部查询使用句法后端给出的 lemma，
-    // 并按语言选择词网（见 config.py 的 LANGUAGE_PROFILES）。
+    // 并按语言选择词网（见 language_check.py 的 LANGUAGE_PROFILES）。
     //
     // concepts.*.omw.roots 用英文 lemma + 词性描述根概念；启动时会解析成 ILI，
     // 再与非英语词条的 ILI 跨语言比较。写根概念会同时接受它的全部下位概念。

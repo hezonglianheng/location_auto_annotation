@@ -2,7 +2,7 @@
 
 设计要点（对应 2026 年 Open Multilingual Wordnet / Cygnet 调研结论）：
 
-- **版本固定**：语言与词网的对应关系只来自 ``config.LANGUAGE_PROFILES``，全部写成
+- **版本固定**：语言与词网的对应关系只来自 ``language_check.LANGUAGE_PROFILES``，全部写成
   ``omw-cmn:2.0`` / ``omw-en:2.0`` 这类带版本号的 spec，不使用 ``latest``；
   跨语言索引固定为 ``config.WORDNET_CILI_RESOURCE``（``cili:1.0``）。
 - **只依赖 wn 客户端**：``wn.download`` 会把原始归档缓存到 ``<data_dir>/downloads/``
@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import config
+import language_check
 
 MANIFEST_NAME = "resources.json"
 """来源清单文件名，位于词网数据目录根部。"""
@@ -130,7 +131,7 @@ def resolve_data_dir(value: str | Path | None = None) -> Path:
 
 
 def build_plan(
-    profile: config.LanguageProfile, *, include_ili: bool = True
+    profile: language_check.LanguageProfile, *, include_ili: bool = True
 ) -> tuple[str, ...]:
     """按语言生成资源计划：目标语言词网 + 英文锚定词网 + CILI。"""
     specs: list[str] = [profile.wn_lexicon, profile.wn_expand]
@@ -139,7 +140,7 @@ def build_plan(
     return tuple(dict.fromkeys(spec for spec in specs if spec))
 
 
-def bundle_spec(profile: config.LanguageProfile) -> str:
+def bundle_spec(profile: language_check.LanguageProfile) -> str:
     """整包下载的 OMW spec（如 ``omw:2.0``），版本取自语言词网 spec。"""
     version = profile.wn_lexicon.partition(":")[2] or "2.0"
     return f"omw:{version}"

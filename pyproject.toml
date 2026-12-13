@@ -19,6 +19,8 @@ dependencies = [
     # 离线句法分析 / SVG 绘图（analyze_tools/stanza_analysis、spacy_analysis）
     "stanza>=1.14,<1.15",
     "matplotlib>=3.11,<3.12",
+    # 语言标签解析（ISO 639 / BCP 47）；不安装 [data] extra
+    "langcodes>=3.5,<4",
     # Agent / 图
     "langchain>=1.4,<2",
     "langchain-core>=1.6,<2",

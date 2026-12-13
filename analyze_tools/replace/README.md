@@ -36,11 +36,15 @@ A 为原句侧，B 为改写句侧；以下每列均有 `A`、`B` 前缀，并�
 
 ```text
 句子, 切片, 关注词, 关注词下标, 目标物, 参照物, 动词,
-判定, 语法正确, 空间自洽, 理由, 判定来源
+判定, 句法语义合理, 理由, 判定来源
 ```
 
-例如 `A句子`、`B句子`、`A判定`、`B判定`、`B理由`。切片写为 JSON 数组，token 下标从 0 开始。
+例如 `A句子`、`B句子`、`A判定`、`B判定`、`A句法语义合理`、`B理由`。切片写为 JSON 数组，token 下标从 0 开始。
 理由中的逗号/换行由标准 CSV 引号保留，不能按文本行数估计 CSV 记录数。
+
+读取时同时接受旧表头：每侧 `语法正确` + `空间自洽` 两列。新旧表头不能混用
+（同一侧或 A/B 两侧分别使用新旧格式都会报错），旧表头只出现一半也会明确报错，
+不会把缺列静默当成空值。
 
 ### 字段来源
 
@@ -49,14 +53,20 @@ A 为原句侧，B 为改写句侧；以下每列均有 `A`、`B` 前缀，并�
 | 替换词 | `candidate.replacement` |
 | 句对状态 | `pair_screening.status` |
 | A/B 判定 | `pair_screening.a/b.extractable` |
-| A/B 语法正确、空间自洽、理由、来源 | `pair_screening.a/b.grammatical`、`spatial_coherent`、`reason`、`source` |
+| A/B 句法语义合理 | `pair_screening.a/b.grammar_semantic`；旧句对读取 `grammatical` + `semantic`（旧句对也可能写作 `spatial_coherent`）并合并 |
+| A/B 理由、来源 | `pair_screening.a/b.extractable_reason`、`source`；导出和比较仅在缺少 `extractable_reason` 时回读旧 `reason`，新值为空时保留空值 |
 | A/B 关注词、下标 | `focus_word` / `focus_word_b` 的 `word`、`index` |
 | A/B 句子、切片 | `pair.a/b.sentence`、`slice`；句子缺失时可由同侧切片拼接 |
 | A/B 三元组 | 同侧关注词的 `grounding`，缺失/null 时回退同侧 `pair.a/b.grounding` |
 
+新数据只写 `grammar_semantic`。旧 JSONL/旧 CSV 的 `grammatical` 与 `semantic`/`spatial_coherent`
+由 `extract.records.grammar_semantic_value()` 按原准入口径合并：任一明确 `false` → `false`，
+两项都为 `true` → `true`，其余（缺键、`null`）→ 未判定。合并只是历史准入状态的等价投影，
+不代表用新判据重判过旧语料。
+
 布尔值只接受真正的 `true`/`false`/`null`。CSV 中 `true`、`false` 为小写文本，`null` 为空串，
 **不会写成 false**。缺失角色也为空，不猜测补齐；趋向动词的 verb 为空不导致整条句对被丢弃。
-保存的是原始模型字段与原始句对状态，不根据分析器自行重算通过/失败。
+保存的是原始模型字段（旧双键按上述契约合并为单列）与原始句对状态，不根据分析器自行重算通过/失败。
 CSV 读取支持超过标准库默认 128 KiB 的长字段（上限 `2^31-1` 字符），结束或报错后恢复进程原来的字段上限。
 
 ### 参数与退出码
@@ -95,7 +105,7 @@ python analyze_tools/replace/compare_replace_pairs.py run_a.jsonl run_b.jsonl ru
 
 - **主字段一致率**：共同 key 中 `(A.extractable, B.extractable, pair_screening.status)` 三项全部相同的比例。
   两侧相同的空值也属于字段相同，**这不代表句对合格率，更不表示两次模型均已判定**。
-- **A/B 布尔一致率**：分别对 extractable、grammatical、spatial_coherent 计算；只纳入左右文件均为布尔值的项，
+- **A/B 布尔一致率**：分别对 extractable、grammar_semantic 计算；只纳入左右文件均为布尔值的项，
   单独列出涉及未判定数量、true→false 和 false→true。无可比较布尔项时为 `N/A (0/0)`。
 - 句对状态逐值比较，单列状态分布和状态转移，不把 error/limit/no_llm 简化成 false。
 - A/B 三元组文本、句子、切片、标识上下文变化单独统计，不纳入主字段一致率。
@@ -134,5 +144,5 @@ python analyze_tools/replace/compare_replace_pairs.py run_a.jsonl run_b.jsonl ru
 
 ## 输入保护
 
-缺失或重复 `candidate_key`、extract 原句、未知 schema、非法布尔值、损坏 JSON/CSV、关注词与切片/替换词不一致会报错，
-包含文件和行号；CSV 报错使用物理行号。不要把旧工具错误导出的 replace 逐词 CSV 交给此工具，必须从原始句对重新导出。
+缺失或重复 `candidate_key`、extract 原句、未知 schema、非法布尔值、损坏 JSON/CSV、关注词与切片/替换词不一致、
+CSV 新旧表头混用或旧表头只出现一半会报错，包含文件和行号；CSV 报错使用物理行号。不要把旧工具错误导出的 replace 逐词 CSV 交给此工具，必须从原始句对重新导出。

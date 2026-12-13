@@ -3,7 +3,7 @@
 """按 candidate_key 比较 replace 句对，输出两两明细 CSV 与 summary.md。
 
 输入必须显式指定，支持 replace JSONL 与 export_replace_pairs_csv.py 导出的 CSV 混用。
-主一致性比较 A.extractable、B.extractable 和 pair_screening.status；语法、空间自洽、
+主一致性比较 A.extractable、B.extractable 和 pair_screening.status；句法语义、
 三元组及文本变化单列统计，不把未判定当成 false，也不按句对出现顺序强行配对。
 
 用法：
@@ -40,10 +40,8 @@ DEFAULT_MAX_FILES = 20
 BOOLEAN_FIELDS = {
     "a_extractable": ("A判定", "a", "extractable"),
     "b_extractable": ("B判定", "b", "extractable"),
-    "a_grammatical": ("A语法正确", "a", "grammatical"),
-    "b_grammatical": ("B语法正确", "b", "grammatical"),
-    "a_spatial_coherent": ("A空间自洽", "a", "spatial_coherent"),
-    "b_spatial_coherent": ("B空间自洽", "b", "spatial_coherent"),
+    "a_grammar_semantic": ("A句法语义合理", "a", "grammar_semantic"),
+    "b_grammar_semantic": ("B句法语义合理", "b", "grammar_semantic"),
 }
 FIELD_LABELS = {
     **{name: values[0] for name, values in BOOLEAN_FIELDS.items()},
@@ -259,14 +257,14 @@ def format_overall_markdown(files: Sequence[LoadedPairs], summaries: Sequence[Pa
         "",
         "1. 先看 **「输入文件」和「句对状态分布」**：确认每份文件一共多少条句对，有多少条通过（`true`），有多少条根本没拿到模型结果（`error` / `limit` / `no_llm`）。",
         "2. 再看 **「两两对比汇总」和「一致性矩阵」**：一眼看出每对文件在核心判定上的整体一致率是多少。",
-        "3. 最后看 **「逐对详细分析」**：如果一致率不理想，顺着下面的「字段变化」「布尔一致率方向（true→false / false→true）」「状态转移」和「按替换组合」，就能定位差异到底出在语法、空间自洽，还是某个具体替换词上。",
+        "3. 最后看 **「逐对详细分析」**：如果一致率不理想，顺着下面的「字段变化」「布尔一致率方向（true→false / false→true）」「状态转移」和「按替换组合」，就能定位差异到底出在句法语义，还是某个具体替换词上。",
         "",
         "### 3. 看数字前先避开这 4 个坑",
         "",
         "- **主字段一致率高 ≠ 句对合格率高**：主一致率只代表“两次结果写得一模一样”，不代表句对合格，哪怕两边都判不通过或都没判定，也会算成“相同”。",
         "- **两边都「未判定（null）」也会算进主一致率**：所以如果 `未判定` 很多，一定要看后面的「A/B 布尔判定一致率」——那张表会把未判定剔除，只比双方都明确给出 true/false 的项。",
         "- **「仅左 / 仅右」不参与一致率分母**：两份文件只按各自共同拥有的句对算一致率；如果两边候选句对重合很少，一致率只代表交集那一部分。",
-        "- **只比较“句对自身”的筛查结果**：不读从原句继承的整句旧结论；语法、空间自洽、三元组、句子文本或上下文的变化不计入主一致率，会在详细部分单独列出来提醒核查。",
+        "- **只比较“句对自身”的筛查结果**：不读从原句继承的整句旧结论；句法语义、三元组、句子文本或上下文的变化不计入主一致率，会在详细部分单独列出来提醒核查。",
         "",
         "## 白话名词对照表",
         "",
@@ -275,14 +273,13 @@ def format_overall_markdown(files: Sequence[LoadedPairs], summaries: Sequence[Pa
         ["报告里的说法", "对应的代码/原字段", "大白话解释"],
         [
             ["唯一对齐键", "`candidate_key`", "由“句子 ID + 关注词下标 + 替换词”组成；相同 key 才算同一个候选句对，绝不按文件行号强行配对。"],
-            ["句对状态：通过", "`pair_screening.status = true`", "原句（A）和改写句（B）三项检查全部明确为 true，句对才算真正通过，可进入后续标注。"],
-            ["句对状态：不通过", "`pair_screening.status = false`", "没有报错或跳过，且至少一侧有一项检查明确为 false（可能是空间信息不行，也可能是语法或空间自洽没过）。"],
+            ["句对状态：通过", "`pair_screening.status = true`", "原句（A）和改写句（B）的判定（`extractable`）与句法语义两项检查全部明确为 true，句对才算真正通过，可进入后续标注。"],
+            ["句对状态：不通过", "`pair_screening.status = false`", "没有报错或跳过，且至少一侧有一项检查明确为 false（可能是空间信息不行，也可能是整句句法语义不通）。"],
             ["句对状态：调用异常", "`pair_screening.status = error`", "调用模型失败、返回格式异常或字段不完整，没能得到可靠判断（不是“不通过”）。"],
             ["句对状态：超额未送", "`pair_screening.status = limit`", "达到了设定的发送条数上限，这条句对根本没发给模型（不是“不通过”）。"],
             ["句对状态：未启用模型", "`pair_screening.status = no_llm`", "运行时关闭了 LLM 筛选，直接落盘占位（不是“不通过”）。"],
-            ["A判定 / B判定", "`pair_screening.a/b.extractable`", "该侧句子的关注词是否表达本类语料认定的空间信息、是否值得提取（true / false / 未判定）。"],
-            ["A/B 语法正确", "`pair_screening.a/b.grammatical`", "该侧句子语序语法是否通顺（true / false / 未判定）。"],
-            ["A/B 空间自洽", "`pair_screening.a/b.spatial_coherent`", "该侧句子的空间语义是否合乎常理（true / false / 未判定）。"],
+            ["A判定 / B判定", "`pair_screening.a/b.extractable`", "该侧句子的关注词是否表达本类语料认定的空间场景、空间语义是否自洽、是否值得提取（true / false / 未判定）。"],
+            ["A/B 句法语义合理", "`pair_screening.a/b.grammar_semantic`", "该侧整句的句法语义是否合理（true / false / 未判定）；旧句对的 `grammatical` + `semantic`/`spatial_coherent` 会按原准入口径合并读取：任一明确 false 即 false，两项都为 true 才是 true。"],
             ["未判定", "`null`（空值）", "模型没返回或未送审该字段；统计时不会当成 false。"],
             ["主比较字段", "`(A判定, B判定, 句对状态)`", "两两对比时判断“相同 / 不同”只看这三项是否完全一致。"],
             ["三元组", "`(target, reference, verb)`", "关注词对应的目标物、参照物、动词文本；趋向动词允许动词角色为空，角色缺失保持为空。"],
@@ -293,7 +290,7 @@ def format_overall_markdown(files: Sequence[LoadedPairs], summaries: Sequence[Pa
     lines.extend([
         "- **这张表看什么**：先摸清每个输入文件有多少条句对，以及 A（原句）/ B（改写句）在“是否表达空间信息（`extractable`）”上的分布。",
         "- **怎么读**：`A true / false / 未判定` 和 `B true / false / 未判定` 各自相加都等于该文件的 `句对数`。",
-        "- **注意事项**：这里的 true/false 只看单侧 `extractable`，不代表整个句对通过（即使两侧 `extractable` 都是 true，只要语法或空间自洽为 false，整条句对状态依然是 false）。",
+        "- **注意事项**：这里的 true/false 只看单侧 `extractable`，不代表整个句对通过（即使两侧 `extractable` 都是 true，只要句法语义为 false，整条句对状态依然是 false）。",
         "",
     ])
     lines.extend(_table(
@@ -315,8 +312,8 @@ def format_overall_markdown(files: Sequence[LoadedPairs], summaries: Sequence[Pa
         [item.label, *[item.stats["pair_status_" + status] for status in pairs.PAIR_STATUSES]] for item in files]))
     lines.extend(["", "### 两侧细项检查分布", ""])
     lines.extend([
-        "- **这张表看什么**：把每个文件的原句（A）和改写句（B）拆成 6 个细项（判定、语法正确、空间自洽），看卡住句对的主要原因。",
-        "- **怎么读**：若 B 侧大量出现 `B语法正确=false` 或 `B空间自洽=false`，说明很多替换词造成了病句或空间逻辑不通。",
+        "- **这张表看什么**：把每个文件的原句（A）和改写句（B）拆成 4 个细项（A/B 判定、A/B 句法语义合理），看卡住句对的主要原因。",
+        "- **怎么读**：若 B 侧大量出现 `B句法语义合理=false`，说明很多替换词造成了整句句法语义不通。",
         "",
     ])
     lines.extend(_table(["文件标签", "检查项", "是 (true)", "否 (false)", "未判定 (null)"], [
@@ -357,7 +354,7 @@ def format_overall_markdown(files: Sequence[LoadedPairs], summaries: Sequence[Pa
         lines.extend(_table(["字段", "变化条数"], [[label, summary.changes[name]] for name, label in FIELD_LABELS.items()]))
         lines.extend(["", "#### 2. A/B 布尔判定一致率（剔除未判定）", ""])
         lines.extend([
-            "- **这张表看什么**：分别看 6 个细项在“双方都真正给出了 true/false”的句对里有多一致，用来避免大量 `未判定 (null)` 把一致率虚抬或拉低。",
+            "- **这张表看什么**：分别看 4 个细项在“双方都真正给出了 true/false”的句对里有多一致，用来避免大量 `未判定 (null)` 把一致率虚抬或拉低。",
             "- **怎么读**：`布尔一致率 = 相同 / 双方均布尔`（`双方均布尔` 为 0 时写 `N/A (0/0)`）。`true→false` 表示左文件为 true、右文件为 false；`false→true` 相反。如果一边明显偏多，说明其中一份判定标准更严格或更宽松。`涉及未判定` 只单独列出，不进分母。",
             "",
         ])
@@ -389,7 +386,7 @@ def format_overall_markdown(files: Sequence[LoadedPairs], summaries: Sequence[Pa
         "- 每对文件在同目录下都生成了对应的 `.csv`（可用 Excel 直接打开），里面逐条列出了所有共同句对以及 `仅左侧` / `仅右侧` 的句对。",
         "- **常用筛选建议**：",
         "  1. 在 `比较结果` 列筛选 `不同`：直接看主判定不一致的句对，对照 `左A理由` / `左B理由` 与 `右A理由` / `右B理由` 检查原因。",
-        "  2. 在 `变化字段` 列筛选非空行：即使 `比较结果=相同`，也能快速揪出“语法、空间自洽、三元组或文本”其实发生了变化的条目。",
+        "  2. 在 `变化字段` 列筛选非空行：即使 `比较结果=相同`，也能快速揪出“句法语义、三元组或文本”其实发生了变化的条目。",
         "  3. 记住字段前缀含义：**左/右**指文件，**A/B**指原句侧与改写侧。",
         "",
     ])

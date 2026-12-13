@@ -1,0 +1,530 @@
+{
+    "anchors": {
+        // Stanza 中文模型与 spaCy 中文模型的 POS 层不同，这里只约束锚点词表；
+        // 具体 POS 由各变体的 RIGHT_ATTRS 分别表达。
+        // 锚点词表自动读取本文件同目录下唯一的 *_vocab.json5。
+        "upos": []
+    },
+    "backends": {
+        "stanza": {
+            "rules": [
+                {
+                    "id": "locality_nominal_modifier",
+                    // 桌子上的书
+                    "variants": [
+                        {
+                            "id": "locality_nominal_modifier_single",
+                            // 桌子上的书（依存方向）：上 < 桌子 < 书
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "nmod",
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "ground",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]}
+                                    }
+                                },
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
+                                "event": {"node": null, "required": false}
+                            },
+                        },
+                        {
+                            "id": "locality_nominal_modifier_double",
+                            // 桌子上面的书（依存方向）：桌子 < 上面 < 书
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "nmod",
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]}
+                                    }
+                                },
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": false},
+                                "event": {"node": null, "required": false}
+                            },
+                        },
+                    ],
+                },
+                {
+                    "id": "locality_in_small_clause",
+                    // 我看见**桌子上的书**
+                    "variants": [
+                        {
+                            "id": "locality_in_small_clause_single1",
+                            // 我看见桌子上放着一本书（依存方向）：上 < 桌子 < 看见 < 放 > 书
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": {"IN": ["obj", "obl"]}
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "ground",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "perception",
+                                    "RIGHT_ATTRS": {
+                                        "POS": "VERB",
+                                        "DEP": {"IN": ["advcl", "ccomp"]}
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "perception",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "event",
+                                    "RIGHT_ATTRS": {
+                                        "POS": "VERB",
+                                        // "DEP": "root"
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "event",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "obj",
+                                    }
+                                },
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
+                                "event": {"node": "event", "required": true}
+                            },
+                        },
+                        {
+                            "id": "locality_in_small_clause_double1",
+                            // 我看见桌子上面放着一本书（依存方向）：上面 < 桌子 < 看见 < 放 > 书
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": {"IN": ["nmod", "obj", "obl", "nsubj"]},
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "ground",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "perception",
+                                    "RIGHT_ATTRS": {
+                                        "POS": "VERB",
+                                        "DEP": {"IN": ["advcl", "ccomp"]}
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "perception",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "event",
+                                    "RIGHT_ATTRS": {
+                                        "POS": "VERB",
+                                        // "DEP": "root"
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "event",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "obj",
+                                    }
+                                },
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
+                                "event": {"node": "event", "required": true}
+                            },
+                        },
+                        {
+                            "id": "locality_in_small_clause_single2",
+                            // 我看见桌子上放着一本书（依存方向）：上 < 桌子 < 放 < 书
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        // "DEP": {"IN": ["obj", "nsubj"]}
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "ground",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "event",
+                                    "RIGHT_ATTRS": {
+                                        "POS": "VERB",
+                                        "DEP": {"IN": ["acl:relcl"]}
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "event",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        // "DEP": {"acl:relcl"},
+                                    }
+                                },
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
+                                "event": {"node": "event", "required": true}
+                            }
+                        },
+                        {
+                            "id": "locality_in_small_clause_double2",
+                            // 我看见桌子上面放着一本书（依存方向）：桌子 < 上面 < 放 < 书
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": {"IN": ["nmod", "obj", "nsubj"]}
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "event",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["VERB"]},
+                                        "DEP": {"IN": ["acl:relcl"]}
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "event",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "obj"
+                                    }
+                                }
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": false},
+                                "event": {"node": "event", "required": true}
+                            }
+                        },
+                    ]
+                },
+                {
+                    "id": "locality_in_ba",
+                    // 我把书放在桌子上
+                    "variants": [
+                        {
+                            "id": "locality_in_ba_single",
+                            // 我把书放在桌子上（依存方向）：上 < 桌子 < 放 > 书
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": {"IN": ["obj", "obl"]}
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "ground",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "event",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["VERB"]},
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "event",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "obl:patient"
+                                    }
+                                }
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
+                                "event": {"node": "event", "required": true}
+                            }
+                        },
+                        {
+                            "id": "locality_in_ba_double",
+                            // 我把书放在桌子上面（依存方向）：桌子 < 上面 < 放 > 书。
+                            // 实测 Stanza 输出中它与 locality_in_ba_single 结构相同（两者不易区分），
+                            // 这里保留该 variant 以兼容既有配置。
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": {"IN": ["nmod", "obj", "obl"]}
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "event",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["VERB"]},
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "event",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "obl:patient"
+                                    }
+                                }
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": false},
+                                "event": {"node": "event", "required": true}
+                            }
+                        },
+                    ]
+                },
+                {
+                    "id": "locality_in_predicate",
+                    // 书在桌子上
+                    "variants": [
+                        {
+                            "id": "locality_in_predicate_single",
+                            // 书在桌子上（依存方向）：上 < 桌子 < 在 > 书
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "obj",
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "ground",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "event",
+                                    "RIGHT_ATTRS": {"POS": {"IN": ["VERB"]}}
+                                },
+                                {
+                                    "LEFT_ID": "event",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "nsubj"
+                                    }
+                                }
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
+                                "event": {"node": "event", "required": true}
+                            }
+                        },
+                        {
+                            "id": "locality_in_predicate_double",
+                            // 书在桌子上面（依存方向）：桌子 < 上面 < 在 > 书
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "obj",
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "event",
+                                    "RIGHT_ATTRS": {"POS": {"IN": ["VERB"]}}
+                                },
+                                {
+                                    "LEFT_ID": "event",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "nsubj"
+                                    }
+                                }
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": false},
+                                "event": {"node": "event", "required": true}
+                            }
+                        },
+                    ]
+                },
+                {
+                    "id": "locality_in_subject",
+                    // 桌子上放着一本书（依存方向）：上 < 桌子 < 放 > 书
+                    "variants": [
+                        {
+                            "id": "locality_in_subject_single",
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "nsubj"
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "ground",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "event",
+                                    "RIGHT_ATTRS": {"POS": {"IN": ["VERB"]}}
+                                },
+                                {
+                                    "LEFT_ID": "event",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "obj"
+                                    }
+                                }
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
+                                "event": {"node": "event", "required": true}
+                            }
+                        },
+                        {
+                            "id": "locality_in_subject_double",
+                            // 桌子上面放着一本书（依存方向）：桌子 < 上面 < 放 > 书
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "nmod"
+                                    }
+                                },
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "event",
+                                    "RIGHT_ATTRS": {"POS": {"IN": ["VERB"]}}
+                                },
+                                {
+                                    "LEFT_ID": "event",
+                                    "REL_OP": ">",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {
+                                        "POS": {"IN": ["NOUN", "PROPN", "PRON"]},
+                                        "DEP": "obj"
+                                    }
+                                }
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": false},
+                                "event": {"node": "event", "required": true}
+                            }
+                        },
+                    ],
+                }
+            ]
+        },
+        "spacy": {
+            // 示例：spaCy 中文模型的标签体系不同，请按实际模型输出校准。
+            "rules": [
+                {
+                    "id": "locality_nominal_modifier",
+                    "variants": [
+                        {
+                            "id": "ground_head",
+                            "pattern": [
+                                {"RIGHT_ID": "anchor", "RIGHT_ATTRS": {}},
+                                {
+                                    "LEFT_ID": "anchor",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "ground",
+                                    "RIGHT_ATTRS": {"POS": {"IN": ["NOUN", "PROPN", "PRON"]}}
+                                },
+                                {
+                                    "LEFT_ID": "ground",
+                                    "REL_OP": "<",
+                                    "RIGHT_ID": "figure",
+                                    "RIGHT_ATTRS": {"POS": {"IN": ["NOUN", "PROPN", "PRON"]}}
+                                }
+                            ],
+                            "roles": {
+                                "figure": {"node": "figure", "required": true},
+                                "ground": {"node": "ground", "required": true},
+                                "event": {"node": null, "required": false}
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+}

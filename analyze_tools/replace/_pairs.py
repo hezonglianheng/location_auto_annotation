@@ -10,19 +10,41 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import sys
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
+
+try:
+    from extract.records import extractable_reason, grammar_semantic_value
+except ImportError:  # 直接执行脚本且仓库根不在 sys.path 时补上
+    root = Path(__file__).resolve().parents[2]
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from extract.records import extractable_reason, grammar_semantic_value  # noqa: E402
 
 
 PAIR_SCHEMA_VERSION = "1.0"
 PAIR_STATUSES = ("true", "false", "error", "limit", "no_llm")
+PAIR_COMMON_COLUMNS = (
+    "JSONL行号", "句对版本", "candidate_key", "源文件", "语料类型", "替换词", "句对状态",
+)
 SIDE_COLUMNS = (
+    "句子", "切片", "关注词", "关注词下标", "目标物", "参照物", "动词",
+    "判定", "句法语义合理", "理由", "判定来源",
+)
+LEGACY_SIDE_COLUMNS = (
     "句子", "切片", "关注词", "关注词下标", "目标物", "参照物", "动词",
     "判定", "语法正确", "空间自洽", "理由", "判定来源",
 )
 PAIR_COLUMNS = [
-    "JSONL行号", "句对版本", "candidate_key", "源文件", "语料类型", "替换词", "句对状态",
+    *PAIR_COMMON_COLUMNS,
     *[side + column for side in ("A", "B") for column in SIDE_COLUMNS],
 ]
+LEGACY_PAIR_COLUMNS = [
+    *PAIR_COMMON_COLUMNS,
+    *[side + column for side in ("A", "B") for column in LEGACY_SIDE_COLUMNS],
+]
+GRAMMAR_SEMANTIC_COLUMN = "句法语义合理"
+LEGACY_GRAMMAR_COLUMN = "语法正确"
+LEGACY_SEMANTIC_COLUMN = "空间自洽"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,9 +57,8 @@ class SideRow:
     reference: str
     verb: str
     extractable: bool | None
-    grammatical: bool | None
-    spatial_coherent: bool | None
-    reason: str
+    grammar_semantic: bool | None
+    extractable_reason: str
     source: str
 
     @property
@@ -109,6 +130,21 @@ def _word(node: Any) -> str:
     return cell(node.get("word")) if isinstance(node, dict) else ""
 
 
+def _grammar_semantic(check: dict[str, Any], field: str) -> bool | None:
+    """读写分开：新键优先；旧键先按原类型校验，再交给 contract 合并。
+
+    合并口径由 :func:`extract.records.grammar_semantic_value` 统一决定：
+    任一明确 False → False；两项都为 True → True；其余为 None。
+    """
+    if "grammar_semantic" in check:
+        _boolean(check["grammar_semantic"], f"{field}.grammar_semantic")
+    else:
+        for key in ("grammatical", "grammar", "semantic", "spatial_coherent"):
+            if key in check:
+                _boolean(check[key], f"{field}.{key}")
+    return grammar_semantic_value(check)
+
+
 def _side_row(record: dict[str, Any], side: str) -> SideRow:
     focus_key = "focus_word" if side == "a" else "focus_word_b"
     focus = _object(record.get(focus_key), focus_key)
@@ -141,9 +177,8 @@ def _side_row(record: dict[str, Any], side: str) -> SideRow:
         target=_word(grounding.get("target")), reference=_word(grounding.get("reference")),
         verb=_word(grounding.get("verb")),
         extractable=_boolean(check.get("extractable"), f"pair_screening.{side}.extractable"),
-        grammatical=_boolean(check.get("grammatical"), f"pair_screening.{side}.grammatical"),
-        spatial_coherent=_boolean(check.get("spatial_coherent"), f"pair_screening.{side}.spatial_coherent"),
-        reason=cell(check.get("reason")), source=cell(check.get("source")),
+        grammar_semantic=_grammar_semantic(check, f"pair_screening.{side}"),
+        extractable_reason=extractable_reason(check), source=cell(check.get("source")),
     )
 
 
@@ -187,8 +222,8 @@ def pair_to_csv_row(row: PairRow) -> dict[str, str]:
             "切片": json.dumps(side.tokens, ensure_ascii=False) if side.tokens is not None else "",
             "关注词": side.word, "关注词下标": str(side.index),
             "目标物": side.target, "参照物": side.reference, "动词": side.verb,
-            "判定": bool_cell(side.extractable), "语法正确": bool_cell(side.grammatical),
-            "空间自洽": bool_cell(side.spatial_coherent), "理由": side.reason, "判定来源": side.source,
+            "判定": bool_cell(side.extractable), "句法语义合理": bool_cell(side.grammar_semantic),
+            "理由": side.extractable_reason, "判定来源": side.source,
         }
         result.update({label + column: value for column, value in values.items()})
     return result
@@ -201,6 +236,66 @@ def _csv_boolean(value: str, field: str) -> bool | None:
     if value not in ("true", "false"):
         raise ValueError(f"{field} 非法：{value!r}（只接受 true/false/空串）")
     return value == "true"
+
+
+def _csv_side_mode(columns: Sequence[str], label: str) -> str | None:
+    """判断一侧表头是新合并列还是旧两列；混用/缺一直接报错。"""
+    new_column = label + GRAMMAR_SEMANTIC_COLUMN
+    grammar_column = label + LEGACY_GRAMMAR_COLUMN
+    semantic_column = label + LEGACY_SEMANTIC_COLUMN
+    new = new_column in columns
+    grammar = grammar_column in columns
+    semantic = semantic_column in columns
+    if new and (grammar or semantic):
+        raise ValueError(
+            f"{label} 侧新旧表头混用：{new_column} 不能与 "
+            f"{grammar_column} / {semantic_column} 同时出现"
+        )
+    if new:
+        return "new"
+    if grammar and semantic:
+        return "legacy"
+    if grammar or semantic:
+        missing = semantic_column if grammar else grammar_column
+        raise ValueError(
+            f"{label} 侧旧表头缺列：{missing}"
+            f"（{grammar_column} 与 {semantic_column} 必须同时出现）"
+        )
+    return None
+
+
+def _expected_pair_columns(columns: Sequence[str]) -> list[str]:
+    modes = {label: _csv_side_mode(columns, label) for label in ("A", "B")}
+    if (modes["A"], modes["B"]) in {("new", "legacy"), ("legacy", "new")}:
+        raise ValueError(
+            "A/B 两侧表头新旧混用：句法语义合理 与 语法正确/空间自洽 不能分侧使用"
+        )
+    side_columns = LEGACY_SIDE_COLUMNS if modes["A"] == "legacy" else SIDE_COLUMNS
+    return [*PAIR_COMMON_COLUMNS, *[label + column for label in ("A", "B") for column in side_columns]]
+
+
+def _csv_grammar_semantic(raw: dict[str, str], label: str) -> dict[str, Any]:
+    """按该行实际字段恢复原始形状；旧两列保留真值再交给 contract 合并。"""
+    new_column = label + GRAMMAR_SEMANTIC_COLUMN
+    grammar_column = label + LEGACY_GRAMMAR_COLUMN
+    semantic_column = label + LEGACY_SEMANTIC_COLUMN
+    if new_column in raw:
+        if grammar_column in raw or semantic_column in raw:
+            raise ValueError(
+                f"{label} 侧新旧表头混用：{new_column} 不能与 "
+                f"{grammar_column} / {semantic_column} 同时出现"
+            )
+        return {"grammar_semantic": _csv_boolean(raw[new_column], new_column)}
+    if grammar_column not in raw or semantic_column not in raw:
+        missing = semantic_column if grammar_column in raw else grammar_column
+        raise ValueError(
+            f"{label} 侧旧表头缺列：{missing}"
+            f"（{grammar_column} 与 {semantic_column} 必须同时出现）"
+        )
+    return {
+        "grammatical": _csv_boolean(raw[grammar_column], grammar_column),
+        "spatial_coherent": _csv_boolean(raw[semantic_column], semantic_column),
+    }
 
 
 def _pair_from_csv(raw: dict[str, str]) -> PairRow:
@@ -224,9 +319,8 @@ def _pair_from_csv(raw: dict[str, str]) -> PairRow:
         record["pair"][name] = {"sentence": raw[label + "句子"], "slice": tokens}
         record["pair_screening"][name] = {
             "extractable": _csv_boolean(raw[label + "判定"], label + "判定"),
-            "grammatical": _csv_boolean(raw[label + "语法正确"], label + "语法正确"),
-            "spatial_coherent": _csv_boolean(raw[label + "空间自洽"], label + "空间自洽"),
-            "reason": raw[label + "理由"], "source": raw[label + "判定来源"],
+            **_csv_grammar_semantic(raw, label),
+            "extractable_reason": raw[label + "理由"], "source": raw[label + "判定来源"],
         }
     return pair_from_record(record, raw["JSONL行号"])
 
@@ -262,13 +356,14 @@ def _iter_csv(source: Path) -> Iterator[tuple[int, PairRow]]:
         reader = csv.DictReader(handle, strict=True)
         try:
             columns = reader.fieldnames or []
-            missing = sorted(set(PAIR_COLUMNS) - set(columns))
+            expected = _expected_pair_columns(columns)
+            missing = [column for column in expected if column not in columns]
             if missing:
                 raise ValueError(f"缺列：{', '.join(missing)}；请使用 replace 句对导出 CSV")
             if len(columns) != len(set(columns)):
                 raise ValueError("CSV 列名重复")
             for raw in reader:
-                if None in raw or any(raw.get(column) is None for column in PAIR_COLUMNS):
+                if None in raw or any(raw.get(column) is None for column in expected):
                     raise ValueError("CSV 行字段数与表头不一致")
                 try:
                     row = _pair_from_csv(raw)
@@ -327,8 +422,7 @@ def update_stats(stats: Counter[str], row: PairRow) -> None:
     stats["records"] += 1
     stats[f"pair_status_{row.status}"] += 1
     for label, side in (("a", row.a), ("b", row.b)):
-        for field, suffix in (("extractable", ""), ("grammatical", "_grammatical"),
-                              ("spatial_coherent", "_spatial_coherent")):
+        for field, suffix in (("extractable", ""), ("grammar_semantic", "_grammar_semantic")):
             state = bool_cell(getattr(side, field)) or "null"
             stats[f"{label}{suffix}_{state}"] += 1
 

@@ -21,6 +21,7 @@ from replace import limit_sampler
 from replace import replacement_log
 from replace.cli import parse_args
 from filter_funcs import VERDICT_FOCUS_ORDER_KEY
+from spatial_records import normalize_pair_screening
 import file_paths
 from extract import local_model_service
 from extract import sentence_screening as ss
@@ -34,10 +35,36 @@ def replacement_grounding(grounding: dict | None, index: int, replacement: str) 
         return None
     result = copy.deepcopy(grounding)
     result.update(word=replacement, index=index, source="mechanical_replacement")
-    for role in ("target", "reference", "verb"):
+    for role in ("target", "reference", "verb", "figure", "ground", "event"):
         if isinstance(result.get(role), dict) and result[role].get("index") == index:
             result[role]["word"] = replacement
+            # 机械替换后原 lemma/upos 与语义证据都不再可信，必须一并失效。
+            result[role]["lemma"] = replacement
+            result[role].pop("semantic", None)
+            result[role].pop("target_semantic", None)
+    # 机械替换后没有重新查词网；不能把原 true 当成已重新验证。
+    result["semantic_reverified"] = False
     return result
+
+
+def _replacement_raw(row: dict, focus: dict, replacement: str) -> str | None:
+    """按原文 span 生成改写后的原句（保留空白与标点）；旧记录没有原文时返回 None
+
+    有原文时定位失败必须报错：v3 的 raw + span 本应彼此一致，静默回退到
+    ``join_slice(tokens)`` 会让模型看到与 a 侧不同的一句话，而且丢掉的空白不会被
+    任何日志发现。
+    """
+    raw = st.raw_sentence(row)
+    if raw is None:
+        return None
+    span = st.raw_span_for_focus(row.get("sentence"), raw, focus)
+    if span is None:
+        raise ValueError(
+            f"第 {st.record_line_no(row)} 行的原句有原文，但目标词 "
+            f"{focus.get('word')!r}（index={focus.get('index')!r}，span={focus.get('span')!r}）"
+            "无法在原文中定位；请检查 v3 的 candidates[].span 与 raw_sentence"
+        )
+    return st.replace_raw(raw, span, replacement, focus.get("word"))
 
 
 class PairPreparer:
@@ -65,6 +92,22 @@ class PairPreparer:
     def prepare_rows(self, rows: list[dict]) -> list[dict]:
         originals, pending, slots = [], [], []
         for row in rows:
+            from spatial_records import consumer_view
+
+            row = consumer_view(row)
+            kind_value = row.get("kind")
+            if row.get("schema_version") == "3.0" and kind_value:
+                try:
+                    actual = st.normalize_corpus_type(kind_value)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"第 {st.record_line_no(row)} 行 kind={kind_value!r} 无法识别：{exc}"
+                    ) from exc
+                if actual != self.corpus_type:
+                    raise ValueError(
+                        f"第 {st.record_line_no(row)} 行 kind={kind_value!r} "
+                        f"与本次语料类型 {self.corpus_type!r} 不一致"
+                    )
             self.counts["originals"] += 1
             # 在生成稳定键之前规范化，而不是等读句对时再补行号。不能修改调用方原记录。
             source_line_no = st.record_line_no(row)
@@ -74,6 +117,7 @@ class PairPreparer:
             if not isinstance(tokens, list) or not tokens or not all(isinstance(t, str) for t in tokens):
                 self.counts["bad_record"] += 1
                 continue
+            raw = st.raw_sentence(row)
             focuses = st.pick_focus_words(row)
             forced_focus_order = row.get(VERDICT_FOCUS_ORDER_KEY)
             if (
@@ -87,15 +131,22 @@ class PairPreparer:
                 focus = copy.deepcopy(focus)
                 focus["kind"] = self.corpus_type
                 known = focus.get("screening")
+                source_candidate_index = focus.get("candidate_index")
                 original = {
                     "row": row,
                     "focus": focus,
                     "verdict": known,
-                    "focus_order": forced_focus_order or focus_order,
+                    "focus_order": forced_focus_order
+                    or (
+                        source_candidate_index
+                        if isinstance(source_candidate_index, int)
+                        and not isinstance(source_candidate_index, bool)
+                        else focus_order
+                    ),
                 }
                 originals.append(original)
                 if ss.verdict_status(known) not in ("true", "false"):
-                    pending.append(self._item(st.join_slice(tokens), focus, row))
+                    pending.append(self._item(raw or st.join_slice(tokens), focus, row))
                     slots.append(original)
         for original, check in zip(slots, self.screener.screen_items(pending)):
             original["verdict"] = check
@@ -111,49 +162,82 @@ class PairPreparer:
                 self.counts["original_" + ss.verdict_status(original["verdict"])] += 1
         for group in by_row.values():
             row = group[0]["row"]
+            raw = st.raw_sentence(row)
             focuses = [item["focus"] for item in group]
             focus_orders = {item["focus"]["index"]: item["focus_order"] for item in group}
-            candidates, _ = self.alter.expand_positions(row["sentence"], focuses)
+            candidates, _ = self.alter.expand_positions(
+                row["sentence"], focuses, raw_sentence=raw
+            )
             if not candidates:
                 self.counts["alter_missed"] += 1
             for candidate in candidates:
                 # 被筛掉的位置仍占原先的序号，避免 ID 的目标位置段指向另一个词。
                 candidate["focus_order"] = focus_orders[candidate["focus_index"]]
                 focus_a = copy.deepcopy(candidate["focus_word"])
+                source_focus = next(
+                    (item for item in focuses if item.get("index") == candidate["focus_index"]),
+                    None,
+                )
+                if source_focus is not None and "span" in source_focus:
+                    focus_a["span"] = list(source_focus["span"])
                 focus_b = st.replacement_focus_word(focus_a, candidate["replacement"], row.get("filter_methods") or [])
                 focus_b["kind"] = self.corpus_type
+                if isinstance(focus_a.get("span"), (list, tuple)) and len(focus_a["span"]) == 2:
+                    focus_b["span"] = [
+                        focus_a["span"][0],
+                        focus_a["span"][0] + len(candidate["replacement"]),
+                    ]
                 grounding_b = replacement_grounding(focus_a.get("grounding"), candidate["focus_index"], candidate["replacement"])
                 if grounding_b is not None:
                     focus_b["grounding"] = grounding_b
                 check_a = copy.deepcopy(focus_a["screening"])
+                replacement_raw = _replacement_raw(row, focus_a, candidate["replacement"])
                 pair_row = {
                     key: value for key, value in row.items()
-                    if key != VERDICT_FOCUS_ORDER_KEY
+                    if key != VERDICT_FOCUS_ORDER_KEY and not key.startswith("_")
                 }
                 pair = {
                     **copy.deepcopy(pair_row), "pair_schema_version": cp.PAIR_SCHEMA_VERSION,
                     "corpus_type": self.corpus_type, "focus_word": focus_a, "focus_word_b": focus_b,
+                    "replacement_raw_sentence": replacement_raw,
                     "candidate": {**copy.deepcopy(candidate), "index": candidate["candidate_index"],
                                   "total": candidate["candidate_total"]},
                     "candidate_key": st.candidate_key(st.sentence_id(row), candidate["focus_index"], candidate["replacement"]),
+                    # 1.0 句对的 sentence 仍是 join_slice(slice)：原文空白只在顶层
+                    # raw_sentence / replacement_raw_sentence 里保存，读取侧按需取用。
                     "pair": {
                         "a": {"sentence": st.join_slice(row["sentence"]), "slice": list(row["sentence"]),
                               "grounding": copy.deepcopy(focus_a.get("grounding")), "role": "原句", "alter": None},
-                        "b": {"sentence": candidate["sentence"], "slice": list(candidate["slice"]),
+                        "b": {"sentence": st.join_slice(candidate["slice"]), "slice": list(candidate["slice"]),
                               "grounding": copy.deepcopy(grounding_b), "role": "改写句",
                               "alter": {key: copy.deepcopy(candidate[key]) for key in (
                                   "word", "replacement", "source", "group", "focus_index", "candidate_index", "candidate_total")}},
                     },
                     "pair_screening": {"a": check_a},
                 }
+                # 落盘与 B 侧补筛之前就核对原文/切片/替换位置；矛盾必须在这里停，
+                # 不能等 annotate 读句对时才发现，更不能带着错位去调模型。
+                if not cp.pair_raw_consistency(pair):
+                    raise ValueError(
+                        f"第 {st.record_line_no(row)} 行目标词 "
+                        f"{focus_a.get('word')!r}（index={focus_a.get('index')!r}）"
+                        f"替换为 {candidate['replacement']!r} 后，原文与 slice/替换位置不一致；"
+                        "请检查 candidates[].span、raw_sentence 与分词切片是否同源"
+                    )
                 pairs.append(pair)
-                replacement_items.append(self._item(candidate["sentence"], focus_b, row))
+                replacement_items.append(
+                    self._item(
+                        replacement_raw or st.join_slice(candidate["slice"]),
+                        focus_b,
+                        row,
+                    )
+                )
         for pair, check_b in zip(pairs, self.screener.screen_items(replacement_items)):
             pair["focus_word_b"]["screening"] = check_b
             checks = pair["pair_screening"]
             checks.update(b=check_b, status=cp.pair_status(checks["a"], check_b))
             self.counts[checks["status"]] += 1
-        return pairs
+        return [normalize_pair_screening(pair) for pair in pairs]
 
 
 def _iter_source_rows(path: Path):
@@ -165,7 +249,9 @@ def _iter_source_rows(path: Path):
             row = json.loads(line)
             if "pair_schema_version" in row:
                 raise ValueError("输入已是句对，请勿再次替换；将它交给 python annotate 或其 --engine all-in-one 模式")
-            yield line_no, row
+            from spatial_records import consumer_view
+
+            yield line_no, consumer_view(row)
 
 
 def run(args):
@@ -249,6 +335,13 @@ def run(args):
                 f"源记录={limit_stats.get('matched_source_records')} "
                 f"级别={level}{extra}"
             )
+            skipped_unusable = limit_stats.get("reference_skipped_unusable") or 0
+            if skipped_unusable:
+                print(
+                    f"注意：reference 中有 {skipped_unusable} 条记录因筛选状态不可用"
+                    "（false/error/limit/skip）已跳过，不参与对齐；"
+                    "如需纳入请先补判到 true/no_llm"
+                )
             unmatched_details = limit_stats.get("unmatched_details") or []
             if unmatched_details:
                 print(f"注意：{len(unmatched_details)} 条 reference 未能对齐，已跳过；明细如下：")

@@ -12,6 +12,8 @@ if __name__ == "__main__":
     raise SystemExit(cli.main())
 
 import config
+import language_check
+from corpus_metadata import normalize_corpus_type
 from extract import extraction_log
 from extract import local_model_service
 from extract import sentenceFilters
@@ -125,6 +127,175 @@ def _resolve_output_paths(tgt_path: str, families: list[str], out_name: str | No
     return [tgt / f"filtered_sentences_{family}.jsonl" for family in families]
 
 
+def _run_new_backend(
+    src_path: str,
+    tgt_path: str,
+    filter_configs: list[str],
+    vocab_configs: list[str],
+    out_name: str | None,
+    *,
+    screen_llm: bool,
+    screen_model: str,
+    screen_workers: int | None,
+    screen_batch_size: int | None,
+    screen_kind: str | None,
+    sentence_dedup_window: int | None,
+    record_limit: int | None,
+    nlp_backend: str | None,
+    nlp_device: str | None,
+    split_config: str | None,
+    input_max_chars: int | None,
+    log_dir: str | None,
+    spacy_model: str | None,
+    spacy_model_dir: str | None,
+    stanza_model_dir: str | None,
+    language: str | None = None,
+):
+    """新链路：外部依赖规则 + Stanza/spaCy 后端。"""
+    from extract import runner
+    from extract.rule_config import (
+        RuleConfigError,
+        load_rule_set,
+        load_split_config,
+        load_split_config_for,
+    )
+
+    try:
+        rule_sets = [load_rule_set(path) for path in filter_configs]
+    except RuleConfigError as exc:
+        # 配置错误在加载阶段就写日志，便于定位；然后原样抛出，不静默降级。
+        extraction_log.write_config_error_log(
+            exc,
+            filter_configs=filter_configs,
+            log_dir=log_dir,
+            phase="config_load",
+        )
+        raise
+    families: list[str] = []
+    for rule_set, path in zip(rule_sets, filter_configs):
+        try:
+            normalize_corpus_type(rule_set.kind)
+        except ValueError as exc:
+            raise RuleConfigError(
+                f"规则 {path} 的语料类型无法从所在目录识别：{rule_set.kind!r}；"
+                "请把规则放到 localization/ 或 direction/ 目录下"
+            ) from exc
+        families.append(rule_set.kind)
+    if len(set(families)) != len(families):
+        raise RuleConfigError(
+            f"多套规则产生重复 family 名 {families}；新链路下请只运行一类或分别指定输出"
+        )
+
+    if vocab_configs:
+        vocabs = sorted(
+            {word for path in vocab_configs for word in sentenceFilters.load_vocab_file(path)}
+        )
+    else:
+        vocabs = sorted({word for rule_set in rule_sets for word in rule_set.anchors.words})
+
+    output_paths = _resolve_output_paths(tgt_path, families, out_name)
+
+    # 语言：--language（ISO 639 1/2/3、BCP 47、项目别名）；未给时回退默认语言
+    # language_check.DEFAULT_LANGUAGE（中文）。语言决定句法模型与词网包。
+    # 解析与模型预检都放在创建/预热 LLM 筛选器之前，尽早失败。
+    parsed_language = language_check.parse_language(language)
+    iso_language = parsed_language.iso3
+    stanza_code = language_check.stanza_language_code(parsed_language)
+    explicit_language = language is not None
+    profile = parsed_language.profile
+    backend_name = str(nlp_backend or config.NLP_BACKEND or "stanza").lower()
+    settings = runner._settings_from_config(
+        {
+            "backend": nlp_backend,
+            "device": nlp_device,
+            "model_name": spacy_model
+            or (profile.spacy_model if backend_name == "spacy" else None),
+            "spacy_model_dir": spacy_model_dir,
+            "model_dir": stanza_model_dir,
+            "language": stanza_code,
+            "iso_language": iso_language,
+            "language_tag": parsed_language.tag if explicit_language else None,
+            "language_explicit": explicit_language,
+        }
+    )
+    from syntax_backend import language_preflight
+
+    language_preflight.check(settings)
+    print(
+        f"[语言] {profile.label}（{profile.iso3}"
+        + (f" / {parsed_language.script}" if profile.iso3 == "cmn" else "")
+        + f"）：Stanza {settings.language} / 词网 {profile.wn_lexicon}"
+    )
+
+    screeners: dict[str, Any] = {}
+    # 多套规则共用一份发送额度：上限是本次跑批送 LLM 的条数，不是每套规则各一份。
+    budget = sentence_screening.ScreenItemBudget(config.SCREEN_MAX_ITEMS)
+    for rule_set, path, family in zip(rule_sets, filter_configs, families):
+        kind = screen_kind or (
+            "方位词" if rule_set.kind == "localization" else "趋向动词"
+        )
+        screeners[family] = sentence_screening.SentenceScreener(
+            family=family,
+            config_path=path,
+            model_key=screen_model,
+            llm=screen_llm,
+            workers=screen_workers,
+            batch_size=screen_batch_size,
+            kind=kind,
+            budget=budget,
+        )
+        screeners[family].warm()
+
+    # 分词修正表按语料类型取：每类读取自己目录下的 split_rules.json5，缺失时跳过切分。
+    # 显式 --split-config 覆盖本次运行的所有类型（与历史单文件用法一致）；混合两类且
+    # 需要不同规则时，请分别运行或改用默认表。显式路径不存在仍报错。
+    kinds = sorted({rule_set.kind for rule_set in rule_sets})
+    if split_config:
+        explicit = load_split_config(split_config)
+        split_cfgs = {kind: explicit for kind in kinds}
+        if len(kinds) > 1:
+            print(
+                "[分词配置] 显式 --split-config 同时作用于 "
+                + "、".join(kinds)
+                + "；如需不同切分规则请分两次运行"
+            )
+    else:
+        split_cfgs = {kind: load_split_config_for(kind) for kind in kinds}
+    for kind, cfg in split_cfgs.items():
+        # 默认表缺失时不做任何事（也不打印），保持“没有文件就跳过切分”的静默行为。
+        if cfg.path is not None:
+            print(f"[分词配置] {kind}: {cfg.path}")
+    print(f"[句法后端] {settings.backend} / {settings.device}")
+    try:
+        stats = runner.run_extraction(
+            src_path,
+            filter_configs,
+            [str(path) for path in output_paths],
+            vocabs,
+            settings=settings,
+            split_cfgs=split_cfgs,
+            screeners=screeners,
+            dedup_window=sentence_dedup_window,
+            input_max_chars=input_max_chars,
+            record_limit=record_limit,
+        )
+    except RuleConfigError as exc:
+        # 规则在 runner 内构建引擎时才暴露的拓扑/编译错误也写日志，再原样抛出。
+        extraction_log.write_config_error_log(
+            exc,
+            filter_configs=filter_configs,
+            log_dir=log_dir,
+            phase="config_compile",
+        )
+        raise
+    print(
+        f"[提取漏斗] 句子 {stats.get('sentences', 0)}，锚点 {stats.get('anchors', 0)}，"
+        f"选中 {stats.get('selected_anchors', 0)}，拒绝 {stats.get('rejected_anchors', 0)}，"
+        f"写出 {stats.get('written_sentences', 0)}"
+    )
+    return stats
+
+
 def main(
     src_path: str,
     tgt_path: str = ".",
@@ -140,7 +311,16 @@ def main(
     extract_workers: int = config.EXTRACT_WORKERS,
     filter_workers: int = config.FILTER_WORKERS,
     sentence_dedup_window: int | None = None,
+    record_limit: int = 0,
     log_dir: str | None = None,
+    nlp_backend: str | None = None,
+    nlp_device: str | None = None,
+    split_config: str | None = None,
+    input_max_chars: int | None = None,
+    spacy_model: str | None = None,
+    spacy_model_dir: str | None = None,
+    stanza_model_dir: str | None = None,
+    language: str | None = None,
 ):
     """提取语料中包含指定语言现象的句子
 
@@ -160,7 +340,13 @@ def main(
         filter_workers (int): 规则筛选的进程数（0 = 自动，1 = 串行）
         sentence_dedup_window (int | None): 跨文件句子去重窗口；None 取
             config.SENTENCE_DEDUP_WINDOW，0 表示关闭
+        record_limit (int): 只读取输入文件的前 X 条记录（按 JSONL 行计，多个文件合计）；
+            0 或负数表示不限制
         log_dir (str | None): 筛选日志目录；None = 项目根下的 log/（不存在会自动创建）
+        spacy_model_dir (str | None): spaCy 模型目录；None 取 config.SPACY_MODEL_DIR
+        language (str | None): 语料语言：ISO 639（1/2/3，如 cmn/eng/jpn、zho/chi）、
+            BCP 47（zh-Hans、zh-Hant、zh-CN、en-US）或项目别名（zh/en/ja、中文/英语/日本語 等）；
+            None 默认中文（cmn）。决定 Stanza/spaCy 模型与 OMW 词网包，三者自动按语言准备。
     """
     filter_configs = _normalize_paths(filter_config_path) or ([DEFAULT_FILTER_CONFIG] if DEFAULT_FILTER_CONFIG else [])
     vocab_configs = _normalize_paths(vocab_config_path)
@@ -170,7 +356,7 @@ def main(
         # 免得「按默认跑」变成一次必然失败、却看不出该选哪个的 FileNotFoundError（E2）
         candidates = sorted(
             p.relative_to(Path(config._PROJECT_ROOT) / "config_files").as_posix()
-            for p in (Path(config._PROJECT_ROOT) / "config_files").glob("*/*_expressions.json5")
+            for p in (Path(config._PROJECT_ROOT) / "config_files").glob("*/dependency_rules.json5")
         )
         raise ValueError(
             "必须用 -f/--filter_config_path 指定筛选配置（方位词与趋向动词是两套不同的规则）："
@@ -190,6 +376,58 @@ def main(
     sentence_dedup_window = int(sentence_dedup_window)
     if sentence_dedup_window < 0:
         raise ValueError("--sentence-dedup-window 不能为负数；0 表示关闭句子去重")
+
+    record_limit = int(record_limit or 0)
+    if record_limit > 0:
+        print(
+            f"[输入限制] 只处理输入前 {record_limit} 条记录"
+            "（按 JSONL 行计，多个输入文件合计）"
+        )
+
+    backend = str(nlp_backend or config.NLP_BACKEND or "stanza").lower()
+    if backend not in {"stanza", "spacy", "ltp"}:
+        raise ValueError(f"未知 --nlp-backend {backend!r}；可选 stanza、spacy、ltp")
+
+    if backend == "ltp":
+        # 旧 LTP 链路没有 lemma/UPOS，词表与规则也只面向中文；显式拒绝其他语言，
+        # 避免 --language 被静默忽略后用中文资源处理外文语料。
+        iso3 = language_check.normalize_language(language or language_check.DEFAULT_LANGUAGE)
+        if iso3 != "cmn":
+            raise ValueError(
+                "旧 --nlp-backend ltp 链路仅支持中文（cmn）；"
+                "其他语言请使用 --nlp-backend stanza 或 spacy"
+            )
+        # 显式旧链路：让当前进程与 spawn 子进程都用旧缓存实现。
+        import os
+
+        os.environ["EXTRACT_NLP_BACKEND"] = "ltp"
+        sentenceFilters.cache = sentenceFilters.SentenceTaskCache(legacy_ltp=True)
+        print("[弃用提示] --nlp-backend ltp 使用旧 LTP/SDP 链路；新语料请使用 stanza/spacy。")
+    else:
+        _run_new_backend(
+            src_path,
+            tgt_path,
+            filter_configs,
+            vocab_configs,
+            out_name,
+            screen_llm=screen_llm,
+            screen_model=screen_model,
+            screen_workers=screen_workers,
+            screen_batch_size=screen_batch_size,
+            screen_kind=screen_kind,
+            sentence_dedup_window=sentence_dedup_window,
+            record_limit=record_limit,
+            nlp_backend=backend,
+            nlp_device=nlp_device,
+            split_config=split_config,
+            input_max_chars=input_max_chars,
+            log_dir=log_dir,
+            spacy_model=spacy_model,
+            spacy_model_dir=spacy_model_dir,
+            stanza_model_dir=stanza_model_dir,
+            language=language,
+        )
+        return None
 
     generators = [sentenceFilters.FilterGenerator(path) for path in filter_configs]
     families = [generator.family_name for generator in generators]
@@ -249,6 +487,7 @@ def main(
                 filter_workers=filter_workers,
                 screen_kind=screen_kind,
                 sentence_dedup_window=sentence_dedup_window,
+                record_limit=record_limit,
             )
         else:
             stats = run_linux_entry(
@@ -261,6 +500,7 @@ def main(
                 filter_workers=filter_workers,
                 screen_kind=screen_kind,
                 sentence_dedup_window=sentence_dedup_window,
+                record_limit=record_limit,
             )
 
         # 两个平台共用同一个成功出口：语料文件已原子替换后才写漏斗日志。

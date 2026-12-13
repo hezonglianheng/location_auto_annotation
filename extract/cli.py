@@ -7,6 +7,7 @@
 import argparse
 
 import config
+import language_check
 from corpus_metadata import SCREEN_PROMPT_FILES
 from extract.cli_constants import DEFAULT_FILTER_CONFIG, LEGACY_OUTPUT_NAME
 
@@ -18,9 +19,9 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例：\n"
-            "  python -m extract input.jsonl -f config_files/direction/direction_expressions.json5 --no-llm-screen\n"
-            "  python -m extract input_dir -f config_files/localization/localization_expressions.json5 "
-            "-f config_files/direction/direction_expressions.json5 -o multi -t results\n"
+            "  python -m extract input.jsonl -f config_files/direction/dependency_rules.json5 --no-llm-screen\n"
+            "  python -m extract input_dir -f config_files/localization/dependency_rules.json5 "
+            "-f config_files/direction/dependency_rules.json5 -o multi -t results\n"
         ),
     )
     parser.add_argument("src_path", type=str, help="输入文件或目录路径；传目录时读取其中的 *.jsonl")
@@ -28,8 +29,9 @@ def build_parser() -> argparse.ArgumentParser:
         "-f", "--filter_config_path", action="append", type=str, default=None,
         help="筛选配置文件路径，可重复传入（也可用逗号分隔）以同时运行多套规则；"
         "必须显式指定（两套规则的研究口径不同，不默认替你选）："
-        "config_files/direction/direction_expressions.json5（趋向动词）或 "
-        "config_files/localization/localization_expressions.json5（方位词）",
+        "config_files/direction/dependency_rules.json5（趋向动词）或 "
+        "config_files/localization/dependency_rules.json5（方位词）。"
+        "旧 *_expressions.json5 需显式加 --nlp-backend ltp",
     )
     parser.add_argument(
         "-v", "--vocab_config_path", action="append", type=str, default=None,
@@ -49,8 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-llm-screen",
         action="store_true",
-        help="关闭规则命中后的 LLM 筛选。默认开启，但只有 system_prompt/extract/screen_localization.txt "
-        "或 screen_direction.txt 填了正文时才真正调模型；提示语为空时自动跳过、记录原样输出",
+        help="关闭规则命中后的 LLM 筛选。默认开启，但只有 system_prompt/extract/judgement_criteria.txt "
+        "与 config_files/<类型>/extractable.txt 都有正文时才真正调模型；提示语为空时自动跳过、记录原样输出",
     )
     parser.add_argument(
         "--screen-model",
@@ -98,6 +100,36 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"跨文件句子去重窗口：只记住最近多少个词表初筛后的唯一句哈希，0=关闭。"
         f"默认 {config.SENTENCE_DEDUP_WINDOW}，约 20–30MiB；窗口越大去重越彻底、内存越高",
     )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="只读取输入文件的前 X 条记录（按 JSONL 行计，多个输入文件合计）；"
+        "0 或负数表示不限制，默认读取全部",
+    )
+    parser.add_argument(
+        "--nlp-backend", choices=("stanza", "spacy", "ltp"), default=None,
+        help="句法后端；默认取 config.NLP_BACKEND（stanza）。旧 LTP/SDP 规则需显式 ltp",
+    )
+    parser.add_argument("--nlp-device", default=None, help="后端设备，如 cpu / cuda:0")
+    parser.add_argument(
+        "--split-config",
+        default=None,
+        help="分词修正 JSON5 配置路径；覆盖本次运行的所有语料类型（含趋向动词）。"
+        "默认按类型读取各自目录下的 split_rules.json5，文件缺失时跳过切分；"
+        "显式传入的路径不存在则报错；仅 stanza/spacy 链路读取，旧 ltp 链路忽略",
+    )
+    parser.add_argument("--input-max-chars", type=int, default=None, help="预分块字符上限，默认 5000")
+    parser.add_argument("--spacy-model", default=None, help="spaCy 模型名，默认按 --language 选择（zh/en/ja_core_*_sm）；显式指定时会校验模型语言")
+    parser.add_argument("--spacy-model-dir", default=None, help="spaCy 模型目录，默认 config.SPACY_MODEL_DIR")
+    parser.add_argument("--stanza-model-dir", default=None, help="Stanza 模型目录")
+    parser.add_argument(
+        "--language",
+        default=None,
+        help="语料语言：ISO 639（1/2/3，如 cmn/eng/jpn、zho/chi）、BCP 47（zh-Hans、zh-Hant、zh-CN、en-US）"
+        "或项目别名（zh/en/ja、中文/英语/日本語 等）；省略时默认中文（cmn）。"
+        "决定句法模型与 OMW 词网包；指定后会在下载模型前校验模型声明语言。",
+    )
     return parser
 
 
@@ -105,10 +137,46 @@ def parse_args(argv=None) -> argparse.Namespace:
     return build_parser().parse_args(argv)
 
 
+def prompt_language() -> str | None:
+    """交互终端下询问语言；非 TTY（CI/管道）直接返回 None，避免阻塞。
+
+    回车空输入表示使用默认语言（language_check.DEFAULT_LANGUAGE，中文）。返回值保持用户
+    原样输入，由下游 ``language_check.normalize_language`` 统一校验别名。
+    """
+    import sys
+
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    try:
+        answer = input(
+            f"请输入语料语言（ISO 639-3：cmn/eng/jpn，默认 {language_check.DEFAULT_LANGUAGE}）："
+        ).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    return answer or None
+
+
 def main(argv=None):
     args = parse_args(argv)
     # 解析成功后才导入业务模块：--help / 参数错误不会加载 LTP、torch 等重依赖。
     from extract import sentence_extract
+    extra = {}
+    for key in (
+        "nlp_backend",
+        "nlp_device",
+        "split_config",
+        "input_max_chars",
+        "spacy_model",
+        "spacy_model_dir",
+        "stanza_model_dir",
+    ):
+        value = getattr(args, key)
+        if value is not None:
+            extra[key] = value
+    language = args.language or prompt_language()
+    if language is not None:
+        extra["language"] = language
     return sentence_extract.main(
         args.src_path,
         args.tgt_path,
@@ -123,6 +191,8 @@ def main(argv=None):
         extract_workers=args.extract_workers,
         filter_workers=args.filter_workers,
         sentence_dedup_window=args.sentence_dedup_window,
+        record_limit=args.limit,
+        **extra,
     )
 
 

@@ -12,8 +12,8 @@
    跑哪种类型由 spatial_runner.py 的 --corpus-type 指定（默认方位词），构造期注入 agent。
    哪一组文件缺了或内容为空都按空表跑，对应环节退化为 LLM 兜底或原样返回，并在结果记录的
    source 字段里如实标记来源；跑批入口启动时会逐张打印实际路径与内容摘要，绝不静默降级。
-   这两组目录下还各有一份空间判据片段（reality.txt，见 CONFIG_PROMPT_FILES），由
-   system_prompt/extract/screen_<词类型>.txt 注入；reality/semantic 诊断 agent 与语料筛选共用这一份。
+   这两组目录下还各有一份提取判据片段（extractable.txt，见 CONFIG_PROMPT_FILES），由
+   system_prompt/extract/judgement_criteria.txt 的 {{extractable}} 注入；reality/semantic 诊断 agent 与语料筛选共用这一份。
    正式三条标注链路不重筛或注入此片段。路径与读法见 config_prompt_path / utils.read_prompt_path。
 2. 纯规则工具：切片改写 alter_sentence（一个原句按命中的规则组产出多个待选句）、词组定位
    find_word_groups、schema 查表 lookup_schema（先按关注词收窄、再按语义特征匹配）、
@@ -126,14 +126,15 @@ def config_path(table: str, corpus_type: str | None = None) -> Path:
 
 CONFIG_PROMPT_FILES: dict[str, str] = {
     # 逻辑名 -> 文件名。与四张表一样按语料类型分两组（见 CORPUS_TYPE_DIRS）
-    "reality": "reality.txt",
+    "reality": "extractable.txt",
 }
 """与四张表同放在 config_files/<语料类型>/ 下的**提示语**（目前只有 reality_agent 这一份）
 
 为什么不进 system_prompt/annotate/（其余标注提示语都在那儿）：判据随词类不同——方位词要挡的是
 「会上/意义上/三天内」这类引申与时间用法，趋向动词要挡的是「笑起来/看出来/走出困境」
 这类时体、结果与比喻用法，两类词的判据不是一回事。与四张表同一个目录、同一套按类型分组的
-口径，改一类的标准碰不到另一类。读与报错见 utils.read_prompt_path。
+口径，改一类的标准碰不到另一类。它同时是筛选模板 ``{{extractable}}`` 的注入源，
+文件名的含义就是「这个待提取的词能不能被提取」。读与报错见 utils.read_prompt_path。
 """
 
 
@@ -170,8 +171,33 @@ JUDGE_TABLE_FILE = config_path("judge_table")
 规则见 load_judge_table。改成矩阵是为了能逐格声明「这一对手工裁定」还是「交 LLM」——
 旧版 JSON5 的 same: true/false 只有两档，想表达「交 LLM」只能不写，与「忘了写」分不开。
 """
-_cache = SentenceTaskCache(max_size=config.CACHE_MAX_SIZE)
-"""句法分析结果缓存，与筛选阶段共用同一套 LTP 推理与缓存逻辑"""
+_caches: dict[str, SentenceTaskCache] = {}
+_caches_lock = threading.Lock()
+
+
+def _cache_for(corpus_type: str | None = None) -> SentenceTaskCache:
+    """按语料类型取句法缓存
+
+    每类语料读取自己目录下的 split_rules.json5；没有表时用空配置，不能复用另一类
+    已经切好的 token。类型规范化走 corpus_metadata，`loc`/`location` 与中文名命中同一份缓存。
+    """
+    kind = normalize_corpus_type(corpus_type)
+    with _caches_lock:
+        cache = _caches.get(kind)
+        if cache is None:
+            cache = SentenceTaskCache(max_size=config.CACHE_MAX_SIZE, corpus_type=kind)
+            _caches[kind] = cache
+        return cache
+
+
+def __getattr__(name: str):
+    """兼容旧代码的 `st._cache`：真正取用时才建默认（方位词）缓存
+
+    不在模块导入期实例化，避免只跑趋向动词的进程也去读方位词的 split_rules.json5。
+    """
+    if name == "_cache":
+        return _cache_for(DEFAULT_CORPUS_TYPE)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # --------------------------------------------------------------------------
@@ -548,6 +574,9 @@ def read_corpus(
             if not (judge_only or prepared_only) and line_no <= offset:
                 continue
             record = json.loads(line)
+            from spatial_records import consumer_view
+
+            record = consumer_view(record)
             if judge_only or prepared_only:
                 if prepared_only:
                     from replace import corpus_pairs
@@ -748,6 +777,180 @@ def join_slice(sentence_slice: Iterable[str]) -> str:
     return "".join(sentence_slice)
 
 
+def _raw_span_pair(value: Any) -> tuple[int, int] | None:
+    """把候选里的字符区间收成 (start, end)；长度、类型或边界不对时给 None
+
+    这里刻意只认整数：token 下标与原文的字符偏移是两套坐标，布尔值和浮点数
+    都不该被当作字符位置静默转换。
+    """
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    start, end = value
+    if isinstance(start, bool) or isinstance(end, bool):
+        return None
+    if not isinstance(start, int) or not isinstance(end, int):
+        return None
+    return start, end
+
+
+def raw_sentence(record: dict) -> str | None:
+    """记录里保留空白的原文；旧记录没有原文时返回 None
+
+    认三种形状，都是现有数据里真实存在的：
+
+    - v3 的 consumer 视图：``sentence`` 是 token 列表，原文在 ``raw_sentence``；
+    - 直接读入的 v3 记录：``sentence`` 是原文，``tokens`` 是非空白 token；
+    - replace 句对：原文在顶层 ``raw_sentence``（b 侧见 pair_raw_sentence）。
+
+    返回值是原文，**不是** ``join_slice(tokens)``：中文标点、英文句内空格、
+    日文全角空格都要原样保留给模型。旧记录确实没有原文时才由调用方回退
+    ``join_slice``，这里不替它造一份。
+    """
+    if not isinstance(record, dict):
+        return None
+    raw = record.get("raw_sentence")
+    if isinstance(raw, str) and raw:
+        return raw
+    sentence = record.get("sentence")
+    tokens = record.get("tokens")
+    if isinstance(sentence, str) and sentence and isinstance(tokens, list):
+        return sentence
+    return None
+
+
+def pair_raw_sentence(record: dict, side: str) -> str | None:
+    """句对某一侧的原文：a 侧是 ``raw_sentence``，b 侧是 ``replacement_raw_sentence``
+
+    没有 raw 字段的旧句对返回 None，调用方再用 ``pair[side]["sentence"]``
+    （= ``join_slice(pair[side]["slice"])``）回退。也认 ``pair.a/b.raw_sentence``
+    这种按侧存放的形状，读取顺序是顶层契约字段优先。
+    """
+    if side not in ("a", "b"):
+        raise ValueError(f"句对侧必须是 'a' 或 'b'，收到 {side!r}")
+    if not isinstance(record, dict):
+        return None
+    if side == "a":
+        raw = raw_sentence(record)
+        if raw is not None:
+            return raw
+    else:
+        replacement = record.get("replacement_raw_sentence")
+        if isinstance(replacement, str) and replacement:
+            return replacement
+    pair = record.get("pair")
+    if isinstance(pair, dict):
+        side_data = pair.get(side)
+        if isinstance(side_data, dict):
+            value = side_data.get("raw_sentence")
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
+def raw_span_for_focus(tokens: list[str], raw: str, focus: dict) -> list[int] | None:
+    """关注词在原文里的字符区间 [start, end)；定位不了返回 None（绝不拿 token 下标冒充字符偏移）
+
+    定位分两层：
+
+    1. 先用 ``filter_funcs.token_char_spans`` 按 token 顺序在原文里逐字定位。成功时
+       以 ``focus["index"]`` 那一次出现为准——重复词（两个「上」）各对应自己的 span。
+       若 focus 自带的 span 与它不一致，**直接抛 ValueError**，不猜、也不静默改用
+       另一个出现位置。
+    2. helper 失败（旧记录 tokens 形状不满足“token 间只有空白”）时，才退回
+       ``raw == join_slice(tokens)`` 的累计 token 长度，保持旧数据兼容。
+
+    ``focus["span"]`` 在旧版 match_tree 里可能是 token 下标列表（如 [4, 5]）；它不会
+    被当作字符偏移使用。验证失败的字符区间会被拒绝，而不是把相邻两个 token 当原文
+    区间替换。
+    """
+    if not isinstance(raw, str) or not raw or not isinstance(focus, dict):
+        return None
+    word = focus.get("word")
+    if not isinstance(word, str) or not word:
+        return None
+    declared = _raw_span_pair(focus.get("span"))
+
+    spans = filter_funcs.token_char_spans(raw, tokens) if isinstance(tokens, list) else None
+    if spans is not None:
+        index = focus.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(spans):
+            return None
+        expected = [spans[index][0], spans[index][1]]
+        if spans[index][0] >= spans[index][1] or raw[expected[0]:expected[1]] != word:
+            raise ValueError(
+                f"focus.index={index} 处的 token 与目标词 {word!r} 不一致"
+                f"（原文该区间为 {raw[expected[0]:expected[1]]!r}）"
+            )
+        if declared is not None and declared != tuple(expected):
+            raise ValueError(
+                f"focus.span={list(declared)} 与 token 位置冲突："
+                f"index={index} 对应的原文区间应为 {expected}"
+            )
+        return expected
+
+    # 旧记录兼容：只有原文与无空白 token 拼接完全一致时，两种坐标才可以互换。
+    if not isinstance(tokens, list) or not tokens:
+        return None
+    if not all(isinstance(token, str) for token in tokens):
+        return None
+    if join_slice(tokens) != raw:
+        return None
+    index = focus.get("index")
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(tokens):
+        return None
+    if tokens[index] != word:
+        return None
+    start = sum(len(token) for token in tokens[:index])
+    end = start + len(word)
+    if raw[start:end] != word:
+        return None
+    if declared is not None and declared != (start, end):
+        raise ValueError(
+            f"focus.span={list(declared)} 与 token 位置冲突："
+            f"index={index} 对应的原文区间应为 [{start}, {end}]"
+        )
+    return [start, end]
+
+
+def replace_raw(
+    raw: str, span: tuple[int, int] | list[int], replacement: str, expected_word: str
+) -> str:
+    """在原文的字符区间里做机械替换，保留区间外的全部空白与标点
+
+    与 ``alter_sentence`` 的切片替换同一条约束：只动 span 覆盖的那一段。定位不符
+    （区间越界、原文那一段不是 expected_word）时抛 ValueError，**不静默回退**到
+    无空白拼接——那会让模型看到与原文不同的一句话，而且错位不会被任何日志发现。
+    """
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("原文必须是非空字符串，无法按 span 替换")
+    pair = _raw_span_pair(span)
+    if pair is None:
+        raise ValueError(f"原文 span 必须是两个整数，收到 {span!r}")
+    start, end = pair
+    if not 0 <= start < end <= len(raw):
+        raise ValueError(f"原文 span 越界：{span!r}，原文长度 {len(raw)}")
+    actual = raw[start:end]
+    if actual != expected_word:
+        raise ValueError(
+            f"原文 span 与目标词不一致：raw[{start}:{end}]={actual!r}，"
+            f"期望 {expected_word!r}"
+        )
+    if not isinstance(replacement, str) or not replacement:
+        raise ValueError(f"替换词必须是非空字符串，收到 {replacement!r}")
+    return raw[:start] + replacement + raw[end:]
+
+
+def pair_raw_consistency(record: dict) -> bool:
+    """句对的原文与切片/目标位置是否彼此一致；旧句对没有 raw 时视为通过
+
+    真正的校验在 ``replace.corpus_pairs.pair_raw_consistency``：它同时服务句对
+    读取侧（不依赖模型）与这里。这个包装只为让图/工具侧有一个同名的入口。
+    """
+    from replace import corpus_pairs as cp
+
+    return cp.pair_raw_consistency(record)
+
+
 def normalize(text: str) -> str:
     """规范化句子文本，用于查表、去重和比较
 
@@ -860,12 +1063,26 @@ def focus_kind(
 def _focus_entry(node: dict, source: str, filter_methods: Iterable[str], vocab: dict[str, set[str]]) -> dict:
     """把节点收成向下传的那三样：index、词本身、类别（刻意不带 children 与规则组信息）"""
     word = node.get("word")
-    return {
+    entry = {
         "index": node.get("index"),
         "word": word,
         "kind": focus_kind(word, filter_methods, vocab),
         "source": source,
     }
+    # 只有 v3 候选的 span 才是原文字符区间；旧 match_tree 的 span 是 token 下标列表
+    # （如 [4, 5]），不能混进 focus 让下游当字符偏移用。v3 投影与 word_sampler 都会
+    # 带上 candidate_index，正好是区分两套坐标的稳定标记。
+    span = node.get("span")
+    if (
+        "candidate_index" in node
+        and isinstance(span, (list, tuple))
+        and len(span) == 2
+    ):
+        entry["span"] = list(span)
+    candidate_index = node.get("candidate_index")
+    if isinstance(candidate_index, int) and not isinstance(candidate_index, bool):
+        entry["candidate_index"] = candidate_index
+    return entry
 
 
 def pick_focus_word(record: dict, vocab: dict[str, set[str]] | None = None) -> dict | None:
@@ -932,6 +1149,9 @@ def pick_focus_words(record: dict, vocab: dict[str, set[str]] | None = None) -> 
     （single / pair / alter_check / synonym）与 all_in_one 都从这一个函数取关注词；
     同一条消息的拼法因此只有一处，缓存键也自然把标注算进去。
     """
+    from spatial_records import consumer_view
+
+    record = consumer_view(record)
     return [_with_grounding(entry, record) for entry in _pick_focus_words(record, vocab)]
 
 
@@ -1064,6 +1284,9 @@ def select_grounding(record: dict, index, word: str | None = None) -> dict | Non
         "verb_optional", "ambiguous"}``；target/reference/verb 保留原 dict（含下标、角色、sdp）。
         ``ambiguous`` 为 True 表示同一位置有多条标注，调用方应如实说明。
     """
+    from spatial_records import consumer_view
+
+    record = consumer_view(record)
     matched: list[dict] = []
     for block_key in GROUNDING_BLOCK_KEYS:
         block = record.get(block_key)
@@ -1082,15 +1305,27 @@ def select_grounding(record: dict, index, word: str | None = None) -> dict | Non
             matched.append(candidate)
     if not matched:
         return None
+    from spatial_records import normalize_grounding
+
+    normalized = normalize_grounding(matched[0])
+    figure = normalized.get("figure")
+    ground = normalized.get("ground")
+    event = normalized.get("event")
     return {
-        "index": matched[0].get("index"),
-        "word": matched[0].get("word"),
-        "keep": matched[0].get("keep"),
-        "target": matched[0].get("target") or None,
-        "reference": matched[0].get("reference") or None,
-        "verb": matched[0].get("verb") or None,
+        "index": normalized.get("index"),
+        "word": normalized.get("word"),
+        "keep": normalized.get("keep", True),
+        "target": normalized.get("target") or figure,
+        "reference": normalized.get("reference") or ground,
+        "verb": normalized.get("verb") or event,
+        "figure": figure,
+        "ground": ground,
+        "event": event,
         # 趋向动词允许独立作谓语；这里把「合法无动词」与「未识别」分开交给下游措辞。
-        "verb_optional": bool(matched[0].get("verb_optional")),
+        "verb_optional": bool(
+            normalized.get("verb_optional")
+            or (normalized.get("requirements") or {}).get("event") is False
+        ),
         "ambiguous": len(matched) > 1,
     }
 
@@ -1101,6 +1336,9 @@ def select_screening(record: dict, index, word: str | None = None) -> dict | Non
     与 select_grounding 同一套精确匹配口径：只按 index（给了 word 时再核对词形），
     不回落。agent 链路据此直接复用筛选结果，不再各问一次模型。
     """
+    from spatial_records import consumer_view
+
+    record = consumer_view(record)
     return sentence_screening.verdict_for_target(record, index, word)
 
 
@@ -1108,7 +1346,7 @@ def _with_grounding(entry: dict, record: dict) -> dict:
     """给一份关注词挂上本位置的前序空间标注与筛选判定
 
     - ``grounding``：目标物/参照物/动词三元组（没有就不加这个键）；
-    - ``screening``：本位置的 extractable/grammatical/spatial_coherent（有筛选结果时）。
+    - ``screening``：本位置的 extractable/grammar_semantic（有筛选结果时）。
 
     不把整棵 match_tree / filter_methods 挂到关注词上：它们已经在本条记录里，重复携带会把
     每个候选的结果都撑大；旧语料回退时用空树也能按同一份提示语判定（判据在系统提示语里）。
@@ -2086,32 +2324,43 @@ def render_syntax(cws: list[str], pos: list[str], dep: dict) -> str:
     )
 
 
-def parse_sentence_text(sentence: str) -> str:
+def parse_sentence_text(sentence: str, corpus_type: str | None = None) -> str:
     """对单句做 LTP 分析并渲染句法证据（**会触发单句推理**，仅供显式调用/兼容旧代码）
 
     LLM 标注链路不再调用本函数：消息里的句法证据一律从 prepare_syntax 建好的运行级证据表
     读取（见 syntax_text），保证每个唯一句子只推理一次、worker 内不再补算。
     """
-    cws = _cache.get_task_value(sentence, config.CWS)
-    pos = _cache.get_task_value(sentence, config.POS)
-    dep = _cache.get_task_value(sentence, config.DEP)
+    cache = _cache_for(corpus_type)
+    cws = cache.get_task_value(sentence, config.CWS)
+    pos = cache.get_task_value(sentence, config.POS)
+    dep = cache.get_task_value(sentence, config.DEP)
     return render_syntax(cws, pos, dep)
 
 
-_SYNTAX_EVIDENCE: dict[str, dict] = {}
-"""运行级句法证据表：{句子: {"text": str | None, "error": str | None}}
+_SYNTAX_EVIDENCE: dict[tuple[str, str], dict] = {}
+"""运行级句法证据表：{(语料类型, 句子): {"text": str | None, "error": str | None}}
 
 由 prepare_syntax 在跑批前填好，之后所有 agent 只读。它是「一次调用、处处使用」的落点：
 - 多模型投票时几个模型共用同一份（LTP 是模型无关的）；
 - 缓存条目被淘汰也不影响已渲染的文本；
-- 未准备的句子返回 None 并降级，绝不在 worker 里补算。
+- 未准备的句子返回 None 并降级，绝不在 worker 里补算；
+- 按语料类型分开存：同一句在方位词与趋向动词下的切分可能不同，证据不能串用。
 """
 _SYNTAX_LOCK = threading.Lock()
 _SYNTAX_WARNED = False
 """未准备句子的告警只打一次，避免逐条刷屏"""
 
 
-def prepare_syntax(sentences: Iterable[str], chunk_size: int | None = None) -> dict:
+def _syntax_kind(corpus_type: str | None = None) -> str:
+    """证据读取的类型：未显式给出时按默认类型（方位词），不依赖进程级可变状态"""
+    return normalize_corpus_type(corpus_type)
+
+
+def prepare_syntax(
+    sentences: Iterable[str],
+    chunk_size: int | None = None,
+    corpus_type: str | None = None,
+) -> dict:
     """跑批前一次性准备整批句子的句法证据（每个唯一句子只做一次 LTP 推理）
 
     分片预填充、**每片推理完立刻渲染并入证据表**：整批一次填进 LRU 后，超出容量时早期句子
@@ -2121,6 +2370,7 @@ def prepare_syntax(sentences: Iterable[str], chunk_size: int | None = None) -> d
     Args:
         sentences (Iterable[str]): 本图会让模型看到的全部句子（图自己的 plan 给出）
         chunk_size (int, optional): 每片多少句；默认 config.LTP_BATCH_CHUNK
+        corpus_type (str | None): 本次跑批的语料类型；None 按默认类型（方位词）
 
     Returns:
         dict: {"sentences", "inferred", "cached", "failed"}
@@ -2128,31 +2378,35 @@ def prepare_syntax(sentences: Iterable[str], chunk_size: int | None = None) -> d
             cached    证据表里原本就有、这次跳过推理的句子数
             failed    推理或渲染失败、只能降级的句子数（失败原因也记进证据表）
     """
+    kind = normalize_corpus_type(corpus_type)
     unique = [s for s in dict.fromkeys(sentences) if isinstance(s, str) and s]
     missing = []
     for sentence in unique:
         with _SYNTAX_LOCK:
-            if sentence not in _SYNTAX_EVIDENCE:
+            if (kind, sentence) not in _SYNTAX_EVIDENCE:
                 missing.append(sentence)
     stat = {"sentences": len(unique), "inferred": 0, "cached": len(unique) - len(missing), "failed": 0}
     size = max(1, int(chunk_size or config.LTP_BATCH_CHUNK))
     for start in range(0, len(missing), size):
         chunk = missing[start : start + size]
-        stat["inferred"] += prefill_ltp(chunk, chunk_size=len(chunk))
+        stat["inferred"] += prefill_ltp(chunk, chunk_size=len(chunk), corpus_type=kind)
         for sentence in chunk:
-            text, error = _render_cached_syntax(sentence)
+            text, error = _render_cached_syntax(sentence, kind)
             with _SYNTAX_LOCK:
-                _SYNTAX_EVIDENCE[sentence] = {"text": text, "error": error}
+                _SYNTAX_EVIDENCE[(kind, sentence)] = {"text": text, "error": error}
             if error:
                 stat["failed"] += 1
     return stat
 
 
-def _render_cached_syntax(sentence: str) -> tuple[str | None, str | None]:
+def _render_cached_syntax(
+    sentence: str, corpus_type: str | None = None
+) -> tuple[str | None, str | None]:
     """从 LTP 缓存**只读**渲染句法证据；缺任何一项都返回 (None, 原因)，不触发推理"""
-    cws = _cache.get_cached(sentence, config.CWS)
-    pos = _cache.get_cached(sentence, config.POS)
-    dep = _cache.get_cached(sentence, config.DEP)
+    cache = _cache_for(corpus_type)
+    cws = cache.get_cached(sentence, config.CWS)
+    pos = cache.get_cached(sentence, config.POS)
+    dep = cache.get_cached(sentence, config.DEP)
     missing = [name for name, value in ((config.CWS, cws), (config.POS, pos), (config.DEP, dep)) if value is None]
     if missing:
         return None, f"预填充后缓存里缺少 {'/'.join(missing)}（句子可能超出缓存容量）"
@@ -2162,10 +2416,11 @@ def _render_cached_syntax(sentence: str) -> tuple[str | None, str | None]:
         return None, f"句法证据渲染失败：{exc!r}"
 
 
-def syntax_text(sentence: str) -> str | None:
+def syntax_text(sentence: str, corpus_type: str | None = None) -> str | None:
     """读取已准备的句法证据（纯内存查找；未准备时返回 None，绝不触发 LTP 推理）"""
+    kind = _syntax_kind(corpus_type)
     with _SYNTAX_LOCK:
-        entry = _SYNTAX_EVIDENCE.get(sentence)
+        entry = _SYNTAX_EVIDENCE.get((kind, sentence))
     if entry is None:
         global _SYNTAX_WARNED
         if not _SYNTAX_WARNED:
@@ -2178,60 +2433,88 @@ def syntax_text(sentence: str) -> str | None:
     return entry.get("text")
 
 
-def syntax_error(sentence: str) -> str | None:
+def syntax_error(sentence: str, corpus_type: str | None = None) -> str | None:
     """该句句法证据的准备失败原因（未准备或成功时为 None）"""
+    kind = _syntax_kind(corpus_type)
     with _SYNTAX_LOCK:
-        entry = _SYNTAX_EVIDENCE.get(sentence) or {}
+        entry = _SYNTAX_EVIDENCE.get((kind, sentence)) or {}
     return entry.get("error")
 
 
-def syntax_ready(sentence: str) -> bool:
+def syntax_ready(sentence: str, corpus_type: str | None = None) -> bool:
     """该句的句法证据是否已准备（有文本）"""
+    kind = _syntax_kind(corpus_type)
     with _SYNTAX_LOCK:
-        entry = _SYNTAX_EVIDENCE.get(sentence) or {}
+        entry = _SYNTAX_EVIDENCE.get((kind, sentence)) or {}
     return bool(entry.get("text"))
 
 
-def reset_syntax_evidence() -> None:
-    """清空运行级证据表（离线测试与对照实验用）"""
+def reset_syntax_evidence(corpus_type: str | None = None) -> None:
+    """清空运行级证据表（离线测试与对照实验用）
+
+    corpus_type 为 None 时全部清空；给出类型时只清该类型。
+    """
     global _SYNTAX_WARNED
     with _SYNTAX_LOCK:
-        _SYNTAX_EVIDENCE.clear()
+        if corpus_type is None:
+            _SYNTAX_EVIDENCE.clear()
+        else:
+            kind = normalize_corpus_type(corpus_type)
+            for key in [key for key in _SYNTAX_EVIDENCE if key[0] == kind]:
+                del _SYNTAX_EVIDENCE[key]
     _SYNTAX_WARNED = False
 
 
-def prefill_ltp(sentences: Iterable[str], chunk_size: int | None = None) -> int:
+def prefill_ltp(
+    sentences: Iterable[str],
+    chunk_size: int | None = None,
+    corpus_type: str | None = None,
+) -> int:
     """批量预填充 LTP 原始任务缓存（只填 LRU，不渲染）
 
     一般应直接用 prepare_syntax：它在本函数之上把渲染结果存进运行级证据表。
     保留本函数供筛选阶段等只需要原始 LTP 结果的调用方使用。
     """
-    return _cache.prefill(sentences, chunk_size=chunk_size)
+    return _cache_for(corpus_type).prefill(sentences, chunk_size=chunk_size)
 
 
-def cache_ready(sentence: str) -> bool:
+def cache_ready(sentence: str, corpus_type: str | None = None) -> bool:
     """该句的 LTP 基础任务是否都还在缓存里（预填充后的自检用）"""
-    return _cache.has_base_tasks(sentence)
+    return _cache_for(corpus_type).has_base_tasks(sentence)
 
 
-@tool
-def parse_sentence(sentence: str) -> str:
-    """读取该句**已准备**的句法证据（分词/词性 + 依存句法）。
+def make_parse_sentence_tool(corpus_type: str | None = None):
+    """建一个绑定指定语料类型的 parse_sentence 工具
 
-    本工具只读跑批前准备的证据，不会现场跑 LTP。每个 token 前面是它从 0 开始的下标
-    （`3:进/v`），与「第几个词」这种说法可以逐位对上。
-
-    Args:
-        sentence (str): 待查看的单个句子（必须与消息里给出的句子逐字相同）
-
-    Returns:
-        str: 分词（词/词性）、依存句法（词 —关系—> 中心词）；未准备时返回一句说明
+    类型在构造期固定，模型只传句子、不能自行选择读哪一类证据；同一进程交错跑两类
+    标注时也不会串用证据。None 按默认类型（方位词）。
     """
-    text = syntax_text(sentence)
-    if text:
-        return text
-    reason = syntax_error(sentence)
-    return "该句的句法证据未在跑批前准备，无法在线补算" + (f"（{reason}）" if reason else "") + "；请仅凭句子作答。"
+    kind = normalize_corpus_type(corpus_type)
+
+    @tool
+    def parse_sentence(sentence: str) -> str:
+        """读取该句**已准备**的句法证据（分词/词性 + 依存句法）。
+
+        本工具只读跑批前准备的证据，不会现场跑 LTP。每个 token 前面是它从 0 开始的下标
+        （`3:进/v`），与「第几个词」这种说法可以逐位对上。
+
+        Args:
+            sentence (str): 待查看的单个句子（必须与消息里给出的句子逐字相同）
+
+        Returns:
+            str: 分词（词/词性）、依存句法（词 —关系—> 中心词）；未准备时返回一句说明
+        """
+        text = syntax_text(sentence, corpus_type=kind)
+        if text:
+            return text
+        reason = syntax_error(sentence, corpus_type=kind)
+        return "该句的句法证据未在跑批前准备，无法在线补算" + (f"（{reason}）" if reason else "") + "；请仅凭句子作答。"
+
+    return parse_sentence
+
+
+parse_sentence = make_parse_sentence_tool(DEFAULT_CORPUS_TYPE)
+"""默认绑定方位词的 parse_sentence 工具；趋向动词请用 make_parse_sentence_tool(类型)"""
 
 
 @tool

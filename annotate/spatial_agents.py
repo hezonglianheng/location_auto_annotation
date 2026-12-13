@@ -9,9 +9,10 @@
     alter_agent     输入切片（list[str]）与关注词（dict，含 index/word/kind），按 index 定位
                     该词，用规则表里收它的那组 words 对应的 replacements 逐一替换，产出一批待选句
                     （一个词能换几个词就有几个）。纯规则、不调 LLM（实现在 spatial_tools.alter_sentence）。
-    semantic_agent  输入一个句子，分别判断语法是否通顺（grammar_ok）与空间语义是否异常
-                    （spatial_ok）：两项在同一次调用里给出、各带一段理由，合出来的
-                    is_fluent 由代码算（见 semantic_verdict_result）。
+    semantic_agent  输入一个句子，判断整句的句法语义是否合理（grammar_semantic：语法通顺 +
+                    一般语义完整/自洽），一项判定带一段理由；is_fluent 直接取这项判定
+                    （见 semantic_verdict_result）。空间义与空间自洽由筛选阶段的 extractable
+                    两侧把关，不在这一步重判。
     feature_agent   输入一个句子，输出语义特征。默认单次调用直接产出全部特征字段；
                     也可建 deep agent（deep=True，每类特征一个 subagent、主 agent 汇总），
                     供质量对照用，见 FeatureAgent。
@@ -61,9 +62,9 @@ agent 据此选目录；同一条信息也会写进 user message（见 head_bloc
 每个 agent 的 system_prompt 正文外置在 system_prompt/<模块>/ 下（标注链路在 system_prompt/annotate/），
 按链路和步骤命名（维护索引见 system_prompt/README.md），构造 agent 时读取（见 utils.read_prompt；
 含 {{占位符}} 的模板由 utils.render_prompt 渲染）。reality / semantic 两步的判据与语料筛选共用
-system_prompt/extract/screen_<词类型>.txt（见 sentence_screening）；新语料直接读记录里的 screening 判定，
-不重复调用模型。config_files/<类型目录>/reality.txt 是 spatial 判据片段，由 screen_<类型>.txt
-由筛选步骤注入；正式 pair/all-in-one 不再运行 reality/semantic，仅诊断图保留这些 agent。
+system_prompt/extract/judgement_criteria.txt（见 sentence_screening）；新语料直接读记录里的 screening 判定，
+不重复调用模型。config_files/<类型目录>/extractable.txt 是 extractable 判据片段，由该模板的
+{{extractable}} 在筛选步骤注入；正式 pair/all-in-one 不再运行 reality/semantic，仅诊断图保留这些 agent。
 
 用法：
     .venv/bin/python -m annotate.spatial_agents --list  # 打印 agent 的输入输出契约，不调模型
@@ -90,6 +91,7 @@ import agents as agent_factory
 from structured_schema import ClosedModel, FeatureMap
 import batch_inference as bi
 from extract import sentence_screening
+from extract.records import extractable_reason, grammar_semantic_reason, grammar_semantic_value
 from annotate import prompt_cache as pc
 from annotate import token_usage as tu
 from annotate import spatial_tools as st
@@ -326,51 +328,46 @@ def _reply_digest(messages: list) -> str:
 
 
 class SemanticVerdict(ClosedModel):
-    """语法与空间语义**分开**判，两项各带自己的理由
+    """句法语义**合并**判：一项判定、一段理由
 
-    SemanticAgent 已改为直接复用语料筛选的 grammatical / spatial_coherent；本模型保留供
-    旧诊断接口使用，正式 all_in_one 不再输出或重判这两项。两项判定在同一次筛选调用里给出。
-    合出来的 is_fluent 不在这里：那是代码算的（见 semantic_verdict_result）
-    ——让模型再多吐一个能从前两项推出的布尔，只会多一处自相矛盾的可能
-    （grammar_ok=False 而 is_fluent=True 这种），还要再定谁权威。
+    SemanticAgent 已改为直接复用语料筛选的 ``grammar_semantic``；本模型保留供
+    旧诊断接口使用，正式 all_in_one 不再输出或重判这一项。判定在同一次筛选调用里给出。
+    is_fluent 不在这里：那是代码直接取的（见 semantic_verdict_result）
+    ——让模型再多吐一个能从前一项推出的布尔，只会多一处自相矛盾的可能，
+    还要再定谁权威。
+
+    “句法语义”= 语法通顺 + 一般语义完整/自洽，**不含**空间关系合不合理：
+    空间义与空间自洽由筛选阶段的 extractable 两侧把关。
     """
 
-    grammar_ok: bool = Field(
-        description="该文本的语法是否通顺、语义是否完整：成分是否完整、搭配与语序是否合法、"
-        "虚词是否用得对、是否属于现代汉语的规范表达。这一项**只看语法与语义完整性**，"
-        "与句子表达的空间关系合不合理无关——空间再离谱，只要合乎语法、语义完整即为 true"
+    grammar_semantic: bool = Field(
+        description="整句的句法语义是否合理：成分是否完整、搭配与语序是否合法、虚词是否用得对、"
+        "是否属于现代汉语的规范表达，且一般语义完整、自洽（没有内容混杂/内容残缺）。"
+        "这一项**只看句法语义本身**，与句子表达的空间关系合不合理无关"
+        "——空间再离谱，只要句法语义没问题即为 true"
     )
-    grammar_reason: str = Field(description="语法这一项的判断依据：哪里不合语法，或为什么没问题")
-    spatial_ok: bool = Field(
-        description="该文本的空间语义是否无异常：描述的空间关系、方向、位置、位移是否自洽，"
-        "方位词、趋向词、空间介词、动词等是否用得得当"
+    grammar_semantic_reason: str = Field(
+        description="这一项的判断依据：哪里不合语法或语义不自洽，或为什么没问题"
     )
-    spatial_reason: str = Field(description="空间语义这一项的判断依据：异常在哪，或为什么没问题")
 
 
 def semantic_verdict_result(
-    grammar_ok: bool,
-    grammar_reason: str,
-    spatial_ok: bool,
-    spatial_reason: str,
+    grammar_semantic: bool,
+    grammar_semantic_reason: str,
     *,
     source: str = "llm",
 ) -> dict:
-    """一次成功的语义判定 → 返回 dict（SemanticAgent 的筛选结果适配与诊断回退共用）
+    """一次成功的句法语义判定 → 返回 dict（SemanticAgent 的筛选结果适配与诊断回退共用）
 
-    合出 is_fluent 的算式只写在这里；正式三条标注链路复用已完成的句对筛选结果，
+    is_fluent 直接取合并判定，算式只写在这里；正式三条标注链路复用已完成的句对筛选结果，
     不在 all_in_one 或其他正式标注步骤里重复筛选。
+    空间义与空间自洽不在这一步重判，由筛选阶段的 extractable 两侧把关。
 
-    reason 是把两段理由拼起来的一句话，供闸门措辞与人工阅读用；两段原文另存在 grammar_reason /
-    spatial_reason 里，落盘后可以分别统计「这条是被语法挡下的还是被空间语义挡下的」。
+    reason 就是这一项的理由，供闸门措辞与人工阅读用。
     """
     return {
-        "is_fluent": bool(grammar_ok and spatial_ok),
-        "grammar_ok": bool(grammar_ok),
-        "spatial_ok": bool(spatial_ok),
-        "grammar_reason": grammar_reason,
-        "spatial_reason": spatial_reason,
-        "reason": f"语法：{grammar_reason}；空间语义：{spatial_reason}",
+        "is_fluent": bool(grammar_semantic),
+        "reason": grammar_semantic_reason,
         "source": source,
     }
 
@@ -378,15 +375,11 @@ def semantic_verdict_result(
 def semantic_blank(source: str, reason: str) -> dict:
     """没判出来时的同形返回（--no-llm / 调用失败 / 模型没给出字段）
 
-    键集与 semantic_verdict_result 一致，只是两项判定与两段理由留空：落盘形状不随「判没判出来」
+    键集与 semantic_verdict_result 一致，只是判定与理由留空：落盘形状不随「判没判出来」
     而变，汇总与对账才能按同一套键去读（图里的闸门只看 is_fluent 为 None 这一种）。
     """
     return {
         "is_fluent": None,
-        "grammar_ok": None,
-        "spatial_ok": None,
-        "grammar_reason": "",
-        "spatial_reason": "",
         "reason": reason,
         "source": source,
     }
@@ -456,14 +449,15 @@ PROMPT_SOURCE_SYSTEM = "system"
 模块目录与代码目录一一对应：extract/、annotate/、evaluate/；replace 目前没有独占提示语。
 标注链路只读 annotate/。"""
 PROMPT_SOURCE_CONFIG = "config"
-"""提示语与配置表同目录：config_files/<语料类型>/ 下（唯一一份 reality_agent 的提示语）
+"""提示语与配置表同目录：config_files/<语料类型>/ 下（唯一一份 reality_agent 的判据源）
 
 它按语料类型分两份、判据随词类不同（方位词挡的是引申与时间用法，趋向动词挡的是时体、结果与
 比喻用法），所以与那四张表同一个目录、同一套分组口径，见 spatial_tools.CONFIG_PROMPT_FILES。
 """
 
 REALITY_PROMPT_FILE = "reality"
-"""reality_agent 的提示语（放 config_files/<语料类型>/ 下，见 PROMPT_SOURCE_CONFIG）"""
+"""reality_agent 的判据片段逻辑名（实际文件是 config_files/<语料类型>/extractable.txt，
+见 spatial_tools.CONFIG_PROMPT_FILES）；它同时由筛选模板的 {{extractable}} 注入"""
 FEATURE_PROMPT_FILE = "annotate/pair/annotate_pair_feature_deep"
 """feature_agent deep 模式（每类一个 subagent）的主提示语（含 {{n}} 与 {{roster}}）"""
 FEATURE_FLAT_PROMPT_FILE = "annotate/pair/annotate_pair_feature_flat"
@@ -1767,9 +1761,9 @@ class RealityAgent(BaseAgent):
 
     **判据与语料筛选完全同一份实现**：新语料直接读 ``focus_word["screening"]``（由
     ``sentence_screening`` 写进记录，见 ``spatial_tools.pick_focus_words``），不发请求；只有旧语料
-    没有 screening 时，才用同一份 ``system_prompt/extract/screen_<类型>.txt`` 与
+    没有 screening 时，才用同一份 ``system_prompt/extract/judgement_criteria.txt`` 与
     ``sentence_screening.build_item_content`` 回退问一次。筛选提示语缺失时本 agent 不另起一套
-    判据，直接按 no_llm 放行；``config_files/<类型>/reality.txt`` 仍由筛选模板注入，
+    判据，直接按 no_llm 放行；``config_files/<类型>/extractable.txt`` 仍由筛选模板注入，
     正式 all_in_one 不读取这份筛选判据。
 
     只判关注词，不判整句：句中没有别的空间信息、只有这一个引申用法时也判 False；反过来，
@@ -1788,8 +1782,8 @@ class RealityAgent(BaseAgent):
     INPUTS = ("sentence", "focus_word")
     OUTPUTS = ("is_spatial_scene", "reason", "source")
     CONFIG_NOTE = (
-        "system_prompt/extract/screen_<词类型>.txt（与语料筛选共用）；"
-        "config_files/<语料类型>/reality.txt 是空间判据片段（由 screen_*.txt 注入，正式标注不重筛）"
+        "system_prompt/extract/judgement_criteria.txt（与语料筛选共用）；"
+        "config_files/<语料类型>/extractable.txt 是提取判据片段（由该模板注入，正式标注不重筛）"
     )
     PROMPT_FILES = (REALITY_PROMPT_FILE,)
     PROMPT_SOURCE = PROMPT_SOURCE_CONFIG
@@ -1800,7 +1794,8 @@ class RealityAgent(BaseAgent):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        # reality.txt 仍是筛选模板的 spatial 判据片段，不是独立的 LLM 回退提示语。
+        # extractable.txt 既是筛选模板的注入源，也作为诊断信息保留在这里；
+        # 它不是独立的 LLM 回退提示语。
         self.criteria_prompt = self.prompts.get(REALITY_PROMPT_FILE, "")
         self.screening_prompt_path: str | None = None
         kind = self.corpus_type or "方位词"
@@ -1815,7 +1810,7 @@ class RealityAgent(BaseAgent):
             self.prompts["screen"] = prompt
             self.system_prompt = prompt
         else:
-            # 筛选提示语没填时不再拿 reality.txt 另判一套：两份判据必然分叉。
+            # 筛选提示语没填时不再拿 extractable.txt 另判一套：两份判据必然分叉。
             # criteria_prompt 保留作诊断信息；本 agent 只复用已有 screening，
             # 没有 screening 就按 no_llm 放行（与筛选器“提示语为空则不调模型”一致）。
             self.llm = False
@@ -1826,7 +1821,7 @@ class RealityAgent(BaseAgent):
         if not isinstance(screening, dict):
             return None
         value = screening.get("extractable")
-        reason = screening.get("reason") or ""
+        reason = extractable_reason(screening)
         if value is True:
             return {"is_spatial_scene": True, "reason": reason, "source": "screening"}
         if value is False:
@@ -1869,7 +1864,7 @@ class RealityAgent(BaseAgent):
             return {"is_spatial_scene": None, "source": "error", "reason": f"调用失败：{e!r}"}
         return {
             "is_spatial_scene": bool(verdict.extractable),
-            "reason": verdict.reason,
+            "reason": verdict.extractable_reason,
             "source": "llm",
         }
 
@@ -2025,22 +2020,66 @@ class AlterAgent(BaseAgent):
         """兼容旧名（spatial_runner 的告警、文档里都这么叫）：与 table_path 同一个值"""
         return self.table_path
 
-    def run(self, sentence_slice: list[str], focus_word: dict) -> dict:
+    def _replacement_sentence(
+        self,
+        sentence_slice: list[str],
+        focus_word: dict,
+        replacement: str,
+        raw_block: str | None,
+        replacement_slice: list[str],
+    ) -> str:
+        """生成一个候选的 b 侧句子：有原文时按 focus span 替换，否则拼接改写后的切片
+
+        ``raw_block`` 传入的是**保留空白的原句**；有它就必须在原文里定位成功，定位
+        失败时由 ``st.raw_span_for_focus`` / ``st.replace_raw`` 明确报错，而不是让 a
+        侧看原文、b 侧看拼接结果。旧记录没有原文时用 ``replacement_slice`` 拼接——
+        不能拼回原切片，否则 b 侧会原样重复 a 句、替换词根本不出现。
+        """
+        if raw_block is None:
+            return st.join_slice(replacement_slice)
+        span = st.raw_span_for_focus(sentence_slice, raw_block, focus_word)
+        if span is None:
+            raise ValueError(
+                f"改写句无法按原文定位目标词 {focus_word.get('word')!r}"
+                f"（index={focus_word.get('index')!r}，span={focus_word.get('span')!r}）"
+            )
+        return st.replace_raw(raw_block, span, replacement, focus_word.get("word"))
+
+    def run(
+        self, sentence_slice: list[str], focus_word: dict, raw_sentence: str | None = None
+    ) -> dict:
         """按**一个**位置改写出全部待选句：slices 是"词的列表的列表"，sentences 是对应的句子字符串
 
         句内多个位置各出一批候选是 expand_positions 的事，本方法只管一个位置（口径见
         spatial_tools.alter_sentence：只动 index 处的那个 token）。
+
+        ``raw_sentence`` 是保留空白的原文：给了就用它生成 b 侧句子，a 侧也应由调用方
+        原样传入同一份原文；没给（旧记录）才退回 ``join_slice(改写后的切片)``，保证 b
+        侧仍是替换后的句子而不是 a 句的副本。
         """
         slices, detail = st.alter_sentence(sentence_slice, focus_word or {}, self.rules)
+        focus = focus_word or {}
         return {
             "slices": slices,
-            "sentences": [st.join_slice(s) for s in slices],
+            "sentences": [
+                self._replacement_sentence(
+                    sentence_slice,
+                    focus,
+                    candidate["replacement"],
+                    raw_sentence,
+                    slice_,
+                )
+                for candidate, slice_ in zip(detail["candidates"], slices)
+            ],
             "applied": bool(detail["applied"]),
             "detail": detail,
         }
 
     def expand_positions(
-        self, sentence_slice: list[str], focus_words: list[dict]
+        self,
+        sentence_slice: list[str],
+        focus_words: list[dict],
+        raw_sentence: str | None = None,
     ) -> tuple[list[dict], list[dict]]:
         """把句内**每个**目标词位置各展开成一批待选句，摊平成一条待选句一项
 
@@ -2055,6 +2094,11 @@ class AlterAgent(BaseAgent):
              "focus_word": {"index": 2, "word": "上", "kind": "方位词", ...},
              "slice": [...], "sentence": "在硬件中说…", "replacement": "中",
              "source": "groups[0]", "group": ["上", "中", "里"]}   # group 是该组的 words 命中集
+
+        ``raw_sentence`` 是保留空白的原文：给了它，每项的 ``sentence`` 就是原文在
+        focus span 处替换后的字符串，``slice`` 仍是 token 列表；没给（旧记录）时
+        ``sentence`` 退回 ``join_slice(slice)``。图、预规划与 PairPreparer 必须传同一份
+        原文，否则预填充看到的是另一批字符串。
 
         focus_index / focus_word 标明"这一条改的是哪个位置上的哪个词"：同一条语料里
         `上@3` 与 `上@5` 会有各自的一批候选，只有带着位置才分得开（见 spatial_graphs.alter_node）。
@@ -2083,7 +2127,7 @@ class AlterAgent(BaseAgent):
             # 每个目标词位置都占一个号：第二段要回答「句内第几个目标词位置」，
             # 不是「第几个展开出候选的位置」。空位置照样占号，所以同句 id 会出现跳号。
             focus_order += 1
-            result = self.run(sentence_slice, focus_word)
+            result = self.run(sentence_slice, focus_word, raw_sentence)
             detail = result["detail"]
             details.append({"focus_word": focus_word, "detail": detail})
             if not detail["candidates"]:
@@ -2113,28 +2157,50 @@ class AlterAgent(BaseAgent):
             candidate["candidate_total"] = len(candidates)
         return candidates, details
 
-    def expand(self, sentence_slice: list[str], focus_word: dict) -> tuple[list[dict], dict]:
+    def expand(
+        self,
+        sentence_slice: list[str],
+        focus_word: dict,
+        raw_sentence: str | None = None,
+    ) -> tuple[list[dict], dict]:
         """只按一个位置改写（expand_positions 的单位置薄包装）
 
         保留给"只关心一个关注词"的调用点；跑批链路走 expand_positions（句内每个位置各一批）。
         返回 (待选句列表, 该位置的 detail)；没有待选句时列表为空，原因在 detail["reason"]。
         """
-        candidates, details = self.expand_positions(sentence_slice, [focus_word or {}])
+        candidates, details = self.expand_positions(
+            sentence_slice, [focus_word or {}], raw_sentence=raw_sentence
+        )
         return candidates, (details[0]["detail"] if details else {})
 
-    def plan_all_positions(self, sentence_slice: list[str], focus_words: list[dict]) -> list[str]:
+    def plan_all_positions(
+        self,
+        sentence_slice: list[str],
+        focus_words: list[dict],
+        raw_sentence: str | None = None,
+    ) -> list[str]:
         """只算出全部位置的全部待选句、无任何副作用
 
         供图在跑批之前统计"整批会出现哪些句子"，以便一次性预填充 LTP（见 spatial_graphs.*_plan）。
         与 run()/expand_positions() 同源，保证预填充的句子和图里真正会用到的一致：漏掉任何一个
         待选句，它就会在线程池里第一次遇到时才做句法分析，而推理在锁外，多线程下就是并发调同一份 LTP。
+        传入的原文也必须与节点里使用的那一份相同，否则预规划看到的是另一批字符串。
         """
-        candidates, _ = self.expand_positions(sentence_slice, focus_words)
+        candidates, _ = self.expand_positions(
+            sentence_slice, focus_words, raw_sentence=raw_sentence
+        )
         return [candidate["sentence"] for candidate in candidates]
 
-    def plan_all(self, sentence_slice: list[str], focus_word: dict) -> list[str]:
+    def plan_all(
+        self,
+        sentence_slice: list[str],
+        focus_word: dict,
+        raw_sentence: str | None = None,
+    ) -> list[str]:
         """只算出一个位置的全部待选句（plan_all_positions 的单位置薄包装）"""
-        return self.plan_all_positions(sentence_slice, [focus_word or {}])
+        return self.plan_all_positions(
+            sentence_slice, [focus_word or {}], raw_sentence=raw_sentence
+        )
 
     def describe(self) -> str:
         groups = self.rules.get("groups") or []
@@ -2154,14 +2220,16 @@ class AlterAgent(BaseAgent):
 
 
 class SemanticAgent(BaseAgent):
-    """判断单句的语法是否通顺、空间语义是否自洽——与语料筛选同一份实现
+    """判断单句的句法语义是否合理（整句语法通顺 + 一般语义完整/自洽）——与语料筛选同一份实现
 
-    两道判据合出 is_fluent = grammar_ok and spatial_ok，闸门只读它（见 sg.pair_semantic_gate）；
-    拆开存是为了事后能分清这条记录是被语法挡下的还是被空间自洽性挡下的。
+    is_fluent 直接就是合并后的 grammar_semantic，闸门只读它（见 sg.pair_semantic_gate）；
+    空间义与空间自洽由筛选阶段的 extractable 两侧把关，本 agent 不再重判。
 
     **判据与语料筛选完全同一份实现**：新语料直接读 ``focus_word["screening"]`` 的
-    ``grammatical`` / ``spatial_coherent``，不发请求；旧语料没有 screening 时，才用同一份
-    ``system_prompt/extract/screen_<类型>.txt`` 与 ``sentence_screening.build_item_content`` 回退问一次。
+    ``grammar_semantic``（缺这个键时按 ``grammar_semantic_value`` 兼容旧的
+    ``grammatical`` + ``semantic``/``spatial_coherent`` 视图），不发请求；旧语料没有 screening 时，
+    才用同一份 ``system_prompt/extract/judgement_criteria.txt`` 与
+    ``sentence_screening.build_item_content`` 回退问一次。
     b 侧（改写句）没有语料筛选结果，走同一份提示语的 LLM 回退；消息里会说明下标属于原句。
 
     落盘与返回形状由 semantic_verdict_result / semantic_blank 一处合成；正式 pair、synonym、
@@ -2170,29 +2238,21 @@ class SemanticAgent(BaseAgent):
 
     NAME = "semantic"
     INPUTS = ("sentence", "focus_word")
-    OUTPUTS = (
-        "is_fluent",
-        "grammar_ok",
-        "spatial_ok",
-        "reason",
-        "grammar_reason",
-        "spatial_reason",
-        "source",
-    )
-    CONFIG_NOTE = "system_prompt/extract/screen_<词类型>.txt（与语料筛选共用；semantic.txt 已并入该文件）"
-    PROMPT_FILES = ("extract/screen_localization", "extract/screen_direction")
-    """两份都校验一遍，实际用哪份由 corpus_type 决定（见 __init__）；--list 也据此显示路径。"""
+    OUTPUTS = ("is_fluent", "reason", "source")
+    CONFIG_NOTE = "system_prompt/extract/judgement_criteria.txt（与语料筛选共用；semantic.txt 已并入该文件）"
+    PROMPT_FILES = ("extract/judgement_criteria",)
+    """两类语料共用同一份模板；--list 也据此显示路径。"""
     VERDICT_MODEL = sentence_screening.ExtractionVerdict
     CACHEABLE_SOURCES = ("llm",)
     """成功的判定按 user message 缓存：a 侧输入只由语料决定，原样复用（b 侧句子不同、键不同）"""
 
     def __init__(self, **kwargs):
-        # 只加载本次语料类型对应的那一份，另一份缺文件不会连带拖住本类型。
+        # 模板两类语料共用，按类型不同的 extractable 判据在 load_system_prompt 里注入。
         kind = st.normalize_corpus_type(kwargs.get("corpus_type"))
         self.PROMPT_FILES = (sentence_screening.prompt_name(kind),)
         super().__init__(**kwargs)
         self.screening_prompt_path: str | None = None
-        # 模板里的 {{judgement_criteria}} / {{spatial_criteria}} 要在这里渲染；
+        # 模板里的 {{extractable}} 要在这里渲染；
         # 直接拿 BaseAgent 读到的 raw 模板会让模型看到占位符。
         prompt = sentence_screening.load_system_prompt(kind)
         if prompt.strip():
@@ -2207,20 +2267,19 @@ class SemanticAgent(BaseAgent):
             self.llm = False
 
     def screening_result(self, focus_word: dict | None) -> dict | None:
-        """从关注词上取已记录的语法/空间自洽判定；没有（旧语料/无筛选）时返回 None"""
+        """从关注词上取已记录的句法语义判定；没有（旧语料/无筛选）时返回 None"""
         screening = (focus_word or {}).get("screening")
         if not isinstance(screening, dict):
             return None
-        grammatical = screening.get("grammatical")
-        spatial_ok = screening.get("spatial_coherent")
-        if grammatical is None or spatial_ok is None:
-            # 旧筛选结果可能没有这两项；不把“没判”当成 false，交给 run() 走同实现的回退。
+        # 新 screening 直接给 grammar_semantic；旧视图的 grammatical + semantic 由共享契约合并。
+        grammar_semantic = grammar_semantic_value(screening)
+        if grammar_semantic is None:
+            # 旧筛选结果可能没有这一项；不把“没判”当成 false，交给 run() 走同实现的回退。
             return None
         return semantic_verdict_result(
-            bool(grammatical),
-            screening.get("grammar_reason") or screening.get("reason") or "",
-            bool(spatial_ok),
-            screening.get("spatial_reason") or screening.get("reason") or "",
+            grammar_semantic,
+            # 只取句法语义理由：screening 的 extractable_reason（旧键 reason）不是这一项的依据。
+            grammar_semantic_reason(screening),
             source="screening",
         )
 
@@ -2258,13 +2317,12 @@ class SemanticAgent(BaseAgent):
             verdict = self._invoke(content)
         except Exception as e:  # 单条记录失败不该带走整批，如实记下原因
             return semantic_blank("error", f"调用失败：{e!r}")
-        if verdict.grammatical is None or verdict.spatial_coherent is None:
-            return semantic_blank("error", "模型没有给出 grammatical / spatial_coherent")
+        if verdict.grammar_semantic is None:
+            return semantic_blank("error", "模型没有给出 grammar_semantic")
         return semantic_verdict_result(
-            verdict.grammatical,
-            verdict.grammar_reason or verdict.reason,
-            verdict.spatial_coherent,
-            verdict.spatial_reason or verdict.reason,
+            verdict.grammar_semantic,
+            # 不回退到 verdict.extractable_reason（那是 extractable 的依据）。
+            verdict.grammar_semantic_reason,
             source="llm",
         )
 
@@ -2277,7 +2335,7 @@ class SemanticAgent(BaseAgent):
         if not sentence:
             return semantic_blank("error", "没有可判的句子（语料记录的 sentence 字段不可用）")
         if not (focus_word or {}).get("word"):
-            return semantic_blank("error", "这条记录没有取到关注词，无从判断语法与空间语义")
+            return semantic_blank("error", "这条记录没有取到关注词，无从判断句法语义")
         return self._cached_or_ask(self._content(sentence, focus_word), self._ask)
 
 
@@ -3023,7 +3081,7 @@ class AllInOneAgent(BaseAgent):
         只改措辞、不重写整条消息，避免再次出现「评测自己拼旧顺序」的漂移。要把它也移进
         stable 段是另一种布局调整，会改变生产提示词逐字内容，不在本钩子的职责内。
         """
-        return "两侧均已通过语法、空间自洽和空间义检查；本次只标注，不重复筛选。"
+        return "两侧均已通过句法语义、空间义与空间自洽检查；本次只标注，不重复筛选。"
 
     def _content(self, sentence_a: str, sentence_b: str, focus_word_a: dict | None,
                  focus_word_b: dict | None) -> pc.PromptParts:
@@ -3283,8 +3341,8 @@ def _describe_prompt_files(cls: type[BaseAgent]) -> str:
     prefix = ""
     if getattr(cls, "USES_SCREENING_PROMPT", False):
         prefix = (
-            "system_prompt/extract/screen_localization.txt、system_prompt/extract/screen_direction.txt"
-            "（与语料筛选共用；按 --corpus-type 选一份）；"
+            "system_prompt/extract/judgement_criteria.txt"
+            "（与语料筛选共用；extractable 判据按 --corpus-type 注入）；"
         )
     if cls.PROMPT_SOURCE == PROMPT_SOURCE_CONFIG:
         # 按语料类型分两份，两份都列：跑哪一类由 --corpus-type 定，缺哪一份就在那一份后面标出来。

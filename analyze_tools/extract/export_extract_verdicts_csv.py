@@ -11,18 +11,41 @@ CSV 行。CSV 同时写出方位词在拼接原句中的字符偏移，供比较
 影响）。
 
 目标物、参照物、动词来自 ``localization_grounding.candidates[]``，按
-``verdict.index == candidate.index`` 对应。混合判定的整句里，被判 false 的候选会被
-前序流程裁掉，或 grounding 本身失败（``candidates=[]``），此时角色留空，不猜测补全。
+``verdict.index == candidate.index`` 对应。新语料取 ``figure/ground/event``，
+旧语料回退 ``target/reference/verb``；``event`` 允许为合法 null。除旧展示列外，
+另导出 ``figure/ground/event``、``requirements``、``requirements_source``、
+``roles_complete``、``required_complete``、``extract_schema_version``，把“三项齐全”
+和“满足该规则 required”分开。混合判定的整句里，被判 false 的候选会被前序流程裁掉，
+或 grounding 本身失败（``candidates=[]``），此时角色留空，不猜测补全。
 
-除兼容列外，另导出可复算严格判定的字段：``extractable``、``grammatical``、
-``spatial_coherent``、``逐词判定来源``、``严格状态``、``整句准入``。``模型判定`` 保持
-原始 extractable 三态；``严格状态`` 是生产 ``verdict_status`` 的五态
-（true/false/error/limit/no_llm），error/limit/no_llm 分别独立。比较脚本不信任
-``严格状态`` 的文本，而是从四个原始字段复算；这四列缺任意一列都会被比较脚本拒绝
-（四列全无则按旧版 CSV 降级为“严格指标 N/A”）。
+除兼容列外，另导出可复算严格判定的字段：``extractable``、``grammar_semantic``、
+``逐词判定来源``、``严格状态``、``整句准入``。``模型判定`` 保持原始 extractable
+三态；``严格状态`` 是生产 ``verdict_status`` 的严格状态（旧五态
+true/false/error/limit/no_llm；v3 另有 skip/unknown），error/limit/no_llm 分别独立。
+``grammar_semantic`` 是原 ``grammatical``（语法）+ ``semantic``/``spatial_coherent``
+（语义）按契约合并的单一判定：新键直接读，旧数据任一明确 False 即 False，两者都为
+True 才 True，其余为空串（unknown）。比较脚本不信任 ``严格状态`` 的文本，而是从
+``extractable`` / ``grammar_semantic`` / ``逐词判定来源`` 复算；新三列缺任意一列都会
+被比较脚本拒绝。旧四列组（``extractable`` / ``grammatical`` / ``spatial_coherent`` /
+``逐词判定来源``）与旧 v3 四列组（``extractable`` / ``grammar`` / ``semantic`` /
+``逐词判定来源``）仍可读；三组全无则按旧版 CSV 降级为“严格指标 N/A”。表头重复
+列名、列组混用或只出现一组的一部分列会被比较脚本拒绝。
 
 一行对应一个方位词判定，因此同一句可能有多行。输出为 UTF-8 BOM 的 CSV，方便 Excel
 直接打开；不按句子或词形去重，保持输入顺序。
+
+v3 语料（``schema_version=3.0``）按顶层 ``candidates[]`` 逐个导出一行（含
+fail/skip/error），原句取顶层 ``sentence``，字符偏移直接取 ``span[0]``；并追加
+``candidate_index``/``token_index``/``role_status``/``lexeme_status``/
+``screening_status`` 列，以及
+``candidate_error_stage``/``candidate_error_reason``/``migration_incomplete``
+三列，保证 CSV 能复算候选最终三态与准入。v3 的句法语义只写一个
+``grammar_semantic`` 列（同时供旧记录行使用），不再写 ``grammar``/``semantic``。
+旧记录这些 v3 专属列写空串，原有列与行为不变。
+
+除逐候选 CSV 外，同时写出 ``<csv>.summary.json`` 与 ``<csv>.summary.csv``
+（long-format 统计，CSV 为 UTF-8 BOM），并在 stdout 打印总体摘要。``--overwrite``
+同时控制逐候选 CSV 与两个 summary 文件；未加时任一目标已存在即拒绝。
 
 只支持 extract 原句；replace 句对请使用
 ``analyze_tools/replace/export_replace_pairs_csv.py``，本脚本会拒绝句对输入。
@@ -46,6 +69,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import os
 from collections import Counter
@@ -55,6 +79,20 @@ import tempfile
 from typing import Any, Iterator
 
 if __package__:
+    from .candidate_stats import CandidateStatsAccumulator, flatten_stats
+    from .grounding_fields import (
+        grounding_block_key,
+        is_v3_record,
+        iter_candidate_rows,
+        record_source_file,
+        required_complete as required_complete_value,
+        requirements as role_requirements,
+        requirements_json,
+        role_words,
+        roles_complete,
+        schema_version,
+        selected_candidates,
+    )
     from .verdict_status import (
         judgement_eligible,
         record_screening_status,
@@ -62,11 +100,33 @@ if __package__:
     )
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from candidate_stats import CandidateStatsAccumulator, flatten_stats  # noqa: E402
+    from grounding_fields import (  # noqa: E402
+        grounding_block_key,
+        is_v3_record,
+        iter_candidate_rows,
+        record_source_file,
+        required_complete as required_complete_value,
+        requirements as role_requirements,
+        requirements_json,
+        role_words,
+        roles_complete,
+        schema_version,
+        selected_candidates,
+    )
     from verdict_status import (  # noqa: E402
         judgement_eligible,
         record_screening_status,
         strict_verdict_state,
     )
+
+try:
+    from extract.records import extractable_reason, grammar_semantic_value
+except ImportError:  # pragma: no cover - 直接执行脚本时仓库根不在 sys.path
+    _EXTRACT_ROOT = Path(__file__).resolve().parents[2]
+    if str(_EXTRACT_ROOT) not in sys.path:
+        sys.path.insert(0, str(_EXTRACT_ROOT))
+    from extract.records import extractable_reason, grammar_semantic_value
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 RESULTS_DIR = ROOT_DIR / "results" / "extract_result"
@@ -86,14 +146,33 @@ CSV_COLUMNS = [
     "判定理由",
     "判定来源",
     "整句筛选状态",
-    # 以下六列让比较脚本能复算严格状态；缺这四列（或只出现一部分）的旧 CSV
-    # 不能反推严格判定，比较时会明确降级/报错。
+    # 以下三列让比较脚本能复算严格状态；旧四列组（extractable/grammatical/
+    # spatial_coherent/逐词判定来源）与旧 v3 四列组（extractable/grammar/semantic/
+    # 逐词判定来源）仍可读，列组混用、重复列名或缺一组的一部分会报错。
     "extractable",
-    "grammatical",
-    "spatial_coherent",
+    "grammar_semantic",
     "逐词判定来源",
     "严格状态",
     "整句准入",
+    # 以下为 v2 角色迁移追加列；旧列顺序不变，旧 CSV 不含这些列时按旧口径降级。
+    "figure",
+    "ground",
+    "event",
+    "requirements",
+    "requirements_source",
+    "roles_complete",
+    "required_complete",
+    "extract_schema_version",
+    # 以下为 v3 候选级追加列；导出旧记录时这些列写空串。
+    "candidate_index",
+    "token_index",
+    "role_status",
+    "lexeme_status",
+    "screening_status",
+    # 以下三列保留候选错误/迁移证据，使 CSV 能复算最终三态与准入；旧记录写空串。
+    "candidate_error_stage",
+    "candidate_error_reason",
+    "migration_incomplete",
 ]
 
 
@@ -207,10 +286,107 @@ def _locative_offset(
     raise ValueError(f"{where} sentence 类型非法：{type(sentence).__name__}")
 
 
+def _v3_extractable_text(
+    screening: dict[str, Any], candidate_index: Any, source: Path, line_no: int
+) -> str:
+    """v3 候选的原始三态文本；非法值直接报错，不静默当成 unknown。"""
+    extractable = screening.get("extractable")
+    if extractable is True:
+        return "true"
+    if extractable is False:
+        return "false"
+    if extractable is None:
+        return "unknown"
+    raise ValueError(
+        f"{source} 第 {line_no} 行 candidate {candidate_index} 的"
+        f"screening.extractable 非法：{extractable!r}（只接受 true/false/None）"
+    )
+
+
+def _v3_candidate_rows(
+    record: dict[str, Any], line_no: int, source: Path
+) -> Iterator[dict[str, str]]:
+    """v3 记录：每个 candidate 一行（含 fail/skip/error），偏移直接取 span[0]。"""
+    try:
+        rows = list(
+            iter_candidate_rows(record, where=f"{source} 第 {line_no} 行 ")
+        )
+    except ValueError as exc:
+        raise ValueError(f"{exc}") from exc
+
+    sentence = record.get("sentence")
+    if not isinstance(sentence, str):
+        raise ValueError(f"{source} 第 {line_no} 行 v3 记录的 sentence 必须是字符串")
+    source_file = record_source_file(record)
+    record_schema = schema_version(record)
+    status = record_screening_status(record)
+    eligible = judgement_eligible(record)
+
+    for item in rows:
+        candidate = item["candidate"]
+        screening = candidate.get("screening")
+        if not isinstance(screening, dict):
+            raise ValueError(
+                f"{source} 第 {line_no} 行 candidate {item['index']} 缺少 screening 对象"
+            )
+        verdict_text = _v3_extractable_text(
+            screening, item["index"], source, line_no
+        )
+        roles = item["roles"]
+        reqs = item["requirements"]
+        role_complete = roles_complete(roles)
+        required_ok = required_complete_value(roles, reqs)
+        error = candidate.get("error") if isinstance(candidate.get("error"), dict) else {}
+        migration = candidate.get("migration")
+        migration_incomplete = (
+            isinstance(migration, dict) and migration.get("incomplete") is True
+        )
+        yield {
+            "JSONL行号": str(line_no),
+            "原句": sentence,
+            "源文件": source_file,
+            "方位词": item["word"],
+            "方位词下标": _cell(item["token_index"]),
+            "方位词字符偏移": _cell(item["offset"]),
+            "目标物": roles["figure"],
+            "参照物": roles["ground"],
+            "动词": roles["event"],
+            "模型判定": verdict_text,
+            "判定理由": item["extractable_reason"],
+            "判定来源": item["source"],
+            "整句筛选状态": status,
+            "extractable": _bool_text(screening.get("extractable")),
+            "grammar_semantic": _bool_text(item["grammar_semantic"]),
+            # 不 strip：来源字符串用于复算严格状态，往返必须保真。
+            "逐词判定来源": item["source"],
+            "严格状态": strict_verdict_state(candidate),
+            "整句准入": "true" if eligible else "false",
+            "figure": roles["figure"],
+            "ground": roles["ground"],
+            "event": roles["event"],
+            "requirements": requirements_json(reqs),
+            "requirements_source": _cell(item["requirements_source"]),
+            "roles_complete": _bool_text(role_complete),
+            "required_complete": _bool_text(required_ok),
+            "extract_schema_version": record_schema,
+            "candidate_index": _cell(item["index"]),
+            "token_index": _cell(item["token_index"]),
+            "role_status": item["role_status"],
+            "lexeme_status": item["lexeme_status"],
+            "screening_status": item["screening_status"],
+            "candidate_error_stage": _cell(error.get("stage")),
+            "candidate_error_reason": _cell(error.get("reason")),
+            "migration_incomplete": _bool_text(migration_incomplete),
+        }
+
+
 def _verdict_rows(
     record: dict[str, Any], line_no: int, source: Path
 ) -> Iterator[dict[str, str]]:
     """产出一条记录里所有逐词判定行（true/false/unknown）。"""
+    if is_v3_record(record):
+        yield from _v3_candidate_rows(record, line_no, source)
+        return
     screening = record.get("screening")
     if not isinstance(screening, dict):
         return
@@ -218,15 +394,16 @@ def _verdict_rows(
     if not isinstance(verdicts, list):
         return
 
-    grounding = record.get("localization_grounding")
-    candidates = grounding.get("candidates") if isinstance(grounding, dict) else None
-    if not isinstance(candidates, list):
-        candidates = []
-    candidates_by_index = {
-        candidate["index"]: candidate
-        for candidate in candidates
-        if isinstance(candidate, dict) and "index" in candidate
-    }
+    try:
+        selected = selected_candidates(
+            record,
+            block_key=grounding_block_key(record),
+            where=f"{source} 第 {line_no} 行 ",
+        )
+    except ValueError as exc:
+        raise ValueError(f"{exc}") from exc
+    candidates_by_index = {candidate["index"]: candidate for candidate in selected}
+    record_schema = schema_version(record)
 
     sentence = sentence_text(record.get("sentence"))
     source_file = _cell(record.get("source_file"))
@@ -259,6 +436,10 @@ def _verdict_rows(
             candidate = None
         if not isinstance(candidate, dict):
             candidate = {}
+        roles = role_words(candidate)
+        reqs, req_source = role_requirements(candidate, schema_version=record_schema)
+        role_complete = roles_complete(roles)
+        required_ok = required_complete_value(roles, reqs)
 
         yield {
             "JSONL行号": str(line_no),
@@ -273,20 +454,36 @@ def _verdict_rows(
                 record.get("source_file"),
                 line_no,
             ),
-            "目标物": _node_word(candidate.get("target")),
-            "参照物": _node_word(candidate.get("reference")),
-            "动词": _node_word(candidate.get("verb")),
+            "目标物": roles["figure"],
+            "参照物": roles["ground"],
+            "动词": roles["event"],
             "模型判定": verdict_text,
-            "判定理由": _cell(verdict.get("reason")),
+            "判定理由": extractable_reason(verdict),
             "判定来源": _cell(verdict.get("source") or screening.get("source")),
             "整句筛选状态": status,
             "extractable": _bool_text(extractable),
-            "grammatical": _bool_text(verdict.get("grammatical")),
-            "spatial_coherent": _bool_text(verdict.get("spatial_coherent")),
+            "grammar_semantic": _bool_text(grammar_semantic_value(verdict)),
             # 不 strip：生产按精确来源字符串判断 limit/error/no_llm，往返必须保真。
             "逐词判定来源": _cell(verdict.get("source")),
             "严格状态": strict_verdict_state(verdict),
             "整句准入": "true" if eligible else "false",
+            "figure": roles["figure"],
+            "ground": roles["ground"],
+            "event": roles["event"],
+            "requirements": requirements_json(reqs),
+            "requirements_source": _cell(req_source),
+            "roles_complete": _bool_text(role_complete),
+            "required_complete": _bool_text(required_ok),
+            "extract_schema_version": record_schema,
+            # v3 候选级列；旧记录没有这些概念，写空串而不是伪造状态。
+            "candidate_index": "",
+            "token_index": "",
+            "role_status": "",
+            "lexeme_status": "",
+            "screening_status": "",
+            "candidate_error_stage": "",
+            "candidate_error_reason": "",
+            "migration_incomplete": "",
         }
 
 
@@ -299,6 +496,142 @@ def _same_file(left: Path, right: Path) -> bool:
         return False
 
 
+def summary_paths(csv_path: str | Path) -> tuple[Path, Path]:
+    """逐候选 CSV 对应的 summary JSON/CSV 路径（在原路径后追加后缀）。"""
+    target = Path(csv_path)
+    return (
+        Path(str(target) + ".summary.json"),
+        Path(str(target) + ".summary.csv"),
+    )
+
+
+def _write_text_atomic(
+    path: Path,
+    text: str,
+    *,
+    overwrite: bool,
+    encoding: str = "utf-8",
+    newline: str | None = "",
+) -> None:
+    """先写同目录临时文件，再按 ``--overwrite`` 原子发布。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    temp_path = Path(temp_name)
+    try:
+        with open(fd, "w", encoding=encoding, newline=newline) as handle:
+            handle.write(text)
+        if overwrite:
+            os.replace(temp_path, path)
+        else:
+            try:
+                os.link(temp_path, path)
+            except FileExistsError:
+                raise FileExistsError(
+                    f"输出文件 {path} 在导出期间已存在；如需覆盖请显式加 --overwrite"
+                ) from None
+            temp_path.unlink()
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
+
+
+def summary_json_text(stats: dict[str, Any]) -> str:
+    return json.dumps(stats, ensure_ascii=False, indent=2) + "\n"
+
+
+def summary_csv_text(stats: dict[str, Any]) -> str:
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(
+        buffer,
+        fieldnames=["scope", "word", "metric", "count", "denominator", "pct"],
+        lineterminator="\n",
+    )
+    writer.writeheader()
+    writer.writerows(flatten_stats(stats))
+    return buffer.getvalue()
+
+
+def format_stats_summary(stats: dict[str, Any]) -> str:
+    """stdout 总体摘要：句/候选、最终三态、阶段、字段与逐词简要。"""
+    overall = stats.get("overall") or {}
+    candidate_final = overall.get("candidate_final") or {}
+    sentence_final = overall.get("sentence_final") or {}
+    stages = overall.get("stages") or {}
+    fields = overall.get("screening_fields") or {}
+    eligible = overall.get("eligible") or {}
+    sentences = int(overall.get("sentences") or 0)
+    candidates = int(overall.get("candidates") or 0)
+
+    def pct_text(count: int, denominator: int) -> str:
+        if not denominator:
+            return "N/A"
+        return f"{count / denominator * 100:.2f}%"
+
+    def count_text(name: str, count: int, denominator: int) -> str:
+        return f"{name}={count} ({pct_text(count, denominator)})"
+
+    def stage_text(name: str) -> str:
+        stage = stages.get(name) or {}
+        text = (
+            f"{count_text('pass', int(stage.get('pass', 0)), candidates)}, "
+            f"{count_text('fail', int(stage.get('fail', 0)), candidates)}, "
+            f"{count_text('skip', int(stage.get('skip', 0)), candidates)}, "
+            f"{count_text('na', int(stage.get('na', 0)), candidates)}"
+        )
+        raw = stage.get("raw")
+        if isinstance(raw, dict):
+            text += "；原始 " + ", ".join(
+                f"{state}={raw.get(state, 0)}"
+                for state in ("pass", "fail", "skip", "no_llm", "limit", "error")
+            )
+        return text
+
+    def field_text(name: str) -> str:
+        value = fields.get(name) or {}
+        return (
+            f"{count_text('true', int(value.get('true', 0)), candidates)}, "
+            f"{count_text('false', int(value.get('false', 0)), candidates)}, "
+            f"{count_text('unknown', int(value.get('unknown', 0)), candidates)}"
+        )
+
+    lines = [
+        f"统计: 句数={sentences}, 候选数={candidates}",
+        "  最终候选: "
+        f"{count_text('pass', int(candidate_final.get('pass', 0)), candidates)}, "
+        f"{count_text('fail', int(candidate_final.get('fail', 0)), candidates)}, "
+        f"{count_text('skip', int(candidate_final.get('skip', 0)), candidates)}",
+        "  最终句级: "
+        f"{count_text('pass', int(sentence_final.get('pass', 0)), sentences)}, "
+        f"{count_text('fail', int(sentence_final.get('fail', 0)), sentences)}, "
+        f"{count_text('skip', int(sentence_final.get('skip', 0)), sentences)}",
+        f"  阶段 role_extract: {stage_text('role_extract')}",
+        f"  阶段 lexeme_check: {stage_text('lexeme_check')}",
+        f"  阶段 screening: {stage_text('screening')}",
+        f"  字段 grammar_semantic: {field_text('grammar_semantic')}",
+        f"  字段 extractable: {field_text('extractable')}",
+        f"  准入: 候选={eligible.get('candidates', 0)} "
+        f"({pct_text(int(eligible.get('candidates', 0)), candidates)}), "
+        f"句={eligible.get('sentences', 0)} "
+        f"({pct_text(int(eligible.get('sentences', 0)), sentences)})",
+    ]
+    by_word = stats.get("by_word") or {}
+    if by_word:
+        parts = []
+        for word in sorted(by_word):
+            block = by_word[word] or {}
+            final = block.get("candidate_final") or {}
+            parts.append(
+                f"{word}: 句={block.get('sentences', 0)}, "
+                f"候选={block.get('candidates', 0)}, "
+                f"pass={final.get('pass', 0)}/fail={final.get('fail', 0)}/"
+                f"skip={final.get('skip', 0)}"
+            )
+        lines.append("  逐词: " + "；".join(parts))
+    return "\n".join(lines)
+
+
 def export_jsonl_to_csv(
     input_path: str | Path,
     output_path: str | Path,
@@ -308,13 +641,14 @@ def export_jsonl_to_csv(
     progress_every: int = 50_000,
     progress_stream=None,
 ) -> dict[str, Any]:
-    """流式读取 JSONL 并写出 CSV，返回统计信息。
+    """流式读取 JSONL 并写出 CSV 与 summary，返回统计信息。
 
     ``limit`` 限制处理的语料条数（按 JSONL 记录计，空行不计数）；``None`` 表示全部，
-    ``0`` 只写表头。达到上限后立即停止读取，不再校验后续行。
+    ``0`` 只写表头。达到上限后立即停止读取，不再校验后续行。summary 反映实际参与
+    导出的记录，因此 ``--limit`` 同样限制 summary 的统计范围。
 
     大文件不整体读入内存；输出先写同目录临时文件，成功后再原子替换，异常时不会留下
-    半份 CSV，也不会破坏已有输出。
+    半份 CSV，也不会破坏已有输出。``overwrite`` 同时控制逐候选 CSV 与两个 summary。
     """
     if limit is not None and limit < 0:
         raise ValueError(f"limit 不能为负数，收到 {limit}")
@@ -324,13 +658,17 @@ def export_jsonl_to_csv(
         raise FileNotFoundError(f"找不到输入文件：{source}")
     if _same_file(source, target):
         raise ValueError(f"输出路径 {target} 与输入文件 {source} 是同一文件，请指定其他输出路径")
-    if target.exists() and not overwrite:
-        raise FileExistsError(f"输出文件 {target} 已存在；如需覆盖请显式加 --overwrite")
+    summary_json, summary_csv = summary_paths(target)
+    existing = [path for path in (target, summary_json, summary_csv) if path.exists()]
+    if existing and not overwrite:
+        joined = "、".join(str(path) for path in existing)
+        raise FileExistsError(f"输出文件已存在：{joined}；如需覆盖请显式加 --overwrite")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     # 即使一条判定都没写出、甚至输入为空，返回的普通 dict 也始终带这两个键；
     # main 才能安全打印零行统计，而不是在写完 header-only CSV 后抛 KeyError。
     stats: Counter[str] = Counter(records=0, rows_written=0)
+    stats_accumulator = CandidateStatsAccumulator("jsonl", source=source)
     fd, temp_name = tempfile.mkstemp(
         dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
     )
@@ -358,14 +696,20 @@ def export_jsonl_to_csv(
                             "请使用 analyze_tools/replace/export_replace_pairs_csv.py"
                         )
                     stats["records"] += 1
+                    stats_accumulator.add_record(record, line_no=line_no)
 
                     screening = record.get("screening")
                     status = record_screening_status(record)
                     stats[f"record_status_{status}"] += 1
                     stats["record_eligible" if judgement_eligible(record) else "record_ineligible"] += 1
-                    verdicts = screening.get("verdicts") if isinstance(screening, dict) else None
-                    if not isinstance(verdicts, list) or not verdicts:
-                        stats["record_no_verdicts"] += 1
+                    if is_v3_record(record):
+                        candidates = record.get("candidates")
+                        if not isinstance(candidates, list) or not candidates:
+                            stats["record_no_verdicts"] += 1
+                    else:
+                        verdicts = screening.get("verdicts") if isinstance(screening, dict) else None
+                        if not isinstance(verdicts, list) or not verdicts:
+                            stats["record_no_verdicts"] += 1
 
                     # 统计只从真正写出的行累加：非法 verdict 会直接报错，
                     # 不会再出现“打印严格 false=1、实际写出 0 行”的错位。
@@ -377,7 +721,17 @@ def export_jsonl_to_csv(
                             stats["rows_unknown"] += 1
                         else:
                             stats[f"verdict_{row['模型判定']}"] += 1
+                        if row["roles_complete"] == "true":
+                            stats["rows_roles_complete"] += 1
+                        if row["required_complete"] == "true":
+                            stats["rows_required_complete"] += 1
+                        elif row["required_complete"] == "false":
+                            stats["rows_required_incomplete"] += 1
+                        else:
+                            stats["rows_required_unknown"] += 1
                         stats[f"strict_{row['严格状态']}"] += 1
+                        if row["screening_status"]:
+                            stats[f"candidate_{row['screening_status']}"] += 1
                         writer.writerow(row)
                         stats["rows_written"] += 1
 
@@ -403,6 +757,24 @@ def export_jsonl_to_csv(
         temp_path.unlink(missing_ok=True)
         raise
 
+    summary_stats = stats_accumulator.build()
+    _write_text_atomic(
+        summary_json,
+        summary_json_text(summary_stats),
+        overwrite=overwrite,
+        encoding="utf-8",
+    )
+    _write_text_atomic(
+        summary_csv,
+        summary_csv_text(summary_stats),
+        overwrite=overwrite,
+        encoding="utf-8-sig",
+    )
+    stats["summary_json"] = str(summary_json)
+    stats["summary_csv"] = str(summary_csv)
+    stats["summary_stats"] = summary_stats
+    stats["summary_sentences"] = int(summary_stats["overall"]["sentences"])
+    stats["summary_candidates"] = int(summary_stats["overall"]["candidates"])
     stats["input_bytes"] = source.stat().st_size
     stats["output_bytes"] = target.stat().st_size
     return dict(stats)
@@ -465,9 +837,12 @@ def main(argv: list[str] | None = None) -> int:
         f"unknown={stats.get('rows_unknown', 0)}；"
         f"严格 true={stats.get('strict_true', 0)}, false={stats.get('strict_false', 0)}, "
         f"error={stats.get('strict_error', 0)}, limit={stats.get('strict_limit', 0)}, "
-        f"no_llm={stats.get('strict_no_llm', 0)})；"
+        f"no_llm={stats.get('strict_no_llm', 0)}, skip={stats.get('strict_skip', 0)}, "
+        f"unknown={stats.get('strict_unknown', 0)})；"
         f"读取 {stats['records']} 条记录，准入 {stats.get('record_eligible', 0)} 条"
     )
+    print(f"summary: {stats['summary_json']} / {stats['summary_csv']}")
+    print(format_stats_summary(stats["summary_stats"]))
     return 0
 
 

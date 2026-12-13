@@ -8,9 +8,10 @@ evaluate/；replace 目前没有独占提示语），正式标注再按链路/�
 目录用 __file__ 解析成绝对路径，与运行时 cwd 无关（与 config.py / spatial_tools.py 同一做法）。
 agent 在构造期调用 read_prompt / render_prompt 把正文读进来，见 spatial_agents.BaseAgent。
 
-例外是空间判据片段 reality.txt：它按语料类型分，所以与那组配置表一起放在
-config_files/<语料类型>/ 下（见 spatial_tools.CONFIG_PROMPT_FILES），由 screen_<类型>.txt
-注入；正式 pair/synonym/all_in_one 不重复筛选，也不注入这份判据。读法是 read_prompt_path，
+例外是提取判据片段 extractable.txt：它按语料类型分，所以与那组配置表一起放在
+config_files/<语料类型>/ 下（见 spatial_tools.CONFIG_PROMPT_FILES），由
+system_prompt/extract/judgement_criteria.txt 的 {{extractable}} 注入；正式 pair/synonym/all_in_one
+不重复筛选，也不注入这份判据。读法是 read_prompt_path，
 与 system_prompt/ 的读法和报错文案是同一套，只有路径的来源不同。
 """
 
@@ -57,7 +58,7 @@ def read_prompt_path(path: str | Path) -> str:
     """按显式路径读一份提示语
 
     与 read_prompt 同一口径（同一套编码与报错文案），多出来的只是「路径由调用方给」：
-    reality_agent 的提示语不在 system_prompt/ 下，而是与它那组配置表同目录
+    extractable.txt 的提示语不在 system_prompt/ 下，而是与它那组配置表同目录
     （见 spatial_tools.config_prompt_path），读法不能只有 system_prompt/ 那一条。
     """
     path = Path(path)

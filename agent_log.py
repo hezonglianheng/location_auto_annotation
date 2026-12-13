@@ -77,15 +77,7 @@ _ERROR_SOURCES = frozenset({"error", "llm_invalid"})
 
 _OUTPUT_KEYS: dict[str, tuple[str, ...]] = {
     "reality": ("is_spatial_scene", "source", "reason"),
-    "semantic": (
-        "is_fluent",
-        "grammar_ok",
-        "spatial_ok",
-        "grammar_reason",
-        "spatial_reason",
-        "source",
-        "reason",
-    ),
+    "semantic": ("is_fluent", "reason", "source"),
     "feature": ("source", "reason", "validation"),
     "schema": ("name", "source", "reason"),
     "judge": ("same_meaning", "source", "lookup", "reason"),

@@ -18,7 +18,7 @@ from filter_funcs import DEFAULT_MODE, DEFAULT_SEED, LIMIT_MODES, REFERENCE_LEVE
 
 DESCRIPTION = (
     "语料替换阶段：原句及三元组 → 机械替换 → 检查替换句 → 一行一个句对。\n\n"
-    "旧语料缺少完整原句判定时先补筛；标注阶段不再负责替换或语法/空间义检查。"
+    "旧语料缺少完整原句判定时先补筛；标注阶段不再负责替换或句法语义/空间义检查。"
 )
 
 EPILOG = """用法：
@@ -98,7 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--model", default=config.SCREEN_MODEL,
-        help=f"语法、空间义检查的模型配置名（model_config/api_keys.json 里的键），默认 {config.SCREEN_MODEL}",
+        help=f"句法语义、空间义检查的模型配置名（model_config/api_keys.json 里的键），默认 {config.SCREEN_MODEL}",
     )
     parser.add_argument(
         "--workers", type=int, default=None,
@@ -151,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="替换日志目录；默认项目根目录下的 log/（不存在会自动创建）",
     )
     parser.add_argument("--no-llm", action="store_true",
-                        help="不调用模型（默认会调用模型做语法、空间义检查）；未检查的句对不可进入标注")
+                        help="不调用模型（默认会调用模型做句法语义、空间义检查）；未检查的句对不可进入标注")
     parser.add_argument(
         "--overwrite", action="store_true",
         help="允许覆盖已存在的输出句对文件（默认拒绝；不会覆盖输入文件或参考文件）",

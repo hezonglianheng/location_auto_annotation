@@ -1,0 +1,33 @@
+{
+    // 语义角色 × 词网根概念配置（趋向动词链路）
+    //
+    // 只校验目标物（发生位移的物体 / figure）；动词与参照物仍会抽取并写入三元组，
+    // 但不参与语义筛选。语义后端为 Open Multilingual Wordnet（OMW），查询使用 lemma。
+    //
+    // concepts.*.omw.roots 用英文 lemma + 词性描述根概念；concepts.*.hownet.roots
+    // 保留原 HowNet 义原口径，便于对照与兼容后端复现。
+    // oov：uncertain = 词网查不到时记为疑惑并放行；reject = 直接判为不合格。
+    // 修改本文件后请把 version 加 1；旧语料不会自动回溯重判。
+    version: 3,
+    concepts: {
+        physical: {
+            omw: { roots: [{ lemma: "physical_entity", pos: "n" }] },
+            hownet: { roots: ["physical|物质"] },
+        },
+    },
+    roles: {
+        figure: {
+            enabled: true,
+            any_of: ["physical"],
+            skip_upos: ["PROPN", "PRON"],
+            oov: "uncertain",
+            pos: "n",
+        },
+        ground: {
+            enabled: false,
+        },
+        event: {
+            enabled: false,
+        },
+    },
+}

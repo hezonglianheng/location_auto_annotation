@@ -16,19 +16,28 @@
 1. **原始 extractable 三态**（兼容旧口径）：只看 ``extractable`` 的
    true/false/unknown。这是旧报告里的“一致率”，单看它不能说明下游可用性。
 2. **严格逐词状态**：按生产 ``verdict_status`` 口径分成
-   ``true / false / error / limit / no_llm`` 五态。``error``、``limit``、``no_llm``
+   ``true / false / error / limit / no_llm``；v3 候选还会产生 ``skip`` 与
+   ``unknown``，共七种严格状态。``error``、``limit``、``no_llm``
    **分别独立**，绝不互算相同；只有 ``true`` 与 ``false`` 内部允许包含不同的底层
    字段组合（例如 true 可以由不同理由/来源得到）。严格 true 要求
-   ``extractable``、``grammatical``、``spatial_coherent`` 全为 true，且来源不是
-   error/limit/no_llm。
-3. **整句状态与下游准入**（仅 JSONL）：按 ``screening_status`` 统计整句
-   true/false/error/limit/no_llm，并比较两侧“可进入判定工作流”的句集
-   （true 或 no_llm）。CSV 导出会漏掉 ``verdicts=[]`` 的 no_llm 句，无法还原
-   全量句级指标，因此 CSV 的句级指标记 ``N/A（需 JSONL）``。
+   ``extractable`` 与合并后的 ``grammar_semantic`` 全为 true，且来源不是
+   error/limit/no_llm。``grammar_semantic`` 是原 ``grammatical``/``grammar`` + ``semantic`` /
+   ``spatial_coherent`` 的契约合并（任一明确 False 即 False，两者都为 True 才 True）。
+   v3 候选按 ``screening.status`` 映射：pass→true、fail→false，
+   no_llm/limit/error/skip 各自独立，缺证据记 ``unknown``；skip/unknown 不是有效
+   判定，不进入有效判定分母。
+3. **整句状态与下游准入**（仅 JSONL）：按 ``screening_status`` 统计整句严格状态
+   true/false/error/limit/no_llm，v3 还会出现 skip/unknown，并比较两侧
+   “可进入判定工作流”的句集（true 或 no_llm）。CSV 导出会漏掉 ``verdicts=[]`` 的
+   no_llm 句，无法还原全量句级指标，因此 CSV 的句级指标记 ``N/A（需 JSONL）``。
 
-旧版 CSV 没有 ``extractable``、``grammatical``、``spatial_coherent``、
-``逐词判定来源`` 四列，无法反推严格状态：此时仍输出原始 extractable 一致率，
-严格指标记 ``N/A（缺列，请重新导出）``，不把缺列伪装成生产 ``error``。
+新版 CSV 用 ``extractable``、``grammar_semantic``、``逐词判定来源`` 三列复算严格
+状态；旧四列组 ``extractable``、``grammatical``、``spatial_coherent``、
+``逐词判定来源``，以及旧 v3 四列组 ``extractable``、``grammar``、``semantic``、
+``逐词判定来源`` 仍可读，读取时都按共享契约 ``grammar_semantic_value`` 合并。
+三组严格列全无时无法反推严格状态：此时仍输出原始 extractable 一致率，严格指标记
+``N/A（缺列，请重新导出）``，不把缺列伪装成生产 ``error``；表头有重复列名、列组
+混用、或只出现一组的一部分会直接报错。
 
 对齐口径（默认）::
 
@@ -36,8 +45,10 @@
     key  = base + (同一 base 在该文件中按原始顺序出现的序号,)
 
 字符偏移是方位词在“原句拼接文本”中的起始位置（从 0 开始的 Unicode 字符数），
-可由 token 列表 ``sum(len(token) for token in tokens[:index])`` 得到。它比 token
-下标稳定：不同批次即使重新分词，只要原句文本不变，同一个方位词的偏移就不变。
+旧语料可由 token 列表 ``sum(len(token) for token in tokens[:index])`` 得到，v3 直接
+取候选的 ``span[0]``。它比 token 下标稳定：不同批次即使重新分词，只要原句文本不变，
+同一个方位词的偏移就不变。v3 的 ``candidate.index`` 只作展示列，**不进入**对齐键；
+同一 base 的重复出现由末尾序号区分。
 
 ``JSONL行号`` **不参与** 对齐：不同批次的结果会因记录增删而整体平移，用它对齐会把
 大量相同项误判为“仅单侧”。三元组本身也不参与 key：角色可能为空、grounding 也可能
@@ -103,21 +114,77 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 if __package__:
+    from .candidate_stats import (
+        CandidateStatsAccumulator,
+        flatten_stats,
+        format_pp_delta,
+        validate_csv_candidate_row,
+        validate_v3_record,
+    )
+    try:
+        from extract.records import extractable_reason, grammar_semantic_value
+    except ImportError:  # pragma: no cover - 直接执行脚本时仓库根不在 sys.path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from extract.records import extractable_reason, grammar_semantic_value
+    from .grounding_fields import (
+        GroundingFieldError,
+        candidate_by_index,
+        grounding_block_key,
+        is_v3_record,
+        iter_candidate_rows,
+        parse_requirements_json,
+        record_source_file,
+        required_complete as required_complete_value,
+        requirements as role_requirements,
+        role_words,
+        roles_complete as roles_complete_value,
+        schema_version,
+    )
     from .verdict_status import (
+        CANDIDATE_SCREENING_STATUSES,
         STRICT_EFFECTIVE,
         STRICT_STATES,
         judgement_eligible,
         record_screening_status,
+        screening_status_state,
         strict_verdict_state,
     )
 else:
     # 直接执行脚本时 Python 只把脚本目录放进 sys.path；状态镜像与脚本同目录。
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from candidate_stats import (  # noqa: E402
+        CandidateStatsAccumulator,
+        flatten_stats,
+        format_pp_delta,
+        validate_csv_candidate_row,
+        validate_v3_record,
+    )
+    try:
+        from extract.records import extractable_reason, grammar_semantic_value  # noqa: E402
+    except ImportError:  # pragma: no cover - 直接执行脚本时仓库根不在 sys.path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from extract.records import extractable_reason, grammar_semantic_value  # noqa: E402
+    from grounding_fields import (  # noqa: E402
+        GroundingFieldError,
+        candidate_by_index,
+        grounding_block_key,
+        is_v3_record,
+        iter_candidate_rows,
+        parse_requirements_json,
+        record_source_file,
+        required_complete as required_complete_value,
+        requirements as role_requirements,
+        role_words,
+        roles_complete as roles_complete_value,
+        schema_version,
+    )
     from verdict_status import (  # noqa: E402
+        CANDIDATE_SCREENING_STATUSES,
         STRICT_EFFECTIVE,
         STRICT_STATES,
         judgement_eligible,
         record_screening_status,
+        screening_status_state,
         strict_verdict_state,
     )
 
@@ -127,6 +194,9 @@ ANALYZE_RESULTS_DIR = ROOT_DIR / "analyze_results"
 CSV_GLOB = "location_corpus_with_locative_split_*.screening_verdicts.csv"
 COMPARISON_DIR_NAME = "compare_verdicts"
 SUMMARY_FILENAME = "summary.md"
+FILE_STATS_FILENAME = "file_stats.csv"
+DELTA_STATS_FILENAME = "delta_stats.csv"
+WORD_DELTA_STATS_FILENAME = "word_delta_stats.csv"
 DEFAULT_MAX_FILES = 20
 DATE_RE = re.compile(r"_(\d{8})\.screening_verdicts\.csv$")
 LABEL_PREFIX_RE = re.compile(r"^location_corpus_with_locative_split_")
@@ -145,6 +215,25 @@ CSV_COLUMNS = [
     "判定理由",
     "判定来源",
     "整句筛选状态",
+    # v2 角色迁移追加列；旧 CSV 不含这些列时仍可读。
+    "figure",
+    "ground",
+    "event",
+    "requirements",
+    "requirements_source",
+    "roles_complete",
+    "required_complete",
+    "extract_schema_version",
+    # v3 候选级追加列；旧 CSV 不含这些列时按空值处理。
+    "candidate_index",
+    "token_index",
+    "role_status",
+    "lexeme_status",
+    "screening_status",
+    "grammar_semantic",
+    "candidate_error_stage",
+    "candidate_error_reason",
+    "migration_incomplete",
 ]
 # 只要求比较所必需的列；判定来源、判定理由、整句筛选状态缺失时按空串处理，
 # 避免旧版 CSV 仅因多/少一个展示列就无法比较。
@@ -163,12 +252,39 @@ CSV_REQUIRED = frozenset(
     }
 )
 CSV_STRICT_REQUIRED = frozenset(
+    {"extractable", "grammar_semantic", "逐词判定来源"}
+)
+"""新版导出用于复算严格状态的三列。
+
+严格 true 要求 ``extractable`` 与合并后的 ``grammar_semantic`` 都是 true；来源列
+用于提前识别 error/limit/no_llm。三组严格列全无 = 旧版 CSV，严格指标记 N/A；
+只出现一组的一部分 = 导出被截断/手工改坏，直接报错，避免把“缺列”静默当成
+“字段缺失的 error”。
+"""
+CSV_LEGACY_STRICT_REQUIRED = frozenset(
     {"extractable", "grammatical", "spatial_coherent", "逐词判定来源"}
 )
-"""新版导出用于复算严格状态的四列。
+"""更早版本导出的四列组；读取时按契约合并 ``grammatical`` + ``spatial_coherent``。
 
-四列全无 = 旧版 CSV，严格指标记 N/A；只出现一部分 = 导出被截断/手工改坏，
-直接报错，避免把“缺列”静默当成“字段缺失的 error”。
+新旧两组都齐全说明列组被混用/拼接，直接报错；不能猜哪组是权威。
+"""
+CSV_V3_STRICT_REQUIRED = frozenset(
+    {"extractable", "grammar", "semantic", "逐词判定来源"}
+)
+"""旧 v3 导出的四列组；读取时按契约合并 ``grammar`` + ``semantic``。
+
+合并口径与 ``grammar_semantic_value`` 完全一致（任一明确 False 即 False，
+两者都 True 才 True），不在本模块另写一套。
+"""
+CSV_STRICT_GROUPS = (
+    ("grammar_semantic", ("grammar_semantic",), CSV_STRICT_REQUIRED),
+    ("grammatical", ("grammatical", "spatial_coherent"), CSV_LEGACY_STRICT_REQUIRED),
+    ("grammar", ("grammar", "semantic"), CSV_V3_STRICT_REQUIRED),
+)
+"""严格状态列组的识别顺序：新单列、旧 ``grammatical`` 组、旧 v3 ``grammar`` 组。
+
+每组给出「用于合并句法语义的列」和「复算严格状态所需的完整列」；只出现某组的
+一半视为导出损坏，出现多组视为列组混用，都在读取行之前拒绝。
 """
 
 DETAIL_COLUMNS = [
@@ -194,11 +310,9 @@ DETAIL_COLUMNS = [
     "右严格状态",
     "严格比较结果",
     "左extractable",
-    "左grammatical",
-    "左spatial_coherent",
+    "左grammar_semantic",
     "右extractable",
-    "右grammatical",
-    "右spatial_coherent",
+    "右grammar_semantic",
     "左逐词来源",
     "右逐词来源",
     "左整句状态",
@@ -206,6 +320,12 @@ DETAIL_COLUMNS = [
     "三元组是否变化",
     "左理由",
     "右理由",
+    "左角色齐全",
+    "左必填角色满足",
+    "右角色齐全",
+    "右必填角色满足",
+    "左schema版本",
+    "右schema版本",
 ]
 
 LOCATIVE_COLUMNS = [
@@ -218,10 +338,14 @@ LOCATIVE_COLUMNS = [
     "严格不同",
     "有效共同",
     "有效相同",
+    "左严格skip",
+    "左严格unknown",
+    "右严格skip",
+    "右严格unknown",
     "仅左",
     "仅右",
 ]
-LOCATIVE_ALIGNS = ["---"] + ["---:"] * 10
+LOCATIVE_ALIGNS = ["---"] + ["---:"] * 14
 
 
 def verdict_text(value: bool | None) -> str:
@@ -255,6 +379,13 @@ def _ratio_text(numerator: int, denominator: int, *, unavailable: str = "N/A (0/
     return f"{numerator / denominator * 100:.2f}% ({numerator}/{denominator})"
 
 
+def _pct_text(numerator: int, denominator: int) -> str:
+    """表格短占比：两位小数百分数；0 分母 N/A。"""
+    if not denominator:
+        return "N/A"
+    return f"{numerator / denominator * 100:.2f}%"
+
+
 def _format_strict_counts(counts: Counter[str]) -> str:
     if not counts:
         return "n/a"
@@ -280,14 +411,28 @@ class VerdictRow:
     reference: str
     verb: str
     verdict: bool | None
-    reason: str
+    extractable_reason: str
     status: str
-    grammatical: bool | None = None
-    spatial_coherent: bool | None = None
+    grammar_semantic: bool | None = None
     verdict_source: str = ""
     record_status: str = ""
     strict_state: str | None = None
     strict_available: bool = False
+    roles: dict[str, str] | None = None
+    requirements: dict[str, bool] | None = None
+    requirements_source: str = ""
+    roles_complete: bool | None = None
+    required_complete: bool | None = None
+    schema_version: str = ""
+    # v3 候选级字段；旧记录的这些字段保持空串/None。
+    candidate_index: str = ""
+    token_index: str = ""
+    role_status: str = ""
+    lexeme_status: str = ""
+    screening_status: str = ""
+    candidate_error_stage: str = ""
+    candidate_error_reason: str = ""
+    migration_incomplete: bool | None = None
 
     @property
     def triple(self) -> tuple[str, str, str]:
@@ -309,6 +454,18 @@ class VerdictRow:
     def complete(self) -> bool:
         """目标物、参照物、动词三者都不为空。"""
         return bool(self.target and self.reference and self.verb)
+
+    @property
+    def roles_complete_value(self) -> bool:
+        """三项角色齐全；无记录时按三项文本计算。"""
+        if self.roles_complete is not None:
+            return self.roles_complete
+        return self.complete
+
+    @property
+    def required_satisfied(self) -> bool | None:
+        """满足该规则显式 requirements；旧 CSV/无 candidate 时为 None。"""
+        return self.required_complete
 
     @property
     def verdict_text(self) -> str:
@@ -390,6 +547,26 @@ class Comparison:
         self.right_true, self.right_false, self.right_unknown = _state_counts(self.right)
         self.left_complete = sum(row.complete for row in self.left)
         self.right_complete = sum(row.complete for row in self.right)
+        self.left_roles_complete = sum(row.roles_complete_value for row in self.left)
+        self.right_roles_complete = sum(row.roles_complete_value for row in self.right)
+        self.left_required_complete = sum(
+            row.required_satisfied is True for row in self.left
+        )
+        self.right_required_complete = sum(
+            row.required_satisfied is True for row in self.right
+        )
+        self.left_required_incomplete = sum(
+            row.required_satisfied is False for row in self.left
+        )
+        self.right_required_incomplete = sum(
+            row.required_satisfied is False for row in self.right
+        )
+        self.left_required_unknown = sum(
+            row.required_satisfied is None for row in self.left
+        )
+        self.right_required_unknown = sum(
+            row.required_satisfied is None for row in self.right
+        )
 
         self.common = len(self.common_keys)
         self.only_left = len(self.only_left_keys)
@@ -409,7 +586,7 @@ class Comparison:
         self.triple_changed_diff_verdict = 0
         self.line_mismatch = 0
 
-        # ---- 第二层：逐词严格五态 ----
+        # ---- 第二层：逐词严格状态（旧五态 + v3 skip/unknown） ----
         # 文件级可用性优先由读取器给出：空的旧版 CSV 没有行，不能靠 all([])
         # 误判成“严格可用”。直接调用 compare_rows 时没有文件级标志，才退回逐行检查。
         left_strict = (
@@ -631,14 +808,14 @@ class Comparison:
 
     @property
     def strict_agreement(self) -> float | None:
-        """严格五态：相同 / 两侧并集；error/limit/no_llm 也参与分母。"""
+        """严格状态：相同 / 两侧并集；error/limit/no_llm/skip/unknown 也参与分母。"""
         if not self.strict_available:
             return None
         return self.strict_same / self.union if self.union else None
 
     @property
     def strict_common_agreement(self) -> float | None:
-        """严格五态：相同 / 可比较共同项。"""
+        """严格状态：相同 / 可比较共同项。"""
         if not self.strict_available or not self.strict_comparable:
             return None
         return self.strict_same / self.strict_comparable
@@ -695,6 +872,14 @@ class Comparison:
                     item["strict_same"] += 1
                 else:
                     item["strict_different"] += 1
+            if left.strict_state == "skip":
+                item["left_skip"] += 1
+            elif left.strict_state == "unknown":
+                item["left_unknown"] += 1
+            if right.strict_state == "skip":
+                item["right_skip"] += 1
+            elif right.strict_state == "unknown":
+                item["right_unknown"] += 1
             if left.effective and right.effective:
                 item["effective_common"] += 1
                 if left.strict_state == right.strict_state:
@@ -746,6 +931,7 @@ class LoadedFile:
     rows: list[VerdictRow]
     strict_available: bool = False
     sentences: dict[tuple[str, str, int], SentenceRecord] | None = None
+    stats: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.strict_counts: Counter[str] = Counter(
@@ -781,6 +967,24 @@ class LoadedFile:
     @property
     def complete_count(self) -> int:
         return sum(row.complete for row in self.rows)
+
+    @property
+    def roles_complete_count(self) -> int:
+        """三项角色文本齐全的判定数（旧口径）。"""
+        return sum(row.roles_complete_value for row in self.rows)
+
+    @property
+    def required_complete_count(self) -> int:
+        """满足显式/推导 requirements 的判定数。"""
+        return sum(row.required_satisfied is True for row in self.rows)
+
+    @property
+    def required_incomplete_count(self) -> int:
+        return sum(row.required_satisfied is False for row in self.rows)
+
+    @property
+    def required_unknown_count(self) -> int:
+        return sum(row.required_satisfied is None for row in self.rows)
 
     @property
     def duplicate_groups(self) -> int:
@@ -1000,21 +1204,45 @@ def _make_row(
     reference: Any,
     verb: Any,
     verdict: bool | None,
-    reason: Any = "",
+    extractable_reason: Any = "",
     status: Any = "",
-    grammatical: bool | None = None,
-    spatial_coherent: bool | None = None,
+    grammar_semantic: bool | None = None,
     verdict_source: Any = "",
     record_status: Any = "",
     strict_state: str | None = None,
     strict_available: bool = False,
+    roles: dict[str, str] | None = None,
+    requirements: dict[str, bool] | None = None,
+    requirements_source: str = "",
+    roles_complete: bool | None = None,
+    required_complete: bool | None = None,
+    schema_version: str = "",
+    candidate_index: Any = "",
+    token_index: Any = "",
+    role_status: Any = "",
+    lexeme_status: Any = "",
+    screening_status: Any = "",
+    candidate_error_stage: Any = "",
+    candidate_error_reason: Any = "",
+    migration_incomplete: bool | None = None,
 ) -> VerdictRow:
     source = _cell(source_file)
     text = sentence_text(sentence)
     loc = _cell(locative)
     index = _cell(locative_index)
     offset = _offset_value(locative_offset)
+    # 候选序号只作辅助列，不进入身份键：前部增删锚点不应让同一原文位置失配。
+    candidate_key = _cell(candidate_index)
     base = (source, text, loc, offset)
+    role_map = roles or {
+        "figure": _cell(target),
+        "ground": _cell(reference),
+        "event": _cell(verb),
+    }
+    if roles_complete is None:
+        roles_complete = all(role_map.get(name, "") for name in ("figure", "ground", "event"))
+    if required_complete is None and requirements is not None:
+        required_complete = required_complete_value(role_map, requirements)
     return VerdictRow(
         key=(*base, 0),
         base=base,
@@ -1028,14 +1256,27 @@ def _make_row(
         reference=_cell(reference),
         verb=_cell(verb),
         verdict=verdict,
-        reason=_cell(reason),
+        extractable_reason=_cell(extractable_reason),
         status=_cell(status),
-        grammatical=grammatical,
-        spatial_coherent=spatial_coherent,
+        grammar_semantic=grammar_semantic,
         verdict_source=_cell(verdict_source),
         record_status=_cell(record_status) or _cell(status),
         strict_state=strict_state,
         strict_available=strict_available,
+        roles=role_map,
+        requirements=requirements,
+        requirements_source=_cell(requirements_source),
+        roles_complete=roles_complete,
+        required_complete=required_complete,
+        schema_version=_cell(schema_version),
+        candidate_index=candidate_key,
+        token_index=_cell(token_index),
+        role_status=_cell(role_status),
+        lexeme_status=_cell(lexeme_status),
+        screening_status=_cell(screening_status),
+        candidate_error_stage=_cell(candidate_error_stage),
+        candidate_error_reason=_cell(candidate_error_reason),
+        migration_incomplete=migration_incomplete,
     )
 
 
@@ -1069,17 +1310,87 @@ def _csv_bool(value: Any, field: str, source: Path, line_no: int) -> bool | None
     )
 
 
+def _strict_column_group(
+    fieldnames: Sequence[str], source: Path
+) -> tuple[bool, str | None]:
+    """识别 CSV 的严格状态列组；返回 ``(是否可复算, 合并列组长)``。
+
+    支持三种完整列组：新 ``grammar_semantic``、旧 ``grammatical`` +
+    ``spatial_coherent``、旧 v3 ``grammar`` + ``semantic``。三组严格列全无时返回
+    ``(False, None)``；只出现一组的一半、或同时出现多组（含别名冲突）直接报错。
+    """
+    fieldset = set(fieldnames)
+    complete: list[tuple[str, frozenset[str]]] = []
+    partial: list[tuple[str, tuple[str, ...]]] = []
+    for group, syntax_fields, required in CSV_STRICT_GROUPS:
+        present = [name for name in syntax_fields if name in fieldset]
+        if not present:
+            continue
+        if len(present) == len(syntax_fields):
+            complete.append((group, required))
+        else:
+            partial.append((group, tuple(syntax_fields)))
+
+    groups = [group for group, _ in complete] + [group for group, _ in partial]
+    if not groups:
+        stray = sorted(CSV_STRICT_REQUIRED & fieldset)
+        if stray:
+            missing = sorted(CSV_STRICT_REQUIRED - fieldset)
+            raise ValueError(
+                f"{source} 严格状态列不完整，缺：{', '.join(missing)}"
+                f"（已出现 {', '.join(stray)}）；"
+                "请用新版 export_extract_verdicts_csv.py 重新导出，"
+                "或删除全部严格状态列后按旧版 CSV 比较"
+            )
+        return False, None
+    if len(groups) > 1:
+        new_present = "grammar_semantic" in groups
+        old_present = [group for group in groups if group != "grammar_semantic"]
+        if new_present and old_present:
+            raise ValueError(
+                f"{source} 同时含新旧严格状态列组"
+                f"（grammar_semantic 与 {', '.join(old_present)} 对应列）；"
+                "两组不能混用，请重新导出或删除其中一组"
+            )
+        raise ValueError(
+            f"{source} 同时含多组旧严格状态列组（{' / '.join(groups)}）；"
+            "列组别名不能混用，请重新导出或删除其中一组"
+        )
+    group = groups[0]
+    for partial_group, syntax_fields in partial:
+        if partial_group != group:
+            continue
+        missing = sorted(name for name in syntax_fields if name not in fieldset)
+        raise ValueError(
+            f"{source} 严格状态列不完整，缺：{', '.join(missing)}"
+            f"（{group} 列组只出现一部分）；"
+            "请用新版 export_extract_verdicts_csv.py 重新导出，"
+            "或删除全部严格状态列后按旧版 CSV 比较"
+        )
+    required = next(req for name, req in complete if name == group)
+    missing = sorted(required - fieldset)
+    if missing:
+        raise ValueError(
+            f"{source} 严格状态列不完整，缺：{', '.join(missing)}；"
+            "请用新版 export_extract_verdicts_csv.py 重新导出，"
+            "或删除全部严格状态列后按旧版 CSV 比较"
+        )
+    return True, group
+
+
 def read_csv_rows(
     path: str | Path,
     *,
     progress_every: int = 50_000,
     progress_stream=None,
     capabilities: dict | None = None,
+    stats_accumulator: CandidateStatsAccumulator | None = None,
 ) -> list[VerdictRow]:
     """读新版或旧版逐词 CSV。
 
     ``capabilities["strict_available"]`` 会写回严格状态是否可复算：
-    四列全有 = True；四列全无 = 旧版 False；只出现一部分直接报错。
+    三种完整列组之一齐全 = True；全无 = 旧版 False；只出现一组的一部分、
+    同时出现多组、或表头有重复列名时直接报错。
     """
     source = Path(path)
     if not source.is_file():
@@ -1088,7 +1399,18 @@ def read_csv_rows(
     with source.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         try:
-            fieldnames = reader.fieldnames or []
+            fieldnames = list(reader.fieldnames or [])
+            # DictReader 对重复表头静默保留最后一列的值；手工合表出现两个
+            # grammar_semantic 时可能直接反转严格结论，必须在读行前拒绝。
+            duplicates = sorted(
+                name for name, count in Counter(fieldnames).items() if count > 1
+            )
+            if duplicates:
+                raise ValueError(
+                    f"{source} 表头存在重复列名：{', '.join(duplicates)}；"
+                    "重复列会被静默覆盖，严格结论不可信，"
+                    "请重新导出或删除重复列"
+                )
             missing = sorted(CSV_REQUIRED - set(fieldnames))
             if missing:
                 hint = (
@@ -1098,17 +1420,10 @@ def read_csv_rows(
                     else ""
                 )
                 raise ValueError(f"{source} 缺列：{', '.join(missing)}{hint}")
-            strict_present = CSV_STRICT_REQUIRED & set(fieldnames)
-            if strict_present and strict_present != CSV_STRICT_REQUIRED:
-                missing_strict = sorted(CSV_STRICT_REQUIRED - strict_present)
-                raise ValueError(
-                    f"{source} 严格状态列不完整，缺：{', '.join(missing_strict)}；"
-                    "请用新版 export_extract_verdicts_csv.py 重新导出，"
-                    "或删除全部四个严格状态列后按旧版 CSV 比较"
-                )
-            strict_available = strict_present == CSV_STRICT_REQUIRED
+            strict_available, strict_group = _strict_column_group(fieldnames, source)
             if capabilities is not None:
                 capabilities["strict_available"] = strict_available
+                capabilities["strict_group"] = strict_group
             for raw in reader:
                 # DictReader 对行尾缺失字段返回 None，对多余字段用 None 作键。
                 # 合法空单元格是空串；None 说明这一行的物理列数与表头不一致，
@@ -1149,9 +1464,42 @@ def read_csv_rows(
                         f"与「原句/方位词」不一致：offset={offset}, "
                         f"方位词={locative_value!r}"
                     )
-                grammatical = spatial_coherent = None
+                grammar_semantic = None
                 verdict_source = ""
                 strict_state = None
+                candidate_index = (
+                    _cell(raw.get("candidate_index"))
+                    if "candidate_index" in fieldnames
+                    else ""
+                )
+                token_index = (
+                    _cell(raw.get("token_index")) if "token_index" in fieldnames else ""
+                )
+                screening_status = (
+                    _cell(raw.get("screening_status"))
+                    if "screening_status" in fieldnames
+                    else ""
+                )
+                candidate_error_stage = (
+                    _cell(raw.get("candidate_error_stage"))
+                    if "candidate_error_stage" in fieldnames
+                    else ""
+                )
+                candidate_error_reason = (
+                    _cell(raw.get("candidate_error_reason"))
+                    if "candidate_error_reason" in fieldnames
+                    else ""
+                )
+                migration_incomplete = (
+                    _csv_bool(
+                        raw.get("migration_incomplete"),
+                        "migration_incomplete",
+                        source,
+                        reader.line_num,
+                    )
+                    if "migration_incomplete" in fieldnames
+                    else None
+                )
                 if strict_available:
                     csv_extractable = _csv_bool(
                         raw.get("extractable"),
@@ -1164,26 +1512,159 @@ def read_csv_rows(
                             f"{source} 第 {reader.line_num} 行「extractable」与"
                             f"「模型判定」不一致：{csv_extractable!r} != {verdict!r}"
                         )
-                    grammatical = _csv_bool(
-                        raw.get("grammatical"), "grammatical", source, reader.line_num
-                    )
-                    spatial_coherent = _csv_bool(
-                        raw.get("spatial_coherent"),
-                        "spatial_coherent",
-                        source,
-                        reader.line_num,
-                    )
+                    if strict_group == "grammar_semantic":
+                        merge_block = {
+                            "grammar_semantic": _csv_bool(
+                                raw.get("grammar_semantic"),
+                                "grammar_semantic",
+                                source,
+                                reader.line_num,
+                            )
+                        }
+                    elif strict_group == "grammatical":
+                        # 旧四列组：grammatical + spatial_coherent。
+                        merge_block = {
+                            "grammatical": _csv_bool(
+                                raw.get("grammatical"),
+                                "grammatical",
+                                source,
+                                reader.line_num,
+                            ),
+                            "spatial_coherent": _csv_bool(
+                                raw.get("spatial_coherent"),
+                                "spatial_coherent",
+                                source,
+                                reader.line_num,
+                            ),
+                        }
+                    else:
+                        # 旧 v3 四列组：grammar + semantic。
+                        merge_block = {
+                            "grammar": _csv_bool(
+                                raw.get("grammar"),
+                                "grammar",
+                                source,
+                                reader.line_num,
+                            ),
+                            "semantic": _csv_bool(
+                                raw.get("semantic"),
+                                "semantic",
+                                source,
+                                reader.line_num,
+                            ),
+                        }
+                    # 合并语义只走共享契约（任一明确 False 即 False，两者都 True
+                    # 才 True），三个列组不各写一套。
+                    grammar_semantic = grammar_semantic_value(merge_block)
                     # 不 strip：生产 verdict_status 按精确字符串判断 limit/error/no_llm，
                     # " limit " 与 "limit" 不是同一状态；往返必须保真。
                     verdict_source = _cell(raw.get("逐词判定来源"))
-                    strict_state = strict_verdict_state(
-                        {
-                            "extractable": verdict,
-                            "grammatical": grammatical,
-                            "spatial_coherent": spatial_coherent,
-                            "source": verdict_source or None,
-                        }
+                    if screening_status:
+                        # v3：严格状态由候选 screening.status 决定，skip 不并入 fail。
+                        if screening_status not in CANDIDATE_SCREENING_STATUSES:
+                            raise ValueError(
+                                f"{source} 第 {reader.line_num} 行「screening_status」非法："
+                                f"{screening_status!r}"
+                            )
+                        strict_state = screening_status_state(screening_status)
+                    elif candidate_index:
+                        # 是 v3 候选行但 screening.status 缺失：按 unknown 处理，
+                        # 不能退回旧字段推导成 error。
+                        strict_state = screening_status_state(None)
+                    else:
+                        # 旧 CSV（或旧记录行）仍从两项原始字段复算。
+                        strict_state = strict_verdict_state(
+                            {
+                                "extractable": verdict,
+                                "grammar_semantic": grammar_semantic,
+                                "source": verdict_source or None,
+                            }
+                        )
+
+                roles = {
+                    "figure": (
+                        _cell(raw.get("figure"))
+                        if "figure" in fieldnames
+                        else _cell(raw.get("目标物"))
+                    ),
+                    "ground": (
+                        _cell(raw.get("ground"))
+                        if "ground" in fieldnames
+                        else _cell(raw.get("参照物"))
+                    ),
+                    "event": (
+                        _cell(raw.get("event"))
+                        if "event" in fieldnames
+                        else _cell(raw.get("动词"))
+                    ),
+                }
+                for new_name, old_name in (
+                    ("figure", "目标物"),
+                    ("ground", "参照物"),
+                    ("event", "动词"),
+                ):
+                    if new_name not in fieldnames or old_name not in fieldnames:
+                        continue
+                    new_value = _cell(raw.get(new_name))
+                    old_value = _cell(raw.get(old_name))
+                    if new_value != old_value:
+                        raise ValueError(
+                            f"{source} 第 {reader.line_num} 行「{new_name}」与"
+                            f"「{old_name}」不一致：{new_value!r} != {old_value!r}"
+                        )
+                requirements = None
+                requirements_source = ""
+                if "requirements" in fieldnames:
+                    requirements = parse_requirements_json(raw.get("requirements"))
+                if "requirements_source" in fieldnames:
+                    requirements_source = _cell(raw.get("requirements_source"))
+                roles_complete = None
+                if "roles_complete" in fieldnames:
+                    roles_complete = _csv_bool(
+                        raw.get("roles_complete"),
+                        "roles_complete",
+                        source,
+                        reader.line_num,
                     )
+                recomputed_roles_complete = roles_complete_value(roles)
+                if (
+                    roles_complete is not None
+                    and roles_complete != recomputed_roles_complete
+                ):
+                    raise ValueError(
+                        f"{source} 第 {reader.line_num} 行「roles_complete」与"
+                        f"角色列不一致：{roles_complete!r} != {recomputed_roles_complete!r}"
+                    )
+                required_complete = None
+                if "required_complete" in fieldnames:
+                    required_complete = _csv_bool(
+                        raw.get("required_complete"),
+                        "required_complete",
+                        source,
+                        reader.line_num,
+                    )
+                recomputed_required = required_complete_value(roles, requirements)
+                if required_complete is not None and requirements is None:
+                    raise ValueError(
+                        f"{source} 第 {reader.line_num} 行「required_complete」存在，"
+                        "但 requirements 缺失或为空，无法复算；请重新导出"
+                    )
+                if (
+                    required_complete is not None
+                    and recomputed_required is not None
+                    and required_complete != recomputed_required
+                ):
+                    raise ValueError(
+                        f"{source} 第 {reader.line_num} 行「required_complete」与"
+                        f"requirements/角色列不一致：{required_complete!r} != {recomputed_required!r}"
+                    )
+                if required_complete is None:
+                    required_complete = recomputed_required
+                csv_schema = (
+                    _cell(raw.get("extract_schema_version"))
+                    if "extract_schema_version" in fieldnames
+                    else ""
+                )
                 rows.append(
                     _make_row(
                         line_no=raw.get("JSONL行号"),
@@ -1192,20 +1673,45 @@ def read_csv_rows(
                         locative=raw.get("方位词"),
                         locative_index=raw.get("方位词下标"),
                         locative_offset=offset,
-                        target=raw.get("目标物"),
-                        reference=raw.get("参照物"),
-                        verb=raw.get("动词"),
+                        target=roles["figure"],
+                        reference=roles["ground"],
+                        verb=roles["event"],
                         verdict=verdict,
-                        reason=raw.get("判定理由"),
+                        extractable_reason=raw.get("判定理由"),
                         status=raw.get("整句筛选状态"),
-                        grammatical=grammatical,
-                        spatial_coherent=spatial_coherent,
+                        grammar_semantic=grammar_semantic,
                         verdict_source=verdict_source,
                         record_status=raw.get("整句筛选状态"),
                         strict_state=strict_state,
                         strict_available=strict_available,
+                        roles=roles,
+                        requirements=requirements,
+                        requirements_source=requirements_source,
+                        roles_complete=recomputed_roles_complete,
+                        required_complete=required_complete,
+                        schema_version=csv_schema,
+                        candidate_index=candidate_index,
+                        token_index=token_index,
+                        role_status=(
+                            _cell(raw.get("role_status"))
+                            if "role_status" in fieldnames
+                            else ""
+                        ),
+                        lexeme_status=(
+                            _cell(raw.get("lexeme_status"))
+                            if "lexeme_status" in fieldnames
+                            else ""
+                        ),
+                        screening_status=screening_status,
+                        candidate_error_stage=candidate_error_stage,
+                        candidate_error_reason=candidate_error_reason,
+                        migration_incomplete=migration_incomplete,
                     )
                 )
+                if stats_accumulator is not None:
+                    stats_accumulator.add_csv_row(raw)
+                else:
+                    validate_csv_candidate_row(raw)
                 _progress(progress_stream, progress_every, len(rows), "行判定")
         except csv.Error as exc:
             raise ValueError(
@@ -1260,6 +1766,81 @@ def _jsonl_locative_offset(
     )
 
 
+def _jsonl_v3_rows(
+    record: dict[str, Any], line_no: int, source: Path
+) -> Iterator[VerdictRow]:
+    """v3 记录：逐 candidate 产出（全部候选），偏移直接取 ``span[0]``。"""
+    try:
+        items = list(
+            iter_candidate_rows(record, where=f"{source} 第 {line_no} 行 ")
+        )
+    except ValueError as exc:
+        raise ValueError(f"{exc}") from exc
+    sentence = record.get("sentence")
+    source_file = record_source_file(record)
+    record_status = record_screening_status(record)
+    record_schema = schema_version(record)
+    for item in items:
+        candidate = item["candidate"]
+        screening = candidate.get("screening")
+        if isinstance(screening, dict):
+            extractable = screening.get("extractable")
+        else:
+            extractable = None
+        # 缺 screening / None 都是“未判”，保留 unknown；非布尔脏值必须报错。
+        if extractable is True:
+            verdict_value: bool | None = True
+        elif extractable is False:
+            verdict_value = False
+        elif extractable is None:
+            verdict_value = None
+        else:
+            raise ValueError(
+                f"{source} 第 {line_no} 行 candidate {item['index']} 的"
+                f"screening.extractable 非法：{extractable!r}（只接受 true/false/None）"
+            )
+        roles = item["roles"]
+        reqs = item["requirements"]
+        error = candidate.get("error") if isinstance(candidate.get("error"), dict) else {}
+        migration = candidate.get("migration")
+        migration_incomplete = (
+            isinstance(migration, dict) and migration.get("incomplete") is True
+        )
+        yield _make_row(
+            line_no=line_no,
+            source_file=source_file,
+            sentence=sentence,
+            locative=item["word"],
+            locative_index=item["token_index"],
+            locative_offset=item["offset"],
+            target=roles["figure"],
+            reference=roles["ground"],
+            verb=roles["event"],
+            verdict=verdict_value,
+            extractable_reason=item["extractable_reason"],
+            status=record_status,
+            grammar_semantic=item["grammar_semantic"],
+            verdict_source=item["source"],
+            record_status=record_status,
+            strict_state=strict_verdict_state(candidate),
+            strict_available=True,
+            roles=roles,
+            requirements=reqs,
+            requirements_source=item["requirements_source"] or "",
+            roles_complete=roles_complete_value(roles),
+            required_complete=required_complete_value(roles, reqs),
+            schema_version=record_schema,
+            candidate_index=item["index"],
+            token_index=item["token_index"],
+            role_status=item["role_status"],
+            lexeme_status=item["lexeme_status"],
+            screening_status=item["screening_status"],
+            candidate_error_stage=error.get("stage", ""),
+            candidate_error_reason=error.get("reason", ""),
+            migration_incomplete=migration_incomplete,
+        )
+
+
 def _jsonl_verdict_rows(
     record: dict[str, Any], line_no: int, source: Path
 ) -> Iterator[VerdictRow]:
@@ -1268,27 +1849,18 @@ def _jsonl_verdict_rows(
             f"{source} 第 {line_no} 行是 replace 句对，不能按 extract 原句比较；"
             "请使用 analyze_tools/replace/compare_replace_pairs.py"
         )
+    if is_v3_record(record):
+        yield from _jsonl_v3_rows(record, line_no, source)
+        return
     screening = record.get("screening")
     if not isinstance(screening, dict):
         return
     verdicts = screening.get("verdicts")
     if not isinstance(verdicts, list):
         return
-    grounding = record.get("localization_grounding")
-    candidates = grounding.get("candidates") if isinstance(grounding, dict) else None
-    if not isinstance(candidates, list):
-        candidates = []
-    try:
-        candidates_by_index = {
-            candidate["index"]: candidate
-            for candidate in candidates
-            if isinstance(candidate, dict) and "index" in candidate
-        }
-    except TypeError as exc:
-        raise ValueError(
-            f"{source} 第 {line_no} 行 candidate index 非法（不可哈希）：{exc}"
-        ) from exc
     record_status = record_screening_status(record)
+    record_schema = schema_version(record)
+    block_key = grounding_block_key(record)
     for verdict in verdicts:
         if not isinstance(verdict, dict):
             continue
@@ -1312,13 +1884,18 @@ def _jsonl_verdict_rows(
             record.get("sentence"), index, verdict.get("word"), source, line_no
         )
         try:
-            candidate = candidates_by_index.get(index)
-        except TypeError as exc:
-            raise ValueError(
-                f"{source} 第 {line_no} 行 verdict index 非法（不可哈希）：{exc}"
-            ) from exc
+            candidate = candidate_by_index(
+                record,
+                index,
+                block_key=block_key,
+                where=f"{source} 第 {line_no} 行 ",
+            )
+        except GroundingFieldError as exc:
+            raise ValueError(f"{exc}") from exc
         if not isinstance(candidate, dict):
             candidate = {}
+        roles = role_words(candidate)
+        reqs, req_source = role_requirements(candidate, schema_version=record_schema)
         verdict_source = verdict.get("source")
         yield _make_row(
             line_no=line_no,
@@ -1327,18 +1904,23 @@ def _jsonl_verdict_rows(
             locative=verdict.get("word"),
             locative_index=index,
             locative_offset=offset,
-            target=_node_word(candidate.get("target")),
-            reference=_node_word(candidate.get("reference")),
-            verb=_node_word(candidate.get("verb")),
+            target=roles["figure"],
+            reference=roles["ground"],
+            verb=roles["event"],
             verdict=extractable_value,
-            reason=verdict.get("reason"),
+            extractable_reason=extractable_reason(verdict),
             status=record_status,
-            grammatical=verdict.get("grammatical"),
-            spatial_coherent=verdict.get("spatial_coherent"),
+            grammar_semantic=grammar_semantic_value(verdict),
             verdict_source=_cell(verdict_source),
             record_status=record_status,
             strict_state=strict_verdict_state(verdict),
             strict_available=True,
+            roles=roles,
+            requirements=reqs,
+            requirements_source=req_source or "",
+            roles_complete=roles_complete_value(roles),
+            required_complete=required_complete_value(roles, reqs),
+            schema_version=record_schema,
         )
 
 
@@ -1356,6 +1938,7 @@ def read_jsonl_rows(
     progress_every: int = 50_000,
     progress_stream=None,
     sentence_index: dict[tuple[str, str, int], SentenceRecord] | None = None,
+    stats_accumulator: CandidateStatsAccumulator | None = None,
 ) -> list[VerdictRow]:
     """流式读取 JSONL；只保留判定投影，不把整份记录留在内存里。
 
@@ -1380,9 +1963,13 @@ def read_jsonl_rows(
             if not isinstance(record, dict):
                 raise ValueError(f"{source} 第 {line_no} 行不是 JSON 对象")
             records += 1
+            if stats_accumulator is not None:
+                stats_accumulator.add_record(record, line_no=line_no)
+            elif record.get("schema_version") == "3.0":
+                validate_v3_record(record, f"{source} 第 {line_no} 行")
             if sentence_index is not None:
                 text = sentence_text(record.get("sentence"))
-                document = _cell(record.get("source_file"))
+                document = record_source_file(record)
                 base = (document, text)
                 occurrence = sentence_seen[base]
                 sentence_seen[base] += 1
@@ -1473,6 +2060,10 @@ def _locative_rows(comparison: Comparison) -> list[dict[str, Any]]:
             "严格不同": item.get("strict_different", 0),
             "有效共同": item.get("effective_common", 0),
             "有效相同": item.get("effective_same", 0),
+            "左严格skip": item.get("left_skip", 0),
+            "左严格unknown": item.get("left_unknown", 0),
+            "右严格skip": item.get("right_skip", 0),
+            "右严格unknown": item.get("right_unknown", 0),
             "仅左": item.get("only_left", 0),
             "仅右": item.get("only_right", 0),
         }
@@ -1486,16 +2077,20 @@ def format_summary(comparison: Comparison, left_path: Path, right_path: Path) ->
         f"左结果: {left_path}",
         f"右结果: {right_path}",
         "对齐口径: (源文件, 原句, 方位词, 方位词字符偏移, 同 base 序号)；"
-        "比较字段: 原始 extractable 三态 + 严格五态",
+        "比较字段: 原始 extractable 三态 + 严格状态（旧五态 + v3 skip/unknown）",
         "",
         f"左侧: 判定={c.left_total} "
         f"(原始 true={c.left_true}, false={c.left_false}, unknown={c.left_unknown})，"
         f"严格={_format_strict_counts(c.left_strict_counts)}，"
-        f"完整三元组={c.left_complete}",
+        f"完整三元组={c.left_complete}，角色齐全={c.left_roles_complete}，"
+        f"必填满足={c.left_required_complete}，不满足={c.left_required_incomplete}，"
+        f"未知={c.left_required_unknown}",
         f"右侧: 判定={c.right_total} "
         f"(原始 true={c.right_true}, false={c.right_false}, unknown={c.right_unknown})，"
         f"严格={_format_strict_counts(c.right_strict_counts)}，"
-        f"完整三元组={c.right_complete}",
+        f"完整三元组={c.right_complete}，角色齐全={c.right_roles_complete}，"
+        f"必填满足={c.right_required_complete}，不满足={c.right_required_incomplete}，"
+        f"未知={c.right_required_unknown}",
         "",
         f"共同判定项: {c.common}；两侧并集（矩阵分母）: {c.union}",
         f"严格指标可用: {'是' if c.strict_available else '否（缺 strict 列，请重新导出）'}",
@@ -1540,7 +2135,7 @@ def format_summary(comparison: Comparison, left_path: Path, right_path: Path) ->
         lines.extend(
             [
                 f"有效判定一致率: {_ratio_text(c.same_effective, c.common_effective, unavailable='N/A (0/0)')}"
-                f"（共同有效项={c.common_effective}；error/limit/no_llm 不进入分母）",
+                f"（共同有效项={c.common_effective}；error/limit/no_llm/skip/unknown 不进入分母）",
                 f"有效判定覆盖率: 左={_ratio_text(c.left_effective, c.left_total, unavailable='N/A')}，"
                 f"右={_ratio_text(c.right_effective, c.right_total, unavailable='N/A')}",
             ]
@@ -1607,13 +2202,13 @@ def _format_example(index: int, left: VerdictRow, right: VerdictRow | None) -> s
         f"三元组: {triple}"
     )
     if right is None:
-        return f"{head}\n    仅左侧判定: {left_verdict} | 理由: {_short(left.reason)}"
+        return f"{head}\n    仅左侧判定: {left_verdict} | 理由: {_short(left.extractable_reason)}"
     right_triple = " / ".join(part or "∅" for part in right.triple)
     return (
         f"{head}\n"
-        f"    左: {left_verdict} | {_short(left.reason)}\n"
+        f"    左: {left_verdict} | {_short(left.extractable_reason)}\n"
         f"    右: {right.verdict_text}/{right.strict_state_text} | "
-        f"三元组: {right_triple} | {_short(right.reason)}"
+        f"三元组: {right_triple} | {_short(right.extractable_reason)}"
     )
 
 
@@ -1640,7 +2235,7 @@ def format_examples(comparison: Comparison, limit: int) -> str:
             f"[{i}] 右行 {row.line_no} | {Path(row.source_file).name} | "
             f"{row.locative}[{row.locative_index}] | "
             f"三元组: {' / '.join(part or '∅' for part in row.triple)} | "
-            f"判定: {row.verdict_text} | 理由: {_short(row.reason)}"
+            f"判定: {row.verdict_text} | 理由: {_short(row.extractable_reason)}"
             for i, row in enumerate(only_right, 1)
         )
     return "\n".join(lines)
@@ -1682,11 +2277,9 @@ def _detail_row(comparison: Comparison, key: tuple, kind: str) -> dict[str, str]
         "右严格状态": right.strict_state_text if right else "",
         "严格比较结果": strict_kind,
         "左extractable": _bool_cell(left.verdict) if left else "",
-        "左grammatical": _bool_cell(left.grammatical) if left else "",
-        "左spatial_coherent": _bool_cell(left.spatial_coherent) if left else "",
+        "左grammar_semantic": _bool_cell(left.grammar_semantic) if left else "",
         "右extractable": _bool_cell(right.verdict) if right else "",
-        "右grammatical": _bool_cell(right.grammatical) if right else "",
-        "右spatial_coherent": _bool_cell(right.spatial_coherent) if right else "",
+        "右grammar_semantic": _bool_cell(right.grammar_semantic) if right else "",
         "左逐词来源": left.verdict_source if left else "",
         "右逐词来源": right.verdict_source if right else "",
         "左整句状态": left.record_status if left else "",
@@ -1694,8 +2287,30 @@ def _detail_row(comparison: Comparison, key: tuple, kind: str) -> dict[str, str]
         "三元组是否变化": (
             ("是" if left.triple != right.triple else "否") if left and right else ""
         ),
-        "左理由": left.reason if left else "",
-        "右理由": right.reason if right else "",
+        "左理由": left.extractable_reason if left else "",
+        "右理由": right.extractable_reason if right else "",
+        "左角色齐全": (
+            ""
+            if left is None
+            else ("true" if left.roles_complete_value else "false")
+        ),
+        "左必填角色满足": (
+            ""
+            if left is None or left.required_satisfied is None
+            else ("true" if left.required_satisfied else "false")
+        ),
+        "右角色齐全": (
+            ""
+            if right is None
+            else ("true" if right.roles_complete_value else "false")
+        ),
+        "右必填角色满足": (
+            ""
+            if right is None or right.required_satisfied is None
+            else ("true" if right.required_satisfied else "false")
+        ),
+        "左schema版本": left.schema_version if left else "",
+        "右schema版本": right.schema_version if right else "",
     }
 
 
@@ -1934,7 +2549,7 @@ def load_input_files(
 ) -> list[LoadedFile]:
     files: list[LoadedFile] = []
     for index, path in enumerate(paths, 1):
-        rows, _, strict_available, sentences = load_rows(
+        rows, _, strict_available, sentences, stats = load_rows_with_stats(
             path, progress_every=progress_every
         )
         files.append(
@@ -1946,6 +2561,7 @@ def load_input_files(
                 rows=rows,
                 strict_available=strict_available,
                 sentences=sentences,
+                stats=stats,
             )
         )
     return files
@@ -1995,7 +2611,7 @@ def compare_all_pairs(
                 left, right, csv_name, comparison
             )
             summaries.append(summary)
-            # 及时释放本对的 Comparison（含左右行列表与两张 5x5 表），避免下一对
+            # 及时释放本对的 Comparison（含左右行列表与两张严格状态表），避免下一对
             # 构造期间旧对象仍驻留，抬高多文件比较的峰值内存。
             del comparison
             print(
@@ -2045,6 +2661,776 @@ def format_matrix_lines(
     return format_rate_matrix(files, summaries, "agreement_text")
 
 
+FILE_STATS_COLUMNS = [
+    "文件编号",
+    "文件标签",
+    "文件路径",
+    "scope",
+    "word",
+    "metric",
+    "count",
+    "denominator",
+    "pct",
+]
+DELTA_STATS_COLUMNS = [
+    "基准文件",
+    "对比文件",
+    "scope",
+    "word",
+    "metric",
+    "基准数量",
+    "当前数量",
+    "数量差",
+    "基准占比",
+    "当前占比",
+    "百分点差",
+]
+
+
+def _delta_metrics(files: Sequence[LoadedFile], scope: str) -> list[str]:
+    """从 flatten 结果收集指定 scope 的完整 metric 集合。"""
+    metrics: set[str] = set()
+    for item in files:
+        if not isinstance(item.stats, dict):
+            continue
+        for row in flatten_stats(item.stats):
+            if row["scope"] == scope:
+                metrics.add(row["metric"])
+    return sorted(metrics)
+
+
+def _stats_index(stats: dict[str, Any] | None) -> dict[tuple[str, str, str], dict[str, Any]]:
+    if not isinstance(stats, dict):
+        return {}
+    return {
+        (row["scope"], row["word"], row["metric"]): row
+        for row in flatten_stats(stats)
+    }
+
+
+def write_file_stats_csv(path: Path, files: Sequence[LoadedFile]) -> None:
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=FILE_STATS_COLUMNS, lineterminator="\n"
+        )
+        writer.writeheader()
+        for item in files:
+            if not isinstance(item.stats, dict):
+                continue
+            for row in flatten_stats(item.stats):
+                writer.writerow(
+                    {
+                        "文件编号": item.index,
+                        "文件标签": item.label,
+                        "文件路径": str(item.path),
+                        **row,
+                    }
+                )
+
+
+def build_delta_rows(files: Sequence[LoadedFile]) -> list[dict[str, Any]]:
+    """每个文件相对第一个文件的 overall 数量差与百分点差（未舍入比较）。"""
+    if len(files) < 2 or not isinstance(files[0].stats, dict):
+        return []
+    base_index = _stats_index(files[0].stats)
+    metrics = _delta_metrics(files, "overall")
+    rows: list[dict[str, Any]] = []
+    for item in files[1:]:
+        if not isinstance(item.stats, dict):
+            continue
+        current_index = _stats_index(item.stats)
+        for metric in metrics:
+            base = base_index.get(("overall", "", metric))
+            current = current_index.get(("overall", "", metric))
+            if base is None and current is None:
+                continue
+            base = base or {
+                "count": 0,
+                "denominator": 0,
+                "pct": "N/A",
+            }
+            current = current or {
+                "count": 0,
+                "denominator": 0,
+                "pct": "N/A",
+            }
+            count_delta = int(current["count"]) - int(base["count"])
+            base_rate = (
+                base["count"] / base["denominator"] if base["denominator"] else None
+            )
+            current_rate = (
+                current["count"] / current["denominator"]
+                if current["denominator"]
+                else None
+            )
+            pp_delta = (
+                None
+                if base_rate is None or current_rate is None
+                else current_rate - base_rate
+            )
+            rows.append(
+                {
+                    "基准文件": files[0].label,
+                    "对比文件": item.label,
+                    "scope": "overall",
+                    "word": "",
+                    "metric": metric,
+                    "基准数量": int(base["count"]),
+                    "当前数量": int(current["count"]),
+                    "数量差": count_delta,
+                    "基准占比": base["pct"],
+                    "当前占比": current["pct"],
+                    "百分点差": format_pp_delta(pp_delta),
+                }
+            )
+    return rows
+
+
+def _word_union(files: Sequence[LoadedFile]) -> list[str]:
+    words: set[str] = set()
+    for item in files:
+        if isinstance(item.stats, dict):
+            words.update((item.stats.get("by_word") or {}).keys())
+    return sorted(words)
+
+
+def _word_delta_metrics(files: Sequence[LoadedFile]) -> list[str]:
+    return _delta_metrics(files, "word")
+
+
+def build_word_delta_rows(files: Sequence[LoadedFile]) -> list[dict[str, Any]]:
+    """每个词相对第一个文件的全部 by_word 指标数量差与百分点差。"""
+    if len(files) < 2 or not isinstance(files[0].stats, dict):
+        return []
+    base_index = _stats_index(files[0].stats)
+    metrics = _word_delta_metrics(files)
+    words = _word_union(files)
+    rows: list[dict[str, Any]] = []
+    for item in files[1:]:
+        if not isinstance(item.stats, dict):
+            continue
+        current_index = _stats_index(item.stats)
+        for word in words:
+            for metric in metrics:
+                base = base_index.get(("word", word, metric))
+                current = current_index.get(("word", word, metric))
+                if base is None and current is None:
+                    continue
+                base = base or {
+                    "count": 0,
+                    "denominator": 0,
+                    "pct": "N/A",
+                }
+                current = current or {
+                    "count": 0,
+                    "denominator": 0,
+                    "pct": "N/A",
+                }
+                count_delta = int(current["count"]) - int(base["count"])
+                base_rate = (
+                    base["count"] / base["denominator"]
+                    if base["denominator"]
+                    else None
+                )
+                current_rate = (
+                    current["count"] / current["denominator"]
+                    if current["denominator"]
+                    else None
+                )
+                pp_delta = (
+                    None
+                    if base_rate is None or current_rate is None
+                    else current_rate - base_rate
+                )
+                rows.append(
+                    {
+                        "基准文件": files[0].label,
+                        "对比文件": item.label,
+                        "scope": "word",
+                        "word": word,
+                        "metric": metric,
+                        "基准数量": int(base["count"]),
+                        "当前数量": int(current["count"]),
+                        "数量差": count_delta,
+                        "基准占比": base["pct"],
+                        "当前占比": current["pct"],
+                        "百分点差": format_pp_delta(pp_delta),
+                    }
+                )
+    return rows
+
+
+def write_delta_stats_csv(path: Path, rows: Sequence[dict[str, Any]]) -> None:
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=DELTA_STATS_COLUMNS, lineterminator="\n"
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _stats_block(item: LoadedFile) -> dict[str, Any]:
+    if isinstance(item.stats, dict):
+        return item.stats.get("overall") or {}
+    return {}
+
+
+def _stage_stats(item: LoadedFile, name: str) -> dict[str, Any]:
+    stages = _stats_block(item).get("stages") or {}
+    return stages.get(name) or {}
+
+
+def _field_stats(item: LoadedFile, name: str) -> dict[str, Any]:
+    fields = _stats_block(item).get("screening_fields") or {}
+    return fields.get(name) or {}
+
+
+def _word_stats(item: LoadedFile, word: str) -> dict[str, Any]:
+    if not isinstance(item.stats, dict):
+        return {}
+    by_word = item.stats.get("by_word") or {}
+    return by_word.get(word) or {}
+
+
+def _value_or_na(value: Any) -> Any:
+    return "N/A" if value is None else value
+
+
+def _word_status(base: LoadedFile, current: LoadedFile, word: str, index: int) -> str:
+    base_has = bool(_word_stats(base, word))
+    current_has = bool(_word_stats(current, word))
+    if index == 0:
+        return "基准" if base_has else "基准无"
+    if not base_has and current_has:
+        return "新增"
+    if base_has and not current_has:
+        return "消失"
+    if base_has and current_has:
+        return "持续"
+    return "未出现"
+
+
+def format_candidate_stats_sections(files: Sequence[LoadedFile]) -> list[str]:
+    """summary.md 的候选级统计、总体差异与逐词差异章节。"""
+    lines = [
+        "",
+        "## 单文件 v3 统计（全部记录和全部候选）",
+        "",
+        "- **这张表看什么**：不经过 consumer_view / 生产准入过滤，直接统计每个主文件的全部记录与 `candidates[]`，包含 fail / skip / no_llm / limit / error 与迁移不完整候选。",
+        "- **怎么读**：`final pass` 要求三阶段全 pass 且无候选错误/迁移不完整；任一阶段 fail 记 `final fail`；其余记 `final skip`。句级 final pass 只需至少一个候选 pass。",
+        "",
+    ]
+    summary_rows = []
+    for item in files:
+        block = _stats_block(item)
+        candidate_final = block.get("candidate_final") or {}
+        sentence_final = block.get("sentence_final") or {}
+        eligible = block.get("eligible") or {}
+        available = bool(block)
+        sentences = int(block.get("sentences") or 0)
+        candidates = int(block.get("candidates") or 0)
+
+        def count_or_na(count: Any) -> Any:
+            return _value_or_na(count if available else None)
+
+        def rate_or_na(count: Any, denominator: int) -> str:
+            return _pct_text(int(count or 0), denominator) if available else "N/A"
+
+        summary_rows.append(
+            {
+                "编号": f"{item.index:02d}",
+                "文件标签": item.label,
+                "格式": item.fmt,
+                "句数": count_or_na(block.get("sentences")),
+                "候选数": count_or_na(block.get("candidates")),
+                "句final pass": count_or_na(sentence_final.get("pass")),
+                "句final fail": count_or_na(sentence_final.get("fail")),
+                "句final skip": count_or_na(sentence_final.get("skip")),
+                "句final pass率": rate_or_na(sentence_final.get("pass", 0), sentences),
+                "句final fail率": rate_or_na(sentence_final.get("fail", 0), sentences),
+                "句final skip率": rate_or_na(sentence_final.get("skip", 0), sentences),
+                "候选final pass": count_or_na(candidate_final.get("pass")),
+                "候选final fail": count_or_na(candidate_final.get("fail")),
+                "候选final skip": count_or_na(candidate_final.get("skip")),
+                "候选final pass率": rate_or_na(candidate_final.get("pass", 0), candidates),
+                "候选final fail率": rate_or_na(candidate_final.get("fail", 0), candidates),
+                "候选final skip率": rate_or_na(candidate_final.get("skip", 0), candidates),
+                "eligible候选": count_or_na(eligible.get("candidates")),
+                "eligible候选率": rate_or_na(eligible.get("candidates", 0), candidates),
+                "eligible句": count_or_na(eligible.get("sentences")),
+                "eligible句率": rate_or_na(eligible.get("sentences", 0), sentences),
+            }
+        )
+    lines.extend(
+        _md_table(
+            [
+                "编号",
+                "文件标签",
+                "格式",
+                "句数",
+                "候选数",
+                "句final pass",
+                "句final fail",
+                "句final skip",
+                "句final pass率",
+                "句final fail率",
+                "句final skip率",
+                "候选final pass",
+                "候选final fail",
+                "候选final skip",
+                "候选final pass率",
+                "候选final fail率",
+                "候选final skip率",
+                "eligible候选",
+                "eligible候选率",
+                "eligible句",
+                "eligible句率",
+            ],
+            summary_rows,
+            ["---", "---", "---"] + ["---:"] * 18,
+        )
+    )
+
+    lines.extend(
+        [
+            "",
+            "### 阶段状态（缺失证据记 N/A，不伪造 pass/skip）",
+            "",
+            "- **这张表看什么**：role_extract / lexeme_check / screening 三阶段各自 pass/fail/skip；screening 另列原始六态。旧格式没有阶段证据时整行记 N/A。",
+            "",
+        ]
+    )
+    stage_rows = []
+    for item in files:
+        candidates = int(_stats_block(item).get("candidates") or 0)
+        has_stats = bool(_stats_block(item))
+        for name in ("role_extract", "lexeme_check", "screening"):
+            stage = _stage_stats(item, name)
+            raw = stage.get("raw") or {}
+            stage_rows.append(
+                {
+                    "编号": f"{item.index:02d}",
+                    "文件标签": item.label,
+                    "阶段": name,
+                    "pass": _value_or_na(stage.get("pass") if stage else None),
+                    "fail": _value_or_na(stage.get("fail") if stage else None),
+                    "skip": _value_or_na(stage.get("skip") if stage else None),
+                    "N/A": _value_or_na(stage.get("na") if stage else None),
+                    "pass率": _pct_text(int(stage.get("pass", 0)), candidates)
+                    if has_stats
+                    else "N/A",
+                    "fail率": _pct_text(int(stage.get("fail", 0)), candidates)
+                    if has_stats
+                    else "N/A",
+                    "skip率": _pct_text(int(stage.get("skip", 0)), candidates)
+                    if has_stats
+                    else "N/A",
+                    "N/A率": _pct_text(int(stage.get("na", 0)), candidates)
+                    if has_stats
+                    else "N/A",
+                    "原始六态": (
+                        "pass={}, fail={}, skip={}, no_llm={}, limit={}, error={}, N/A={}".format(
+                            raw.get("pass", 0),
+                            raw.get("fail", 0),
+                            raw.get("skip", 0),
+                            raw.get("no_llm", 0),
+                            raw.get("limit", 0),
+                            raw.get("error", 0),
+                            stage.get("raw_na", 0),
+                        )
+                        if name == "screening" and stage
+                        else "—"
+                    ),
+                }
+            )
+    lines.extend(
+        _md_table(
+            [
+                "编号",
+                "文件标签",
+                "阶段",
+                "pass",
+                "fail",
+                "skip",
+                "N/A",
+                "pass率",
+                "fail率",
+                "skip率",
+                "N/A率",
+                "原始六态",
+            ],
+            stage_rows,
+            ["---", "---", "---"] + ["---:"] * 9,
+        )
+    )
+
+    lines.extend(
+        [
+            "",
+            "### screening 字段三态",
+            "",
+            "- **这张表看什么**：grammar_semantic / extractable 的 true/false/unknown。grammar_semantic 是语法+语义按契约合并的单一判定；null 或缺失记 unknown，不并进 false。",
+            "",
+        ]
+    )
+    field_rows = []
+    for item in files:
+        candidates = int(_stats_block(item).get("candidates") or 0)
+        has_stats = bool(_stats_block(item))
+        for name in ("grammar_semantic", "extractable"):
+            values = _field_stats(item, name)
+            field_rows.append(
+                {
+                    "编号": f"{item.index:02d}",
+                    "文件标签": item.label,
+                    "字段": name,
+                    "true": _value_or_na(values.get("true") if values else None),
+                    "false": _value_or_na(values.get("false") if values else None),
+                    "unknown": _value_or_na(values.get("unknown") if values else None),
+                    "true率": _pct_text(int(values.get("true", 0)), candidates)
+                    if has_stats
+                    else "N/A",
+                    "false率": _pct_text(int(values.get("false", 0)), candidates)
+                    if has_stats
+                    else "N/A",
+                    "unknown率": _pct_text(int(values.get("unknown", 0)), candidates)
+                    if has_stats
+                    else "N/A",
+                }
+            )
+    lines.extend(
+        _md_table(
+            [
+                "编号",
+                "文件标签",
+                "字段",
+                "true",
+                "false",
+                "unknown",
+                "true率",
+                "false率",
+                "unknown率",
+            ],
+            field_rows,
+            ["---", "---", "---"] + ["---:"] * 6,
+        )
+    )
+
+    lines.extend(
+        [
+            "",
+            "## 多文件总体差异（相对第一个文件）",
+            "",
+            "- **这张表看什么**：以第一个文件为基准，逐个指标给出数量差与百分点差；百分点差使用未舍入比例计算，分母为 0 记 N/A。",
+            "",
+        ]
+    )
+    delta_rows = build_delta_rows(files)
+    if delta_rows:
+        lines.extend(
+            _md_table(
+                [
+                    "对比文件",
+                    "指标",
+                    "基准数量",
+                    "当前数量",
+                    "数量差",
+                    "基准占比",
+                    "当前占比",
+                    "百分点差",
+                ],
+                [
+                    {
+                        "对比文件": row["对比文件"],
+                        "指标": row["metric"],
+                        "基准数量": row["基准数量"],
+                        "当前数量": row["当前数量"],
+                        "数量差": f"{row['数量差']:+d}",
+                        "基准占比": row["基准占比"],
+                        "当前占比": row["当前占比"],
+                        "百分点差": row["百分点差"],
+                    }
+                    for row in delta_rows
+                ],
+                ["---", "---"] + ["---:"] * 6,
+            )
+        )
+    else:
+        lines.append("N/A（至少需要两个带候选统计的文件）")
+
+    lines.extend(
+        [
+            "",
+            "## 逐词差异（词种并集）",
+            "",
+            "- **这张表看什么**：按 `candidate.word` 求各文件词种并集，比较含该词的句数、候选数、final pass/fail/skip 与 eligible 的数量和占比。同一句同词多次出现只算一句；一句可计入多个词。",
+            "- **怎么读**：`新增` 表示基准没有、当前文件出现；`消失` 表示基准有、当前文件没有；候选指标分母是该词候选数，句子指标分母是含该词句数。以下按 final、句级 final、阶段、字段拆成四张表，避免单表过宽。",
+            "- **逐词相对基准的完整数量差/占比差**：同目录 `word_delta_stats.csv` 包含每个词的全部 `by_word` 指标；列为 `基准文件, 对比文件, scope, word, metric, 基准数量, 当前数量, 数量差, 基准占比, 当前占比, 百分点差`，`scope` 固定为 `word`。缺失词的一侧数量为 0、占比为 `N/A`，因此新增/消失词也能直接看出差量。",
+            "",
+        ]
+    )
+    word_union = _word_union(files)
+    word_rows = []
+    base = files[0]
+    for word in word_union:
+        for index, item in enumerate(files):
+            block = _word_stats(item, word)
+            has_stats = isinstance(item.stats, dict)
+            candidate_final = block.get("candidate_final") or {}
+            eligible = block.get("eligible") or {}
+            candidates = int(block.get("candidates") or 0)
+            sentences = int(block.get("sentences") or 0)
+            word_rows.append(
+                {
+                    "词": word,
+                    "词状态": _word_status(base, item, word, index),
+                    "文件标签": item.label,
+                    "含词句数": sentences if has_stats else "N/A",
+                    "候选数": candidates if has_stats else "N/A",
+                    "final pass": candidate_final.get("pass", 0) if has_stats else "—",
+                    "final fail": candidate_final.get("fail", 0) if has_stats else "—",
+                    "final skip": candidate_final.get("skip", 0) if has_stats else "—",
+                    "pass率": _ratio_text(candidate_final.get("pass", 0), candidates, unavailable="N/A")
+                    if has_stats
+                    else "N/A",
+                    "fail率": _ratio_text(candidate_final.get("fail", 0), candidates, unavailable="N/A")
+                    if has_stats
+                    else "N/A",
+                    "skip率": _ratio_text(candidate_final.get("skip", 0), candidates, unavailable="N/A")
+                    if has_stats
+                    else "N/A",
+                    "eligible候选": eligible.get("candidates", 0) if has_stats else "N/A",
+                    "eligible候选率": _ratio_text(
+                        eligible.get("candidates", 0), candidates, unavailable="N/A"
+                    )
+                    if has_stats
+                    else "N/A",
+                    "eligible句": eligible.get("sentences", 0) if has_stats else "N/A",
+                    "eligible句率": _ratio_text(
+                        eligible.get("sentences", 0), sentences, unavailable="N/A"
+                    )
+                    if has_stats
+                    else "N/A",
+                }
+            )
+    if word_rows:
+        lines.extend(
+            _md_table(
+                [
+                    "词",
+                    "词状态",
+                    "文件标签",
+                    "含词句数",
+                    "候选数",
+                    "final pass",
+                    "final fail",
+                    "final skip",
+                    "pass率",
+                    "fail率",
+                    "skip率",
+                    "eligible候选",
+                    "eligible候选率",
+                    "eligible句",
+                    "eligible句率",
+                ],
+                word_rows,
+                ["---", "---", "---"] + ["---:"] * 12,
+            )
+        )
+    else:
+        lines.append("N/A（没有可统计的逐词候选）")
+
+    if word_rows:
+        lines.extend(
+            [
+                "",
+                "### 逐词句级 final（分母=含该词句数）",
+                "",
+                "- **这张表看什么**：每个词所在的句子按句级 final 三态统计 pass/fail/skip 计数与占比；同一句同词多次出现只算一句。",
+                "",
+            ]
+        )
+        word_sentence_rows = []
+        for word in word_union:
+            for index, item in enumerate(files):
+                block = _word_stats(item, word)
+                has_stats = isinstance(item.stats, dict)
+                sentences = int(block.get("sentences") or 0)
+                sentence_final = block.get("sentence_final") or {}
+                status = _word_status(base, item, word, index)
+                word_sentence_rows.append(
+                    {
+                        "词": word,
+                        "词状态": status,
+                        "文件标签": item.label,
+                        "含词句数": sentences if has_stats else "N/A",
+                        "句final pass": sentence_final.get("pass", 0) if has_stats else "—",
+                        "句final fail": sentence_final.get("fail", 0) if has_stats else "—",
+                        "句final skip": sentence_final.get("skip", 0) if has_stats else "—",
+                        "句final pass率": _pct_text(
+                            int(sentence_final.get("pass", 0)), sentences
+                        )
+                        if has_stats
+                        else "N/A",
+                        "句final fail率": _pct_text(
+                            int(sentence_final.get("fail", 0)), sentences
+                        )
+                        if has_stats
+                        else "N/A",
+                        "句final skip率": _pct_text(
+                            int(sentence_final.get("skip", 0)), sentences
+                        )
+                        if has_stats
+                        else "N/A",
+                    }
+                )
+        lines.extend(
+            _md_table(
+                [
+                    "词",
+                    "词状态",
+                    "文件标签",
+                    "含词句数",
+                    "句final pass",
+                    "句final fail",
+                    "句final skip",
+                    "句final pass率",
+                    "句final fail率",
+                    "句final skip率",
+                ],
+                word_sentence_rows,
+                ["---", "---", "---"] + ["---:"] * 7,
+            )
+        )
+
+        lines.extend(
+            [
+                "",
+                "### 逐词阶段状态（分母=该词候选数）",
+                "",
+                "- **这张表看什么**：每个词在 role_extract / lexeme_check / screening 的 pass/fail/skip/N/A 计数与占比；缺失阶段证据记 N/A。",
+                "",
+            ]
+        )
+        word_stage_rows = []
+        for word in word_union:
+            for index, item in enumerate(files):
+                block = _word_stats(item, word)
+                has_stats = isinstance(item.stats, dict)
+                candidates = int(block.get("candidates") or 0)
+                status = _word_status(base, item, word, index)
+                stages = block.get("stages") or {}
+                for name in ("role_extract", "lexeme_check", "screening"):
+                    stage = stages.get(name) or {}
+                    word_stage_rows.append(
+                        {
+                            "词": word,
+                            "词状态": status,
+                            "文件标签": item.label,
+                            "阶段": name,
+                            "候选数": candidates if has_stats else "N/A",
+                            "pass": stage.get("pass", 0) if has_stats else "—",
+                            "fail": stage.get("fail", 0) if has_stats else "—",
+                            "skip": stage.get("skip", 0) if has_stats else "—",
+                            "N/A": stage.get("na", 0) if has_stats else "—",
+                            "pass率": _pct_text(int(stage.get("pass", 0)), candidates)
+                            if has_stats
+                            else "N/A",
+                            "fail率": _pct_text(int(stage.get("fail", 0)), candidates)
+                            if has_stats
+                            else "N/A",
+                            "skip率": _pct_text(int(stage.get("skip", 0)), candidates)
+                            if has_stats
+                            else "N/A",
+                            "N/A率": _pct_text(int(stage.get("na", 0)), candidates)
+                            if has_stats
+                            else "N/A",
+                        }
+                    )
+        lines.extend(
+            _md_table(
+                [
+                    "词",
+                    "词状态",
+                    "文件标签",
+                    "阶段",
+                    "候选数",
+                    "pass",
+                    "fail",
+                    "skip",
+                    "N/A",
+                    "pass率",
+                    "fail率",
+                    "skip率",
+                    "N/A率",
+                ],
+                word_stage_rows,
+                ["---", "---", "---", "---"] + ["---:"] * 9,
+            )
+        )
+
+        lines.extend(
+            [
+                "",
+                "### 逐词 screening 字段（分母=该词候选数）",
+                "",
+                "- **这张表看什么**：每个词的 grammar_semantic / extractable true/false/unknown 计数与占比；grammar_semantic 为语法+语义合并值；null/缺失记 unknown。",
+                "",
+            ]
+        )
+        word_field_rows = []
+        for word in word_union:
+            for index, item in enumerate(files):
+                block = _word_stats(item, word)
+                has_stats = isinstance(item.stats, dict)
+                candidates = int(block.get("candidates") or 0)
+                status = _word_status(base, item, word, index)
+                fields = block.get("screening_fields") or {}
+                for name in ("grammar_semantic", "extractable"):
+                    values = fields.get(name) or {}
+                    word_field_rows.append(
+                        {
+                            "词": word,
+                            "词状态": status,
+                            "文件标签": item.label,
+                            "字段": name,
+                            "候选数": candidates if has_stats else "N/A",
+                            "true": values.get("true", 0) if has_stats else "—",
+                            "false": values.get("false", 0) if has_stats else "—",
+                            "unknown": values.get("unknown", 0) if has_stats else "—",
+                            "true率": _pct_text(int(values.get("true", 0)), candidates)
+                            if has_stats
+                            else "N/A",
+                            "false率": _pct_text(int(values.get("false", 0)), candidates)
+                            if has_stats
+                            else "N/A",
+                            "unknown率": _pct_text(int(values.get("unknown", 0)), candidates)
+                            if has_stats
+                            else "N/A",
+                        }
+                    )
+        lines.extend(
+            _md_table(
+                [
+                    "词",
+                    "词状态",
+                    "文件标签",
+                    "字段",
+                    "候选数",
+                    "true",
+                    "false",
+                    "unknown",
+                    "true率",
+                    "false率",
+                    "unknown率",
+                ],
+                word_field_rows,
+                ["---", "---", "---", "---"] + ["---:"] * 7,
+            )
+        )
+    return lines
+
+
 def format_overall_markdown(
     files: Sequence[LoadedFile], summaries: Sequence[PairSummary]
 ) -> str:
@@ -2057,8 +3443,8 @@ def format_overall_markdown(
         "",
         "### 1. 这份报告为什么分「三层」来比较？",
         "",
-        "- **第一层 · 原始 `extractable`**：只看模型对单个词“有没有表达空间信息”的单项回答。保留它主要是为了和历史旧报告对齐；**注意：单项为 true 并不代表这句话能进下游**（因为句子可能语法不通或空间逻辑不自洽）。",
-        "- **第二层 · 严格逐词状态**：把“空间可提取（`extractable`）+ 语法通顺（`grammatical`）+ 空间自洽（`spatial_coherent`）+ 是否成功调用模型”合在一起算出的最终逐词状态。只有 `true` / `false` 算有效判定；`error` / `limit` / `no_llm` 各自独立。",
+        "- **第一层 · 原始 `extractable`**：只看模型对单个词的“是否表达本类空间场景且空间语义自洽”的单项回答。保留它主要是为了和历史旧报告对齐；**注意：单项为 true 并不代表这句话能进下游**（还要看该词的 `grammar_semantic`，以及整句是否报错/超限）。",
+        "- **第二层 · 严格逐词状态**：把“空间场景成立且空间语义自洽（`extractable`）+ 句法语义合理（`grammar_semantic`，原语法+语义两项合并）+ 是否成功调用模型”合在一起算出的最终逐词状态。只有 `true` / `false` 算有效判定；`error` / `limit` / `no_llm` / `skip` / `unknown` 各自独立。",
         "- **第三层 · 整句与下游准入**（仅输入 `.jsonl` 时可统计）：看一条原句整体是否能放行给后续的替换（`replace`）与正式标注（`annotate`）。",
         "",
         "### 2. 推荐阅读顺序",
@@ -2070,10 +3456,10 @@ def format_overall_markdown(
         "",
         "### 3. 看数字前先避开这 4 个坑",
         "",
-        "- **「原始 true」≠「可用语料」**：必须三项全为 true 且没报错，才算严格 `true`。",
-        "- **「两边都是 unknown / error / limit」也会算成“相同”**：在词级「原始一致率」和「严格一致率」里，两侧状态相同就记为一致，哪怕两边都没判出来。真正衡量“模型想法像不像”，请看 **「有效判定一致率」**（只比两边都给出了明确 `true`/`false` 的项）。",
+        "- **「原始 true」≠「可用语料」**：必须 `extractable` 与 `grammar_semantic` 两项全为 true 且没报错，才算严格 `true`。",
+        "- **「两边都是 unknown / skip / error / limit」也会算成“相同”**：在词级「原始一致率」和「严格一致率」里，两侧状态相同就记为一致，哪怕两边都没判出来。真正衡量“模型想法像不像”，请看 **「有效判定一致率」**（只比两边都给出了明确 `true`/`false` 的项）。",
         "- **词级一致率的分母是「两侧并集」**：也就是“共同项 + 仅左有 + 仅右有”。如果两份文件扫描到的词位集合差很多，即使共同项都一致，并集一致率也会被拉低。",
-        "- **旧版 CSV 与任意 CSV 的限制**：输入 CSV 时缺少“没有逐词判定的 `no_llm` 整句”，因此句级统计统一标 `N/A（需 JSONL）`；旧版 CSV 缺少严格四列时，严格指标统一标 `N/A（缺列，请重新导出）`。",
+        "- **旧版 CSV 与任意 CSV 的限制**：输入 CSV 时缺少“没有逐词判定的 `no_llm` 整句”，因此句级统计统一标 `N/A（需 JSONL）`；新版严格三列（`extractable` / `grammar_semantic` / `逐词判定来源`）全缺时，严格指标统一标 `N/A（缺列，请重新导出）`。旧四列组（`grammatical`+`spatial_coherent`）与旧 v3 四列组（`grammar`+`semantic`）仍可读；表头重复列名、列组混用或只出现一组的一部分会直接报错。",
         "",
         "## 白话名词对照表",
         "",
@@ -2088,15 +3474,18 @@ def format_overall_markdown(
                     "大白话解释": desc,
                 }
                 for term, code_ref, desc in [
-                    ("原始 `extractable`", "`verdict.extractable`", "只看这一个词是否表达空间信息（`true` / `false` / `unknown`）。"),
-                    ("严格 `true` / `false`", "严格逐词状态", "只有 `extractable`、`grammatical`（语法通顺）、`spatial_coherent`（空间自洽）三项全为 true 且调用正常，才是严格 `true`；任一为 false（且非异常/限额/未启用）为严格 `false`。"),
+                    ("原始 `extractable`", "`verdict.extractable`", "只看这一个词是否表达本类空间场景且空间语义自洽（`true` / `false` / `unknown`）。"),
+                    ("严格 `true` / `false`", "严格逐词状态", "只有 `extractable` 与 `grammar_semantic`（语法+语义合并）两项全为 true 且调用正常，才是严格 `true`；任一为 false（且非异常/限额/未启用）为严格 `false`。旧语料的 `grammatical`/`grammar` + `semantic`/`spatial_coherent` 先按“任一明确 False 即 False，两者都 True 才 True”合并。"),
                     ("`error`（调用/数据异常）", "`source=error` 或字段缺失损坏", "请求失败、模型返回格式不对或关键字段缺失（不是“判假”）。"),
                     ("`limit`（超额未送）", "`source=limit`", "达到了配置的发送上限，根本没发给模型（不是“判假”）。"),
                     ("`no_llm`（未启用模型）", "`source=no_llm`", "未启用大模型筛选或历史旧语料；整句层面按规则允许直接放行下游。"),
-                    ("`unknown`（未判定）", "`extractable = null`", "原始口径里没拿到 true/false 布尔值的项（通常来自 `limit` 或 `error`）。"),
-                    ("有效判定 / 有效覆盖率", "严格 `true` + 严格 `false`", "剔除 `error`/`limit`/`no_llm` 后真正由模型判断过的词位数量及占比。"),
+                    ("`skip`（未送筛）", "v3 `screening.status=skip`", "前序步骤未通过或规则跳过，没有送 LLM；不是“判假”，也不进入有效判定分母。"),
+                    ("`unknown`（未判定）", "`extractable = null` / 缺证据", "原始口径里没拿到 true/false 布尔值的项（通常来自 `limit`/`error`），或 v3 候选缺少 screening 证据。"),
+                    ("有效判定 / 有效覆盖率", "严格 `true` + 严格 `false`", "剔除 `error`/`limit`/`no_llm`/`skip`/`unknown` 后真正由模型判断过的词位数量及占比。"),
                     ("准入句 / 下游准入率", "整句状态为 `true` 或 `no_llm`", "整条原句没有报错和超限、且至少通过或未启用筛选，允许进入后续 `replace` / 标注的句子。"),
                     ("完整三元组", "`(target, reference, verb)` 均非空", "该词位的目标物、参照物、动词三个角色文本都提取出来了。"),
+                    ("角色齐全", "`figure/ground/event` 均非空", "新语料的三项角色文本都提取出来了；与“完整三元组”同义，只是使用新角色名。"),
+                    ("必填角色满足", "该候选 `requirements` 中为 true 的角色均非空", "只看该规则声明为必填的角色；event 为合法 null 时，仍可满足规则要求。缺失 requirements 记为未知，不算不合格。"),
                     ("同词位重复组（重复 base）", "`(源文件, 原句, 方位词, 字符偏移)` 重复", "同一文件里完全相同的“原句 + 词 + 位置”出现多次；跨文件只能按出现顺序第 1 对第 1 配对。"),
                     ("两侧并集", "`共同 + 仅左 + 仅右`", "两个文件各自找出的所有词位或句子的总集合，用来做整体一致率分母。"),
                 ]
@@ -2109,7 +3498,7 @@ def format_overall_markdown(
             "",
             "## 输入文件概览",
             "",
-            "- **这张表看什么**：确认每个输入文件包含多少条逐词判定、多少条完整三元组，以及文件内部是否存在重复词位。",
+            "- **这张表看什么**：确认每个输入文件包含多少条逐词判定、多少条完整三元组、多少条满足规则必填角色，以及文件内部是否存在重复词位。",
             "- **怎么读**：标签（如 `01_...`）是下文所有表格对文件的简称。",
             "",
         ]
@@ -2123,6 +3512,10 @@ def format_overall_markdown(
                 "格式",
                 "逐词判定数",
                 "完整三元组",
+                "角色齐全",
+                "必填满足",
+                "必填不满足",
+                "必填未知",
                 "同词位重复组",
             ],
             [
@@ -2133,11 +3526,15 @@ def format_overall_markdown(
                     "格式": item.fmt,
                     "逐词判定数": item.total,
                     "完整三元组": item.complete_count,
+                    "角色齐全": item.roles_complete_count,
+                    "必填满足": item.required_complete_count,
+                    "必填不满足": item.required_incomplete_count,
+                    "必填未知": item.required_unknown_count,
                     "同词位重复组": item.duplicate_groups,
                 }
                 for item in files
             ],
-            ["---", "---", "---", "---", "---:", "---:", "---:"],
+            ["---", "---", "---", "---", "---:", "---:", "---:", "---:", "---:", "---:", "---:"],
         )
     )
     lines.extend(
@@ -2145,8 +3542,8 @@ def format_overall_markdown(
             "",
             "### 逐词状态分布",
             "",
-            "- **这张表看什么**：对比每个文件在“原始 `extractable`”与“严格五态”下的分布，看有多少词位真的拿到了模型结论。",
-            "- **怎么读**：`有效判定 = 严格true + 严格false`；`有效覆盖率 = 有效判定 / 逐词判定数`。如果 `error` 或 `limit` 偏高，说明先要排查网络/配额，而不是急着评价模型好坏。",
+            "- **这张表看什么**：对比每个文件在“原始 `extractable`”与“严格状态”下的分布，看有多少词位真的拿到了模型结论。",
+            "- **怎么读**：`有效判定 = 严格true + 严格false`；`有效覆盖率 = 有效判定 / 逐词判定数`。如果 `error` / `limit` 偏高，说明先要排查网络/配额，而不是急着评价模型好坏；v3 的 `skip` / `unknown` 表示未送筛或缺少证据，不等于 `false`。",
             "",
         ]
     )
@@ -2162,6 +3559,8 @@ def format_overall_markdown(
                 "error (异常)",
                 "limit (超限)",
                 "no_llm (未用模型)",
+                "skip (未送筛)",
+                "unknown (缺证据)",
                 "有效判定 (true+false)",
                 "有效覆盖率",
             ],
@@ -2176,6 +3575,8 @@ def format_overall_markdown(
                     "error (异常)": item.strict_count("error") if item.strict_available else "—",
                     "limit (超限)": item.strict_count("limit") if item.strict_available else "—",
                     "no_llm (未用模型)": item.strict_count("no_llm") if item.strict_available else "—",
+                    "skip (未送筛)": item.strict_count("skip") if item.strict_available else "—",
+                    "unknown (缺证据)": item.strict_count("unknown") if item.strict_available else "—",
                     "有效判定 (true+false)": item.effective_count if item.strict_available else "—",
                     "有效覆盖率": (
                         _ratio_text(item.effective_count, item.total, unavailable="N/A")
@@ -2185,9 +3586,10 @@ def format_overall_markdown(
                 }
                 for item in files
             ],
-            ["---"] + ["---:"] * 10,
+            ["---"] + ["---:"] * 12,
         )
     )
+    lines.extend(format_candidate_stats_sections(files))
     lines.extend(
         [
             "",
@@ -2211,6 +3613,8 @@ def format_overall_markdown(
                     "error": "—",
                     "limit": "—",
                     "no_llm": "—",
+                    "skip": "—",
+                    "unknown": "—",
                     "准入句数": "—",
                     "准入率": "—",
                 }
@@ -2226,6 +3630,8 @@ def format_overall_markdown(
                 "error": item.sentence_status_counts.get("error", 0),
                 "limit": item.sentence_status_counts.get("limit", 0),
                 "no_llm": item.sentence_status_counts.get("no_llm", 0),
+                "skip": item.sentence_status_counts.get("skip", 0),
+                "unknown": item.sentence_status_counts.get("unknown", 0),
                 "准入句数": item.sentence_eligible_count,
                 "准入率": _ratio_text(
                     item.sentence_eligible_count,
@@ -2236,9 +3642,22 @@ def format_overall_markdown(
         )
     lines.extend(
         _md_table(
-            ["编号", "文件标签", "句数", "true", "false", "error", "limit", "no_llm", "准入句数", "准入率"],
+            [
+                "编号",
+                "文件标签",
+                "句数",
+                "true",
+                "false",
+                "error",
+                "limit",
+                "no_llm",
+                "skip",
+                "unknown",
+                "准入句数",
+                "准入率",
+            ],
             sentence_rows,
-            ["---", "---"] + ["---:"] * 8,
+            ["---", "---"] + ["---:"] * 10,
         )
     )
     lines.extend(
@@ -2248,7 +3667,7 @@ def format_overall_markdown(
             "",
             "- **这张表看什么**：任意两个文件在逐词判定上的重合度和一致性总表。",
             "- **怎么读（分母口径）**：",
-            "  - `原始一致率 = 原始相同 / 并集`、`严格一致率 = 严格相同 / 并集`（包含仅单侧项，也包含两边同为 `error`/`limit`/`no_llm`）。",
+            "  - `原始一致率 = 原始相同 / 并集`、`严格一致率 = 严格相同 / 并集`（包含仅单侧项，也包含两边同为 `error`/`limit`/`no_llm`/`skip`/`unknown`）。",
             "  - `有效一致率 = 有效相同 / 有效共同`（**最核心指标**：只比两边都给出了明确严格 `true`/`false` 的共同词位）。",
             "- **注意事项**：`三元组变化` 说明虽然对齐到同一个词，但抽出来的目标物/参照物/动词文本变了，建议打开明细 CSV 核查。",
             "",
@@ -2350,7 +3769,7 @@ def format_overall_markdown(
             "## 逐词严格状态转移（非零）",
             "",
             "- **这张表看什么**：揭示共同词位上，左右文件具体是怎么“从一种状态变成另一种状态”的。",
-            "- **怎么读**：`true→false` 多说明右文件更严或认为语法/空间不自洽；`error`/`limit`/`no_llm` 与 `true`/`false` 之间的转移说明其中一次存在异常或未完整跑完（三者各自独立，不互算相同）。",
+            "- **怎么读**：`true→false` 多说明右文件更严或认为语法/空间不自洽；`error`/`limit`/`no_llm`/`skip`/`unknown` 与 `true`/`false` 之间的转移说明其中一次存在异常、未完整跑完或缺少证据（各状态独立，不互算相同）。",
             "",
         ]
     )
@@ -2403,7 +3822,7 @@ def format_overall_markdown(
             "",
             "### 严格逐词状态一致率",
             "",
-            "口径：严格五态完全一致才算相同（`相同数 / 两侧词键并集`；`error`、`limit`、`no_llm` 各自独立，不互算相同）。",
+            "口径：严格状态完全一致才算相同（`相同数 / 两侧词键并集`；`error`、`limit`、`no_llm`、`skip`、`unknown` 各自独立，不互算相同）。",
             "",
         ]
     )
@@ -2445,7 +3864,7 @@ def format_overall_markdown(
             "",
             "- **这一节看什么**：如果同一源文件里完全相同的 `(原句, 方位词, 字符偏移)` 在单个文件内出现多次，跨文件对比时只能按出现顺序“第 1 对第 1、第 2 对第 2”配对，万一其中一边少了一条就可能错位。",
             "- **怎么读**：下面列出受影响组数，以及“假如组内任意重新配对，原始相同数最小~最大可能是多少”；如果区间很窄或提示未发现歧义，说明顺序配对非常可信。",
-            "  - 注：本节只量化**原始 extractable** 的可能范围；严格五态与句级指标同样按出现顺序配对、存在相同歧义，未单独重算区间。",
+            "  - 注：本节只量化**原始 extractable** 的可能范围；严格状态与句级指标同样按出现顺序配对、存在相同歧义，未单独重算区间。",
             "",
         ]
     )
@@ -2482,7 +3901,7 @@ def format_overall_markdown(
             "## 口径补充与明细 CSV 怎么看",
             "",
             "- **对齐方式**：词级按 `(源文件, 原句, 方位词, 字符偏移, 同位置出现序号)` 对齐；句级按 `(源文件, 原句, 同句出现序号)` 对齐。JSONL 行号、三元组文本与整句状态都不参与词级对齐。",
-            "- **严格判定规则**：严格 `true` 要求 `extractable`、`grammatical`、`spatial_coherent` 全为 true 且来源不是 `error`/`limit`/`no_llm`；来源不是上述三类且三项中任一为 false 时为严格 `false`；其余（如缺字段、非布尔脏值）为 `error`。",
+            "- **严格判定规则**：严格 `true` 要求 `extractable` 与合并后的 `grammar_semantic` 全为 true 且来源不是 `error`/`limit`/`no_llm`；来源不是上述三类且两项中任一为 false 时为严格 `false`；其余（如缺字段、非布尔脏值）为 `error`。旧记录先按契约合并 `grammatical`/`grammar` + `semantic`/`spatial_coherent`（任一明确 False 即 False，两者都 True 才 True）。v3 候选直接按 `screening.status` 取 `true`/`false`/`skip`/`unknown` 等状态。",
             "- **三元组变化**：只统计共同项中 `(目标物, 参照物, 动词)` 文本是否不同；混合真值句中被判 `false` 的词位三元组可能已被剪除。",
             "- **无逐词判定的记录**：未启用 LLM 且没有逐词判定的 `no_llm` 句子只计入句级统计，不会伪造词级行。",
             "- **明细 CSV 怎么看**：同目录下的 `.csv` 可用 Excel 打开，包含全部共同项和仅单侧项。",
@@ -2506,9 +3925,13 @@ def print_terminal_summary(
     print()
     print(
         "| 编号 | 文件 | 判定数 | 原始true | 原始false | 原始unknown | "
-        "严格true | 严格false | error | limit | no_llm | 有效判定 | 完整三元组 | 重复 base 组 |"
+        "严格true | 严格false | error | limit | no_llm | skip | unknown | "
+        "有效判定 | 完整三元组 | 重复 base 组 |"
     )
-    print("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    print(
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
+        "---: | ---: | ---: | ---: | ---: | ---: |"
+    )
     for item in files:
         print(
             f"| {item.index:02d} | {item.path} | {item.total} | "
@@ -2518,6 +3941,8 @@ def print_terminal_summary(
             f"{item.strict_count('error') if item.strict_available else '—'} | "
             f"{item.strict_count('limit') if item.strict_available else '—'} | "
             f"{item.strict_count('no_llm') if item.strict_available else '—'} | "
+            f"{item.strict_count('skip') if item.strict_available else '—'} | "
+            f"{item.strict_count('unknown') if item.strict_available else '—'} | "
             f"{item.effective_count if item.strict_available else '—'} | "
             f"{item.complete_count} | {item.duplicate_groups} |"
         )
@@ -2562,6 +3987,53 @@ def detect_format(path: str | Path) -> str:
     raise ValueError(f"无法识别输入格式（只支持 .csv / .jsonl）：{path}")
 
 
+def load_rows_with_stats(
+    path: str | Path,
+    *,
+    progress_every: int = 50_000,
+    progress_stream=None,
+) -> tuple[
+    list[VerdictRow],
+    str,
+    bool,
+    dict[tuple[str, str, int], SentenceRecord] | None,
+    dict[str, Any],
+]:
+    """读一个输入文件，返回 ``(rows, fmt, strict_available, sentences, stats)``。
+
+    ``sentences`` 只有 JSONL 才非 None；CSV 会漏掉 ``verdicts=[]`` 的记录，
+    无法还原全量句级指标，因此不能用词行反推句级统计。``stats`` 是
+    ``candidate_stats`` 的候选级统计，与逐词 CSV 使用同一口径。
+    """
+    fmt = detect_format(path)
+    accumulator = CandidateStatsAccumulator(fmt, source=path)
+    if fmt == "csv":
+        capabilities: dict = {}
+        rows = read_csv_rows(
+            path,
+            progress_every=progress_every,
+            progress_stream=progress_stream,
+            capabilities=capabilities,
+            stats_accumulator=accumulator,
+        )
+        return (
+            rows,
+            fmt,
+            bool(capabilities.get("strict_available")),
+            None,
+            accumulator.build(),
+        )
+    sentences: dict[tuple[str, str, int], SentenceRecord] = {}
+    rows = read_jsonl_rows(
+        path,
+        progress_every=progress_every,
+        progress_stream=progress_stream,
+        sentence_index=sentences,
+        stats_accumulator=accumulator,
+    )
+    return rows, fmt, True, sentences, accumulator.build()
+
+
 def load_rows(
     path: str | Path,
     *,
@@ -2573,29 +4045,13 @@ def load_rows(
     bool,
     dict[tuple[str, str, int], SentenceRecord] | None,
 ]:
-    """读一个输入文件，返回 ``(rows, fmt, strict_available, sentences)``。
-
-    ``sentences`` 只有 JSONL 才非 None；CSV 会漏掉 ``verdicts=[]`` 的记录，
-    无法还原全量句级指标，因此不能用词行反推句级统计。
-    """
-    fmt = detect_format(path)
-    if fmt == "csv":
-        capabilities: dict = {}
-        rows = read_csv_rows(
-            path,
-            progress_every=progress_every,
-            progress_stream=progress_stream,
-            capabilities=capabilities,
-        )
-        return rows, fmt, bool(capabilities.get("strict_available")), None
-    sentences: dict[tuple[str, str, int], SentenceRecord] = {}
-    rows = read_jsonl_rows(
+    """兼容旧调用：返回 ``(rows, fmt, strict_available, sentences)``。"""
+    rows, fmt, strict_available, sentences, _ = load_rows_with_stats(
         path,
         progress_every=progress_every,
         progress_stream=progress_stream,
-        sentence_index=sentences,
     )
-    return rows, fmt, True, sentences
+    return rows, fmt, strict_available, sentences
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -2652,6 +4108,14 @@ def main(argv: list[str] | None = None) -> int:
         staging_dir = make_staging_dir(target_dir)
         try:
             summaries = compare_all_pairs(files, staging_dir)
+            write_file_stats_csv(staging_dir / FILE_STATS_FILENAME, files)
+            write_delta_stats_csv(
+                staging_dir / DELTA_STATS_FILENAME, build_delta_rows(files)
+            )
+            write_delta_stats_csv(
+                staging_dir / WORD_DELTA_STATS_FILENAME,
+                build_word_delta_rows(files),
+            )
             write_overall_markdown(
                 staging_dir / SUMMARY_FILENAME, files, summaries
             )

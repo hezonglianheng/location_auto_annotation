@@ -113,7 +113,9 @@ def _parse_row(line: str, line_no: int, path: Path) -> dict:
             f"{path} 第 {line_no} 行已是句对，请勿再次替换；"
             "将它交给 python annotate 或其 --engine all-in-one 模式"
         )
-    return row
+    from spatial_records import consumer_view
+
+    return consumer_view(row)
 
 
 def _iter_candidates(path: Path, stats: dict | None) -> Iterator[tuple[int, dict]]:
@@ -351,7 +353,9 @@ def _parse_reference_row(line: str, row_no: int, path: Path) -> dict:
         raise ValueError(f"reference {path} 第 {row_no} 行不是合法 JSON：{exc}") from exc
     if not isinstance(row, dict):
         raise ValueError(f"reference {path} 第 {row_no} 行不是 JSON 对象")
-    return row
+    from spatial_records import consumer_view
+
+    return consumer_view(row)
 
 
 def _reference_identity(entry: _ReferenceEntry, *, verdict_level: bool = False) -> tuple | None:
@@ -721,6 +725,10 @@ def _reference_target_keys(
         index, word = target.get("index"), target.get("word")
         if _valid_target(index, word):
             return [(index, word)]
+    if isinstance(row.get("_source_candidates"), list):
+        # v3 投影里可能只剩不可用位置：这里返回空表，由调用方按“参考行不可用”跳过，
+        # 不能因整句全失败而中止整次对齐。
+        return []
     raise ValueError(
         f"reference {path} 第 {row_no} 行在 verdict 模式下没有可用的目标词 index/word；"
         "需要 focus_word、screening.verdicts[] 或 target 中至少一项"
@@ -736,7 +744,7 @@ def _load_reference(
     verdict_level = reference_level == "verdict"
     entries: list[_ReferenceEntry] = []
     identities: dict[tuple, int] = {}
-    stats = {"rows": 0, "blank": 0, "duplicates": 0, "targets": 0}
+    stats = {"rows": 0, "blank": 0, "duplicates": 0, "targets": 0, "skipped_unusable": 0}
     with open(path, "r", encoding="utf-8") as reader:
         for row_no, line in enumerate(reader, start=1):
             if not line.strip():
@@ -744,6 +752,11 @@ def _load_reference(
                 continue
             row = _parse_reference_row(line, row_no, path)
             stats["rows"] += 1
+            if "_source_candidates" in row:
+                status = (row.get("screening") or {}).get("status")
+                if status not in {"true", "no_llm"}:
+                    stats["skipped_unusable"] += 1
+                    continue
             line_keys = _record_line_keys(row)
             content_hash = _record_content_hash(row)
             document = _record_document(row)
@@ -801,7 +814,19 @@ def _load_reference(
                 identities[identity] = len(entries)
                 entries.append(entry)
     if not entries:
-        raise ValueError(f"reference {path} 没有可用记录（空文件或只有空行），无法做平行对齐")
+        if stats["rows"] == 0:
+            if stats["blank"]:
+                raise ValueError(
+                    f"reference {path} 只有空行（{stats['blank']} 行），没有记录，"
+                    "无法做平行对齐"
+                )
+            raise ValueError(f"reference {path} 是空文件，无法做平行对齐")
+        raise ValueError(
+            f"reference {path} 的 {stats['rows']} 条记录全部不可用"
+            f"（skipped_unusable={stats['skipped_unusable']}）；"
+            "只有筛选状态为 true/no_llm 的记录能参与对齐，"
+            "请先补判这些记录或换用包含可用记录的 reference"
+        )
     return entries, stats
 
 
@@ -924,6 +949,18 @@ def _find_source_verdict(row: dict, index: int, word: str) -> dict | None:
     return None
 
 
+def _source_candidate_meta(row: dict, index: int, word: str) -> dict | None:
+    """v3 投影里的原始位置元数据；用于区分“位置不存在”和“存在但不可用”。"""
+    for item in row.get("_source_candidates") or ():
+        if (
+            isinstance(item, dict)
+            and item.get("token_index") == index
+            and item.get("word") == word
+        ):
+            return item
+    return None
+
+
 class _SkipVerdict(Exception):
     """目标 verdict 不可用：可跳过并记入报告，不视为数据损坏。"""
 
@@ -952,6 +989,16 @@ def _prune_source_to_verdict(
         )
     verdict = _find_source_verdict(row, index, word)
     if verdict is None:
+        meta = _source_candidate_meta(row, index, word)
+        if meta is not None:
+            raise _SkipVerdict(
+                "verdict_unavailable",
+                status=meta.get("screening_status"),
+                detail=(
+                    f"目标位置存在但当前不可用 status={meta.get('screening_status')} "
+                    f"(role={meta.get('role_status')}, lexeme={meta.get('lexeme_status')})"
+                ),
+            )
         raise _SkipVerdict(
             "verdict_missing",
             detail=f"找不到目标 verdict (index={index}, word={word!r})",
@@ -1004,7 +1051,7 @@ def _prune_source_to_verdict(
     }
     full_focuses = st.pick_focus_words(full_row)
     original_orders = [
-        position
+        focus.get("candidate_index", position)
         for position, focus in enumerate(full_focuses, start=1)
         if focus.get("index") == index and focus.get("word") == word
     ]
@@ -1046,6 +1093,7 @@ def _iter_aligned(
     stats["reference_rows"] = reference_stats["rows"]
     stats["reference_blank"] = reference_stats["blank"]
     stats["reference_duplicates"] = reference_stats["duplicates"]
+    stats["reference_skipped_unusable"] = reference_stats["skipped_unusable"]
     reference_record_keys = {
         key
         for entry in entries
@@ -1360,6 +1408,20 @@ def _iter_aligned(
     stats["unmatched_status_counts"] = status_counts
 
 
+def _checked_records(records, corpus_type: str):
+    """统一校验 v3 记录的 kind 与本次语料类型。"""
+    expected = st.normalize_corpus_type(corpus_type)
+    for line_no, row in records:
+        kind_value = row.get("kind")
+        if row.get("schema_version") == "3.0" and kind_value:
+            actual = st.normalize_corpus_type(kind_value)
+            if actual != expected:
+                raise ValueError(
+                    f"第 {line_no} 行 kind={kind_value!r} 与本次语料类型 {corpus_type!r} 不一致"
+                )
+        yield line_no, row
+
+
 def select_aligned_records(
     path: str | Path,
     *,
@@ -1395,7 +1457,7 @@ def select_aligned_records(
         raise FileNotFoundError(f"找不到 reference 文件 {reference}")
     stats = _base_stats(limit=limit, mode="aligned", seed=DEFAULT_SEED, corpus_type=corpus_type)
     records = _iter_aligned(Path(path), reference, limit, stats, reference_level)
-    return Selection(records=records, stats=stats)
+    return Selection(records=_checked_records(records, corpus_type), stats=stats)
 
 
 def select_records(
@@ -1436,4 +1498,4 @@ def select_records(
         records = _iter_random(corpus, limit, seed, stats)
     else:
         records = _iter_proportional(corpus, limit, seed, corpus_type, stats)
-    return Selection(records=records, stats=stats)
+    return Selection(records=_checked_records(records, corpus_type), stats=stats)

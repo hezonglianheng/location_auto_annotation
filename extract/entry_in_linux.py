@@ -19,6 +19,7 @@ from extract import localization_grounding
 from extract import sentenceFilters
 from extract import sentence_split
 from extract import sentence_screening
+from extract.record_limit import RecordBudget, iter_with_budget
 import file_paths
 from file_paths import atomic_write_text
 from pipeline_utils import ROW_ID_FIELD, prefetch_batches, prefetch_iter, row_key, tag_rows
@@ -232,21 +233,23 @@ def iter_jsonl_file_sentences(
 	*,
 	workers: int | None = None,
 	stats: dict[str, Any] | None = None,
+	record_budget: RecordBudget | None = None,
 ):
 	extracted_count = 0
 	configured = int(config.EXTRACT_WORKERS if workers is None else workers)
 	workers = max(1, configured if configured > 0 else min(8, os.cpu_count() or 1))
 	with jsonlines.open(input_file) as reader:
+		articles = reader if record_budget is None else iter_with_budget(reader, record_budget)
 		if workers == 1:
 			sentence_iter = (
 				sentence
-				for obj in reader
+				for obj in articles
 				for sentence in _sentences_after_vocab(
 					get_sentences_list(obj.get("content", ""), None), vocabs, stats
 				)
 			)
 		else:
-			sentence_iter = _iter_article_sentences(reader, vocabs, workers, stats)
+			sentence_iter = _iter_article_sentences(articles, vocabs, workers, stats)
 		for sentence in sentence_iter:
 			extracted_count += 1
 			yield {"sentence": sentence, "source_file": input_file}
@@ -261,6 +264,7 @@ def iter_path_sentences(
 	workers: int | None = None,
 	stats: dict[str, Any] | None = None,
 	dedup_window: int | None = None,
+	record_limit: int | None = None,
 ):
 	"""目录（或单文件）下的 jsonl 逐文件流式产出句子
 
@@ -269,12 +273,19 @@ def iter_path_sentences(
 	workers 透传给单文件切句的线程池（0/None 取 config.EXTRACT_WORKERS）。
 	stats 是本轮漏斗统计（见 extraction_log）：在这里透传给切句层累加「读入总数」。
 	dedup_window 是跨文件句子去重窗口；None 取 config.SENTENCE_DEDUP_WINDOW，0 关闭。
+	record_limit 是跨文件合计的记录上限；0/负数表示不限制。
 	"""
 	window = config.SENTENCE_DEDUP_WINDOW if dedup_window is None else int(dedup_window)
+	budget = RecordBudget(record_limit)
 	return file_paths.iter_path_sentences(
 		src_path,
-		lambda file, index: iter_jsonl_file_sentences(
-			str(file), position=index, vocabs=vocabs, workers=workers, stats=stats
+		lambda file, index: (
+			()
+			if budget.exhausted
+			else iter_jsonl_file_sentences(
+				str(file), position=index, vocabs=vocabs, workers=workers, stats=stats,
+				record_budget=budget,
+			)
 		),
 		output_paths=output_paths,
 		dedup_window=window,
@@ -329,17 +340,18 @@ def filter_sentences_streaming(
 		if screeners and family in screeners:
 			print(f"[LLM 筛选] {screeners[family].describe()}")
 
-	# 方位词/趋向动词两族各备好目标词表与 OpenHowNet 闸门；两类同时跑时共用一份词典。
+	# 方位词/趋向动词两族各备好目标词表与语义闸门；语义类型由各自 role_lexeme.json5 控制。
 	family_meta, gates = localization_grounding.prepare_families(
 		_as_list(filter_config_paths), sentence_screening.classify_family, kind=screen_kind
 	)
 	localization_total = localization_grounding.empty_stats()
 	direction_total = direction_grounding.empty_stats()
 	if gates.get("localization") is not None:
-		print("[方位词语义闸门] OpenHowNet 已就绪：逐词检查参照物是否至少有一个义项的义原表示实际物体")
+		print("[方位词语义闸门] 语义闸门已就绪：按 role_lexeme.json5 检查参照物/目标物的词网根概念")
 	if gates.get("direction") is not None:
 		print(
-			"[趋向动词目标物语义闸门] OpenHowNet 已就绪：只检查目标物 physical 义原；动词、参照物不参与筛选"
+			"[趋向动词目标物语义闸门] 语义闸门已就绪：按 role_lexeme.json5 检查目标物；"
+			"动词、参照物是否参与筛选也由该文件控制"
 		)
 	for family, meta in family_meta.items():
 		if meta.get("kind") is None:
@@ -545,6 +557,7 @@ def run(
 	filter_workers: int | None = None,
 	screen_kind: str | None = None,
 	sentence_dedup_window: int | None = None,
+	record_limit: int | None = None,
 ):
 	global _START_TIME
 	_START_TIME = time.time()
@@ -562,6 +575,7 @@ def run(
 		workers=extract_workers,
 		stats=stats,
 		dedup_window=sentence_dedup_window,
+		record_limit=record_limit,
 	)
 	# 抽取放到后台线程、与筛选重叠；队列有界（见 pipeline_utils.prefetch_iter），不会整份读入内存
 	sentences = prefetch_iter(sentences, config.EXTRACT_PREFETCH_ITEMS)
@@ -611,6 +625,7 @@ def run_linux_entry(
 	filter_workers: int | None = None,
 	screen_kind: str | None = None,
 	sentence_dedup_window: int | None = None,
+	record_limit: int | None = None,
 ):
 	return run(
 		src_path,
@@ -622,4 +637,5 @@ def run_linux_entry(
 		filter_workers=filter_workers,
 		screen_kind=screen_kind,
 		sentence_dedup_window=sentence_dedup_window,
+		record_limit=record_limit,
 	)

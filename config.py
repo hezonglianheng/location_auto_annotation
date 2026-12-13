@@ -8,6 +8,8 @@ import hashlib
 import os
 from pathlib import Path
 
+# 语言输入的校验与转换在 language_check.py；本文件只保留配置数据。
+
 SENTENCE_LEN_LOWER_BOUND = 10
 """句子长度下界，单位为字符数"""
 SENTENCE_LEN_UPPER_BOUND = 1000
@@ -314,7 +316,7 @@ SENTENCE_DEDUP_WINDOW = 200_000
 SCREEN_MODEL = "deepseek-flash"
 """LLM 筛选默认使用的模型配置名（model_config/api_keys.json 里的键）
 
-只有 system_prompt/extract/screen_*.txt 填了正文时才会真正读这份配置、建模型；提示语为空时
+只有 system_prompt/extract/judgement_criteria.txt 填了正文时才会真正读这份配置、建模型；提示语为空时
 筛选器直接跳过，不要求本机存在该模型配置。"""
 
 SCREEN_WORKERS = 8
@@ -411,37 +413,28 @@ LOCAL_MODEL_SERVICE_EXTRA_ENV = {}
 其他变量（例如 STARTUP_IDLE_TIMEOUT）可按需写在这里或 local_service.extra_env。
 """
 
-# ---- 趋向动词三元组的目标物义原闸门（用户可直接改这一节）----
-# 判定口径：
-#   目标物：至少一个义项的义原沿 hypernym 到达 DIRECTION_TARGET_SEMEME_ROOTS 之一。
-#   动词  ：仍会抽取并写入三元组，但**不参与语义筛选**（可以为空）。
-#   参照物：仍会抽取并写入三元组，但**不参与语义筛选**（可以为空）。
-# 写法一律用 HowNet 的「英文|中文」义原名。写根义原会同时接受它的全部下位义原。
-# 改动后重新跑筛选即可；旧语料不会自动回溯重判。改完请把
-# DIRECTION_SEMEME_POLICY_VERSION 加 1，日志里才能区分是哪一版口径跑出来的。
+# ---- 语义闸门（义原/词网根概念）----
+# 需要校验哪些角色、每个角色允许哪些义原/词网根概念，全部由各语料类型目录下的
+# ``role_lexeme.json5`` 控制（localization / direction 各一份），代码里不再写死
+# 角色与义原类型。默认走 Open Multilingual Wordnet；HowNet 只作为可选兼容后端。
+# 修改 role_lexeme.json5 后重新跑筛选即可；旧语料不会自动回溯重判。请同步把该文件
+# 的 ``version`` 加 1，日志里才能区分是哪一版口径跑出来的。
+ROLE_LEXEME_FILENAME = "role_lexeme.json5"
+"""各语料类型配置目录下的语义角色/词网根概念文件名。"""
 
-DIRECTION_TARGET_SEMEME_ROOTS = frozenset({"physical|物质"})
-"""目标物（发生位移的物体）必须是实际物体；只认 physical|物质 子树。
+DIRECTION_SEMEME_POLICY_VERSION = 3
+"""语义口径版本号（会写进每条语料与筛选日志）。
 
-人的义原链是 human|人 → AnimalHuman|动物 → animate|生物 → physical|物质，因此
-「他/她/孩子」这类会通过；organization|组织、fact|事情、mental|精神等不会通过。
-"""
-
-DIRECTION_SEMEME_POLICY_VERSION = 2
-"""本版义原口径的版本号；改上面的集合后请加 1（会写进每条语料与筛选日志）
-
-版本 2：移除动词义原筛选，只保留目标物 physical|物质 判定。
+版本 3：义原类型从代码迁移到 ``config_files/*/role_lexeme.json5``；
+        语义后端从 HowNet 换成 Open Multilingual Wordnet（可配置兼容 HowNet）。
 """
 
 
 def direction_sememe_policy() -> dict:
-    """当前趋向动词义原口径的可序列化快照，供语料与日志留痕"""
-    return {
-        "version": DIRECTION_SEMEME_POLICY_VERSION,
-        "target_roots": sorted(DIRECTION_TARGET_SEMEME_ROOTS),
-        "verb_filtering": False,
-        "reference_filtering": False,
-    }
+    """当前趋向动词语义口径的可序列化快照，供语料与日志留痕"""
+    from extract import semantic_gate
+
+    return semantic_gate.policy_snapshot("direction")
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parent
@@ -454,6 +447,16 @@ LTP_MODEL_PATH = os.environ.get("LTP_MODEL_PATH") or str(_PROJECT_ROOT / "LTP_mo
 """LTP 模型加载路径。默认加载项目根目录下的 base2 基础模型（LTP_model 在 .gitignore 中，
 故新克隆的仓库需自行将模型放置于 config.py 同级目录），如需加载其他本地或线上模型，
 可修改此值或设置 LTP_MODEL_PATH 环境变量。必须是 str：LTP() 内部会调用 .split("@")，不支持 Path。"""
+
+# ---- Stanza 句法分析（analyze_tools/stanza_analysis）----
+STANZA_MODEL_DIR = os.environ.get("STANZA_MODEL_DIR") or str(
+    _PROJECT_ROOT / "stanza_models"
+)
+"""Stanza 模型的下载与加载目录，默认项目根目录下的 stanza_models/。
+
+`analyze_tools/stanza_analysis/analyze_stanza.py` 的 --download-model 和常规分析
+都以本变量为默认模型目录；也可用 STANZA_MODEL_DIR 环境变量覆盖。该目录已在
+.gitignore 中忽略，不随仓库提交。"""
 
 LTP_DEVICE = "cpu"
 """LTP 推理设备：cpu / gpu / gpu:N / cuda / cuda:N / auto。默认 cpu。
@@ -491,3 +494,118 @@ SDP = "sdp"
 """语义依存分析树"""
 SDPG = "sdpg"
 """语义依存分析图"""
+
+# ---- 新句法后端（extract 迁移）----
+# 生产新链路默认 Stanza；旧 LTP 入口需要显式 --nlp-backend ltp。
+NLP_BACKEND = os.environ.get("EXTRACT_NLP_BACKEND") or "stanza"
+"""默认句法后端：stanza / spacy。缺省不是 ltp。"""
+NLP_DEVICE = "cpu"
+"""后端推理设备：cpu / cuda / cuda:N / auto。"""
+NLP_INPUT_MAX_CHARS = 5000
+"""预分块结果上限；超限块丢弃并报告，不等同于句长上限。"""
+NLP_WORKERS = 1
+"""NLP 推理执行者数量；默认单实例串行。"""
+NLP_PREFETCH_BATCHES = 1
+"""在 LLM/规则筛选期间允许预取的 NLP 批次数。"""
+NLP_BATCH_SIZE = 32
+"""后端批处理大小。"""
+STANZA_LANG = "zh-hans"
+"""Stanza 语言代码。"""
+STANZA_PACKAGE = "default"
+"""Stanza package 名称；实际解析到的处理器会写入签名。"""
+SPACY_MODEL = "zh_core_web_sm"
+"""spaCy 中文模型名；仅 spaCy 后端需要。"""
+
+SPACY_MODEL_DIR = os.environ.get("SPACY_MODEL_DIR") or str(
+    _PROJECT_ROOT / "spacy_models"
+)
+"""spaCy 模型数据目录，默认项目根目录下的 spacy_models/。
+
+`download_spacy_models.py` 会把官方 wheel 中的模型数据解压到
+`spacy_models/<模型名>/`。extract 使用 spaCy 后端时首次需要模型会自动下载；
+也可用 SPACY_MODEL_DIR 环境变量覆盖。该目录已在 .gitignore 中忽略。"""
+
+# ---- 词网资源与语义策略 ----
+WORDNET_DATA_DIR = os.environ.get("WN_DATA_DIR") or str(_PROJECT_ROOT / "wn_data")
+"""wn/OMW 词网的本地数据目录，默认项目根目录下的 wn_data/。
+
+目录内包含 ``wn.db``（wn 客户端导入后的 SQLite 库）、``downloads/``（原始归档缓存，
+内含各子词网的 LICENSE）与 ``resources.json``（来源清单）。首次按语言使用时通过
+``wn.download`` 自动下载；也可用 WN_DATA_DIR 环境变量覆盖。该目录已在 .gitignore
+中忽略。"""
+
+WORDNET_ANCHOR_LEXICON = "omw-en:2.0"
+"""跨语言根概念锚定与上位关系扩展所用的英文词网（固定版本，保证可复现）。
+
+OMW 的多数非英语词网只提供词条与 ILI 链接，上位关系由英文词网提供；因此
+查询非英语词条时必须同时加载本词网作为 ``expand`` 词网。
+"""
+
+WORDNET_CILI_RESOURCE = "cili:1.0"
+"""跨语言概念索引（CILI）资源标识。
+
+``download_wn_models.py`` 默认一并安装，用于把词网引用的 ILI 从 PRESUPPOSED
+升级为 ACTIVE，并保留 ILI 释义与状态；语义闸门本身只比较 ILI 标识，不依赖它。
+"""
+
+SEMANTIC_OOV_POLICY = "uncertain"
+"""词网查不到词条时的默认策略：``uncertain``（记为疑惑并放行）/ ``reject``。"""
+
+SEMANTIC_SKIP_UPOS = frozenset({"PROPN", "PRON"})
+"""这些词性跳过语义校验：专名与代词不依赖词网义项，交给专名/指代规则处理。"""
+
+
+TOKEN_SPLIT_CONFIG = "config_files/localization/split_rules.json5"
+"""方位词分词修正/保护词配置的默认路径（兼容别名；业务代码请用 token_split_config_path）。
+
+该常量只保留方位词的兼容别名；各语料类型实际使用的默认路径由
+``token_split_config_path`` 解析。"""
+
+TOKEN_SPLIT_CONFIG_FILENAME = "split_rules.json5"
+"""各语料类型配置目录下的分词修正文件名；某类型目录没有这张表时跳过切分。"""
+
+
+def token_split_config_path(corpus_type: str | None = None) -> str | None:
+    """返回该语料类型默认的分词修正表候选路径
+
+    类型解析复用 corpus_metadata（中文名、localization/location/loc 等别名统一规范化），
+    避免这里再维护一份别名表。方位词与趋向动词都返回各自配置目录下的
+    ``split_rules.json5``；返回路径只作候选，调用方必须按「文件不存在即跳过」处理。
+    目前只有方位词的配置目录实际放了这张表，趋向动词缺失时仍按空配置运行。
+
+    Args:
+        corpus_type (str | None): 语料类型（中文名或别名）；None 按默认类型（方位词）
+
+    Returns:
+        str | None: 该类型的默认表候选路径；未知类型由 normalize_corpus_type 报错
+    """
+    from corpus_metadata import CORPUS_TYPE_DIRS, normalize_corpus_type
+
+    kind = normalize_corpus_type(corpus_type)
+    return f"config_files/{CORPUS_TYPE_DIRS[kind]}/{TOKEN_SPLIT_CONFIG_FILENAME}"
+
+
+def role_lexeme_path(corpus_type: str | None = None) -> str:
+    """返回该语料类型默认的语义角色/词网根概念配置路径。
+
+    与分词修正表不同，``role_lexeme.json5`` 是语义闸门的必需配置：文件缺失
+    会在闸门初始化时明确报错，而不是静默跳过语义检查。
+    """
+    from corpus_metadata import CORPUS_TYPE_DIRS, normalize_corpus_type
+
+    kind = normalize_corpus_type(corpus_type)
+    return f"config_files/{CORPUS_TYPE_DIRS[kind]}/{ROLE_LEXEME_FILENAME}"
+
+
+SEMANTIC_WORD_CACHE_MAX_SIZE = 10000
+"""词网查询结果缓存上限（按语言/词网/词性/政策区分）。"""
+SEMANTIC_ANCESTOR_CACHE_MAX_SIZE = 10000
+"""词网上位路径缓存上限。"""
+EXTRACT_SCHEMA_VERSION = "3.0"
+"""新语料记录 schema 版本（与 ``extract.records.SCHEMA_VERSION`` 同一口径）。
+
+2.1：语义闸门从 HowNet 迁移到 Open Multilingual Wordnet；新增 lemma/upos 证据与
+      ``uncertain``（词网查不到、记为疑惑并放行）标记。
+3.0：句子 + 候选数组；每个候选记录 role_extract / lexeme_check / screening 三阶段，
+      主文件保留所有发现的候选，不再用 match_tree/grounding/verdicts 分块表达。
+"""

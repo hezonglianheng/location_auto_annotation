@@ -50,6 +50,8 @@ replace 句对 JSONL
 
 **输入**：[`replace`](../replace/README.md) 生成的 1.0 句对 JSONL。正式图会复核两侧逐词判定、关注词位置、文本切片和单位置替换关系，不只信任 `pair_screening.status`。
 
+模型输入使用句对顶层 `raw_sentence` / `replacement_raw_sentence`（保留原文空白与标点）；`pair.a/b.slice` 仍是 token 列表。旧句对没有 raw 时回退 `pair.a/b.sentence`（即 `join_slice(slice)`）。单句图与改写诊断图同理：记录有 `raw_sentence` 用原文，旧记录才拼接 token。
+
 **输出**：正式结果的 `schema_version="1.3"`，`annotation_mode` 标明所用链路。
 
 | 信息 | 主要字段或文件 |

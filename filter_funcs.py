@@ -73,6 +73,45 @@ def content_hash(text: str | Iterable[str]) -> str:
     return hashlib.sha1(normalize(body).encode("utf-8")).hexdigest()[:12]
 
 
+def token_char_spans(text: str, tokens: Iterable[str]) -> list[tuple[int, int]] | None:
+    """按 token 顺序在原文里定位每个 token 的半开字符区间；定位不了返回 None
+
+    只允许 token 之间和句尾出现空白，token 本身按字面匹配。这是把 **token 下标**
+    与 **原文字符偏移** 对齐的唯一入口：
+
+    - 成功时返回值与 tokens 等长；重复词也各自对应到它那一次出现，不会把第二个
+      「上」的 span 错配到第一个「上」上；
+    - token 顺序、数量或空白条件不满足时返回 None，调用方据此决定是否退回
+      ``raw == join_slice(tokens)`` 的旧口径，而不是猜位置。
+
+    例：``token_char_spans("上 上", ["上", "上"]) == [(0, 1), (2, 3)]``。
+    """
+    if not isinstance(text, str) or isinstance(tokens, str) or tokens is None:
+        return None
+    try:
+        token_list = list(tokens)
+    except TypeError:
+        return None
+    spans: list[tuple[int, int]] = []
+    position = 0
+    for token in token_list:
+        if not isinstance(token, str) or not token:
+            return None
+        found = text.find(token, position)
+        if found < 0:
+            return None
+        gap = text[position:found]
+        if gap and not gap.isspace():
+            return None
+        spans.append((found, found + len(token)))
+        # 从 token 末尾继续找下一个：空 gap 表示两个 token 紧邻，也合法。
+        position = found + len(token)
+    tail = text[position:]
+    if tail and not tail.isspace():
+        return None
+    return spans
+
+
 def positive_line(value) -> int | None:
     """把行号字段收成正整数；bool、0、负数、非数字一律不认。"""
     if isinstance(value, bool):

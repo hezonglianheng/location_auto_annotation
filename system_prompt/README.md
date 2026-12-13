@@ -41,11 +41,13 @@
 本节的提示语路径相对 `system_prompt/`；`config_files/…` 按项目根路径给出。
 
 - `single` 是诊断图，复用 pair 的 `FeatureAgent`（flat/deep/未填兜底）和 `SchemaAgent`，不另建提示词副本。
-- `extract/screen_localization.txt`、`extract/screen_direction.txt` 是上游筛选模板；reality/semantic 诊断回退也复用它们。
-- `extract/judgement_criteria.txt` 是筛选模板注入的语法/空间自洽判据片段。
-- `config_files/localization/reality.txt`、`config_files/direction/reality.txt` 是按词性分组的空间判据片段，
-  由筛选模板注入；正式三条标注链路不注入这些判据、不重筛。
-- `extract/semantic.txt` 保留原文件名，是旧资源而非三条正式标注主提示词；当前 `SemanticAgent` 使用筛选模板。
+- `extract/judgement_criteria.txt` 是上游筛选与判定的唯一模板：句法语义（`grammar_semantic`）、
+  可提取性（`extractable`）两项；reality/semantic 诊断回退也复用同一份。
+- `extractable` 段不写在模板里，由 `config_files/localization/extractable.txt`、
+  `config_files/direction/extractable.txt` 在执行时注入（占位符 `{{extractable}}`），按词性分组；
+  正式三条标注链路不注入这些判据、不重筛。
+- `extract/semantic.txt` 保留原文件名，是旧资源而非三条正式标注主提示词；当前 `SemanticAgent` 使用筛选模板，
+  该文件正文只保留旧口径对照说明。
 
 ## 示例来源（不按链路复制）
 

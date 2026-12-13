@@ -28,7 +28,7 @@
    │
    ▼ 1. extract   切句 ─▶ 词表初筛 ─▶ LTP 分析 ─▶ 规则 & 词网筛选 ─▶ LLM 逐词筛选
    │              产出：候选原句 JSONL（含目标词三元组与筛选状态）
-   ▼ 2. replace   单位置机械替换（alter_rules.json5）─▶ LLM 双侧语法与空间义检查
+   ▼ 2. replace   单位置机械替换（alter_rules.json5）─▶ LLM 双侧句法语义与空间义检查
    │              产出：候选句对 JSONL（pair_schema_version = "1.0"）
    ▼ 3. annotate  准入合格句对 ─▶ 空间特征 ─▶ 图式匹配 ─▶ 同义判断 / 多模型投票
                   产出：正式标注 JSONL（schema_version = "1.3"）+ CSV + Summary

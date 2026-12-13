@@ -9,7 +9,7 @@
 - 按标点和空白切句，过滤不符合长度要求的片段。
 - 用词表和 LTP 分析结果匹配语言学规则，定位句中的目标词。
 - 整理“目标物、参照物、动词”等空间角色，并用 Open Multilingual Wordnet 检查其语义。
-- 通过大语言模型（LLM）检查目标词所在句子的语法、空间义与自洽性。
+- 通过大语言模型（LLM）检查目标词所在句子的句法语义、空间义与自洽性。
 - 保存候选句、逐词判定和提取统计，便于复查或补筛。
 
 ## 实现流程
@@ -50,7 +50,7 @@
 | `candidates[]` | 本句发现的每个目标词位置；`index` 是候选序号，`token_index` 是分词下标，`span` 是字符区间 |
 | `candidates[].role_extract` | `status`、实际句法后端 `tools`、`roles`（figure/ground/event）、`rule` |
 | `candidates[].lexeme_check` | 词网检查三态 `status` 与逐角色 `records` |
-| `candidates[].screening` | `status`、`grammar`、`semantic`（原空间自洽判定）、`extractable` 与理由 |
+| `candidates[].screening` | `status`、`grammar_semantic`（句法语义是否合理）及 `grammar_semantic_reason`、`extractable`（空间义与空间自洽）及 `extractable_reason` |
 | `candidates[].attempts` | 规则/变体回退过程，保留每次结构解与检查结果 |
 
 `screening.status` 分为 `pass`、`fail`、`skip`、`no_llm`、`limit`、`error`。**保存下来不等于筛选合格**：只有 `role_extract` 与 `lexeme_check` 都通过、且筛选为 `pass`/`no_llm` 的候选才进入抽样、替换与标注；`skip` 表示前序步骤未通过。同一句里一个位置出错不会阻塞其他已通过位置。提取结束后另在项目根目录的 `log/` 中写入统计日志。

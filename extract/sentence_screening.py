@@ -8,22 +8,30 @@
     sentence_screening.py（本文件）
         提示语映射、user message 拼装、结构化输出、并发与失败降级。
 
-为什么按词类型分两份提示语：
+为什么按词类型注入不同的 extractable 判据：
     方位词（上/里/旁/东…）要看的是「是不是在说一处位置、是不是方位短语/处所成分」；
     趋向动词（上/下/进/出来…）要看的是「是不是真的表示位移方向，还是时体/结果/引申用法」。
-    两类判据不同，所以正文分别放在
-        system_prompt/extract/screen_localization.txt   （方位词）
-        system_prompt/extract/screen_direction.txt      （趋向动词）
-    里，由用户填写。两份模板都用两个共享判据占位符拼装：
-        {{judgement_criteria}}  ← system_prompt/extract/judgement_criteria.txt（语法 + 空间自洽）
-        {{spatial_criteria}}    ← config_files/<类型>/reality.txt（本类语料的空间判据片段）
-    all_in_one 注入的是同两个文件，因此筛选、agent 与一次性调用不会各写一套判据。文件为空时本模块**不建模型、不发请求**，记录原样通过——这样默认行为
+    句法语义（grammar_semantic）判据写在
+        system_prompt/extract/judgement_criteria.txt
+    的模板里；按词类不同的 extractable 判据由占位符注入：
+        {{extractable}}    ← config_files/<类型>/extractable.txt（本类语料的提取判据片段）
+    all_in_one 注入的是同一份模板与同一份配置，因此筛选、agent 与一次性调用不会各写一套判据。文件为空时本模块**不建模型、不发请求**，记录原样通过——这样默认行为
     与加筛选之前完全一致，填好提示语后自动生效。
+
+    两项的分工（研究口径）：
+        grammar_semantic  整句的句法语义是否合理：语法通顺 + 一般语义完整/自洽
+                          （内容混杂、内容残缺等），不含句子里的空间关系是否合理；
+        extractable       本类语料认定的空间信息，以及空间语义是否自洽（内容不变）。
+    两项允许重叠：空间关系不合理只影响 extractable，不影响 grammar_semantic；这是
+    有意保留的设计，不要在程序或提示语里加互斥、蕴含或自动纠正。
 
 输出的形式化：
     每个目标词一条判定：``{"index", "word", "extractable": True/False,
-    "grammatical": True/False/None, "spatial_coherent": True/False/None,
-    "reason", "grammar_reason", "spatial_reason", "source"}``；
+    "grammar_semantic": True/False/None, "extractable_reason", "grammar_semantic_reason", "source"}``；
+    ``extractable_reason`` 说明 extractable 的依据，``grammar_semantic_reason`` 说明句法语义的依据。
+    旧语料与旧提示语的 ``grammatical`` + ``semantic``/``spatial_coherent`` 仍用旧键，
+    读取统一走 :func:`grammar_semantic_value` / :func:`grammar_semantic_reason`
+    （实现见 :mod:`extract.records`）。
     一条记录汇总在 ``record["screening"]`` 里：
         status       true = LLM 判真（进入判定工作流）
                      false = LLM 判假（落盘，但不进入判定）
@@ -36,11 +44,11 @@
     所有记录都会落盘；判定工作流按 ``screening_status`` 只取 true/no_llm。
 
 与 agent 判定的关系：
-    ``extractable`` / ``grammatical`` / ``spatial_coherent`` 是**同一份实现**给 agent 链路用的三项
-    判定。``spatial_tools.pick_focus_words`` 会把本位置的 verdict 挂到关注词上（``screening``），
-    ``RealityAgent`` 据此给 ``is_spatial_scene``，``SemanticAgent`` 据此给 ``grammar_ok`` /
-    ``spatial_ok``，不再各自维护一套提示语与判据。旧语料没有 screening 时，两者才回退到
-    ``build_item_content`` + 本模块的提示语（与筛选逐字同一实现）。
+    ``extractable`` / ``grammar_semantic`` 是**同一份实现**给 agent 链路用的两项判定。
+    ``spatial_tools.pick_focus_words`` 会把本位置的 verdict 挂到关注词上（``screening``），
+    ``RealityAgent`` 据此给 ``is_spatial_scene``，``SemanticAgent`` 据此给 ``is_fluent``
+    （即合并后的句法语义结论），不再各自维护一套提示语与判据。旧语料没有 screening 时，
+    两者才回退到 ``build_item_content`` + 本模块的提示语（与筛选逐字同一实现）。
 
 批量请求：
     一次 LLM 请求最多放入 ``config.SCREEN_BATCH_SIZE`` 条「句子 + 目标词」判定项，模型按
@@ -72,6 +80,9 @@ import config
 import utils
 from corpus_metadata import SCREEN_PROMPT_FILES
 from extract import screening_metrics
+from extract.records import (
+    extractable_reason, grammar_semantic_reason, grammar_semantic_value, normalize_screening_reasons,
+)
 from pipeline_utils import prune_tree
 
 SCREENING_TRUE = "true"
@@ -101,13 +112,32 @@ JUDGEMENT_SCREENING_STATUSES = frozenset({SCREENING_TRUE, SCREENING_NO_LLM})
 """判定工作流只接受这两类语料"""
 
 
+GRAMMAR_SEMANTIC_KEY = "grammar_semantic"
+"""合并后的句法语义判定键名（原 ``grammatical`` + ``semantic``）。
+
+新模型输出、新落盘判定只用这个键；旧语料/旧提示语里的 ``grammatical`` + ``semantic``
+（或 ``spatial_coherent``）仍要能读，统一走 :func:`grammar_semantic_value` /
+:func:`grammar_semantic_reason`，不要在各处另写回退。
+"""
+GRAMMAR_SEMANTIC_REASON_KEY = "grammar_semantic_reason"
+"""句法语义理由的规范键名（原 ``grammar_reason`` + ``semantic_reason``）"""
+
+
 def verdict_status(verdict: dict | None) -> str:
-    """逐位置严格准入：空间义、语法、空间自洽均明确为真才通过。"""
+    """逐位置严格准入：空间可提取性与句法语义均明确为真才通过。
+
+    旧 verdict 的 ``grammatical`` + ``semantic``/``spatial_coherent`` 由
+    :func:`grammar_semantic_value` 按原口径合并（任一明确为假即假），因此旧语料的
+    true/false 状态不变。
+    """
     verdict = verdict or {}
     source = verdict.get("source")
     if source in (SCREENING_ERROR, SCREENING_LIMIT, SCREENING_NO_LLM):
         return source
-    values = [verdict.get(key) for key in ("extractable", "grammatical", "spatial_coherent")]
+    values = [
+        verdict.get("extractable"),
+        grammar_semantic_value(verdict),
+    ]
     if any(value is False for value in values):
         return SCREENING_FALSE
     if all(value is True for value in values):
@@ -143,33 +173,32 @@ _PROGRESS_LOCK = threading.Lock()
 
 
 class ExtractionVerdict(ClosedModel):
-    """单条判定结果：空间可提取性、语法、空间自洽三项分开判（批处理里的每个 item 仍是这个形状）
+    """单条判定结果：空间可提取性、句法语义两项分开判（批处理里的每个 item 仍是这个形状）
 
-    三项在**同一次调用**里给出，agent 链路直接读这份结果，不再各问一遍：
-        extractable      这个句子里的这个待提取词是否表达了本类语料认定空间信息、是否值得提取
-                         （即原筛选的 true/false，RealityAgent 用它当 is_spatial_scene）
-        grammatical      语法是否通顺、语义是否完整（SemanticAgent 用它当 grammar_ok）
-        spatial_coherent 句中的空间关系是否自洽（SemanticAgent 用它当 spatial_ok）
-    后两项允许为 None：旧提示语/旧模型没给时按“未判出”处理，不默认成 true。
+    两项在**同一次调用**里给出，agent 链路直接读这份结果，不再各问一遍：
+        extractable       这个句子里的这个待提取词是否表达本类语料认定的空间信息、
+                          空间语义是否自洽、是否值得提取
+                          （即筛选的 true/false，RealityAgent 用它当 is_spatial_scene）
+        grammar_semantic  整句的句法语义是否合理：语法通顺 + 一般语义完整/自洽
+                          （内容混杂、内容残缺等），不含空间关系是否合理
+                          （SemanticAgent 用它当 is_fluent）
+    合并项允许为 None：旧提示语/旧模型没给时按“未判出”处理，不默认成 true。
     """
 
     extractable: bool = Field(
-        description="这个句子里的这个待提取词是否能够被提取：能提取为 true，不能为 false"
+        description="这个句子里的这个待提取词是否表达了本类语料认定的空间信息、空间语义是否自洽："
+        "能提取为 true，不能为 false"
     )
-    grammatical: bool | None = Field(
+    grammar_semantic: bool | None = Field(
         default=None,
-        description="该句语法是否通顺、语义是否完整：成分残缺、搭配不当、语序错乱、虚词误用、"
-        "结构杂糅等为 false；这一项只看语法，与空间关系合不合理无关",
+        description="该句的句法语义是否合理：语法不通顺（成分残缺、搭配不当、语序错乱、虚词误用、"
+        "结构杂糅）或语义不完整/不自洽（内容混杂、内容残缺）为 false；"
+        "这一项只看句子本身，与句中空间关系合不合理无关",
     )
-    spatial_coherent: bool | None = Field(
-        default=None,
-        description="该句描述的空间关系、方向、位置、位移是否自洽：搭配矛盾、多个空间信息互相冲突"
-        "（如“桌子外的咖啡杯”“她回头看着身前的男人”）为 false；这一项只看空间自洽，"
-        "与句子是不是空间用法无关",
+    extractable_reason: str = Field(
+        description="extractable 这一项的判断依据，需结合句子中该词的用法与前序步骤提取到的相关成分"
     )
-    reason: str = Field(description="判断依据，需结合句子中该词的用法与前序步骤提取到的相关成分")
-    grammar_reason: str = Field(default="", description="语法这一项的判断依据")
-    spatial_reason: str = Field(default="", description="空间自洽这一项的判断依据")
+    grammar_semantic_reason: str = Field(default="", description="句法语义这一项的判断依据")
 
 
 class BatchExtractionItem(ExtractionVerdict):
@@ -245,47 +274,51 @@ def prompt_name(kind: str) -> str:
 
 
 _CONFIG_DIRS = {"方位词": "localization", "趋向动词": "direction"}
-"""词类型 -> config_files/ 下的目录名（只用于取 spatial 判据片段）"""
+"""词类型 -> config_files/ 下的目录名（取 extractable 判据片段用）"""
 
 
 def prompt_path(kind: str) -> Path:
     """该类语料的筛选/判定提示语路径（agent 的 a 侧回退也读这一份）
 
     ``prompt_name`` 自带模块子目录（extract/，见 corpus_metadata.SCREEN_PROMPT_FILES），
-    所以直接交给 utils.prompt_path 拼接即可。
+    所以直接交给 utils.prompt_path 拼接即可。两类语料共用同一份模板，路径相同。
     """
     return utils.prompt_path(prompt_name(kind))
 
 
-def spatial_criteria_path(kind: str) -> Path:
-    """该类语料的空间判据片段（config_files/<类型>/reality.txt）
+def extractable_path(kind: str) -> Path:
+    """该类语料的可提取判据片段（config_files/<类型>/extractable.txt）
 
-    screen_<类型>.txt 与 reality/semantic 诊断 agent 共用这份空间判据；
+    模板里的 ``{{extractable}}`` 由它注入；筛选与诊断 agent 共用这一份判据，
     正式 pair/synonym/all_in_one 读取合格句对，不再注入判据或重新筛选。
     """
     directory = _CONFIG_DIRS.get(kind)
     if directory is None:
-        raise ValueError(f"没有为词类型 {kind!r} 配置空间判据目录；可用：{'、'.join(_CONFIG_DIRS)}")
-    return Path(config._PROJECT_ROOT) / "config_files" / directory / "reality.txt"
+        raise ValueError(f"没有为词类型 {kind!r} 配置可提取判据目录；可用：{'、'.join(_CONFIG_DIRS)}")
+    return Path(config._PROJECT_ROOT) / "config_files" / directory / "extractable.txt"
 
 
 def load_system_prompt(kind: str) -> str:
-    """读该类语料的共享提示语并渲染两个判据占位符；空文件返回空串
+    """读该类语料的判定模板并渲染 extractable 判据占位符；空文件返回空串
 
     占位符：
-        ``{{judgement_criteria}}``  语法 + 空间自洽（system_prompt/extract/judgement_criteria.txt）
-        ``{{spatial_criteria}}``    本类语料的空间判据片段（config_files/<类型>/reality.txt）
-    两个占位符是“同一份正文只写一次”的落点：语料筛选与诊断回退读取同一份筛选模板。
+        ``{{extractable}}``  本类语料的提取判据片段（config_files/<类型>/extractable.txt）
+    模板本身（句法语义 grammar_semantic 一段判据）两类语料共用，只写一次；按词类不同的
+    提取判据由这份配置注入。语料筛选与诊断回退读取同一份模板。
+
+    模板或判据片段有一份为空（或只有空白）时返回空串：筛选项的「可提取」一段没有正文，
+    相当于判据没填完，此时不建模型、不发请求（与 cli 帮助里「两个文件都有正文才调模型」
+    的说法一致）。文件不存在仍按配置错误抛 FileNotFoundError。
     """
     template = utils.read_prompt_path(prompt_path(kind))
     if not template.strip():
         return ""
+    extractable = utils.read_prompt_path(extractable_path(kind))
+    if not extractable.strip():
+        return ""
     return utils.render_prompt(
         template,
-        {
-            "judgement_criteria": utils.read_prompt("extract/judgement_criteria"),
-            "spatial_criteria": utils.read_prompt_path(spatial_criteria_path(kind)),
-        },
+        {"extractable": extractable},
         source=f"{prompt_name(kind)}.txt",
     )
 
@@ -304,12 +337,26 @@ def build_item_content(
 
     ``index_note`` 用来改写「分词结果里的下标」那句：改写句是重新分词的，下标属于原句，
     这时传一句说明，不让模型拿旧下标去数改写句的 token。
+
+    与系统提示语一致：只判 ``grammar_semantic``（整句句法语义）与 ``extractable``
+    （本类空间信息 + 空间语义自洽）两项；``extractable_reason`` 对应 extractable，
+    ``grammar_semantic_reason`` 对应句法语义。
     """
     word = (target or {}).get("word", "")
     index = (target or {}).get("index")
-    related = json.dumps(tree if tree is not None else [], ensure_ascii=False, sort_keys=True)
+    tree_value = tree if tree is not None else []
+    related = json.dumps(tree_value, ensure_ascii=False, sort_keys=True)
     methods = "、".join(str(item) for item in filter_methods or ()) or "（无）"
     index_text = f"（分词结果里的下标 {index}）" if index_note is None else f"（{index_note}）"
+    # v3 候选记录不保存匹配树；空数组不能再被描述成“含该词及其修饰/搭配成分”，
+    # 否则模型会去分析一棵并不存在的树。
+    if tree_value:
+        tree_line = (
+            "前序步骤提取出的匹配树（JSON，只作定位线索，可能不含全部修饰/搭配成分）："
+            f"{related}\n"
+        )
+    else:
+        tree_line = "前序步骤没有提供匹配树；以句中的实际用词定位待提取的词。\n"
     role_line = ""
     if isinstance(grounding, dict):
         # 只把与当前待提取词同下标的那一条整理结果交给模型，避免同句其他词的
@@ -337,12 +384,14 @@ def build_item_content(
         f"待提取的句子：{sentence}\n"
         f"待提取的词：{word}{index_text}\n"
         f"前序步骤命中的规则：{methods}\n"
-        f"前序步骤提取出的匹配树（JSON，含该词及其修饰/搭配成分）：{related}\n"
+        f"{tree_line}"
         f"{role_line}"
-        "请分别判断：grammatical（语法是否通顺、语义是否完整）、"
-        "spatial_coherent（句中的空间关系是否自洽）、"
-        "extractable（这个句子里的这个待提取词是否能够被提取）；"
-        "只按结构化输出的字段作答，reason/grammar_reason/spatial_reason 说明各自依据。"
+        "请分别判断：grammar_semantic（整句的句法语义是否合理：语法通顺、语义完整自洽；"
+        "不判句中空间关系是否符合现实）、"
+        "extractable（这个句子里的这个待提取词是否表达本类语料认定的空间信息、"
+        "空间语义是否自洽）；"
+        "只按结构化输出的字段作答，extractable_reason 说明 extractable 的依据，"
+        "grammar_semantic_reason 说明句法语义的依据。"
     )
 
 
@@ -369,11 +418,9 @@ def verdict_for_target(record: dict, index, word: str | None = None) -> dict | N
             "index": verdict.get("index"),
             "word": verdict.get("word"),
             "extractable": verdict.get("extractable"),
-            "grammatical": verdict.get("grammatical"),
-            "spatial_coherent": verdict.get("spatial_coherent"),
-            "reason": verdict.get("reason") or "",
-            "grammar_reason": verdict.get("grammar_reason") or "",
-            "spatial_reason": verdict.get("spatial_reason") or "",
+            "grammar_semantic": grammar_semantic_value(verdict),
+            "extractable_reason": extractable_reason(verdict),
+            "grammar_semantic_reason": grammar_semantic_reason(verdict),
             "source": verdict.get("source") or "screening",
         }
     return None
@@ -454,7 +501,7 @@ def annotate_no_llm(
             "status": SCREENING_NO_LLM,
             "extractable": None,
             "verdicts": [],
-            "reason": reason,
+            "extractable_reason": reason,
         }
     return rows
 
@@ -707,8 +754,8 @@ class SentenceScreener:
         lines.append("")
         lines.append(
             "请把上述每条语料的判断结果放进 results：每个 item_id 恰好一条；"
-            "extractable、grammatical、spatial_coherent 都要给布尔值，"
-            "reason / grammar_reason / spatial_reason 分别说明依据。"
+            "extractable、grammar_semantic 都要给布尔值，"
+            "extractable_reason 说明 extractable 的依据，grammar_semantic_reason 说明句法语义的依据。"
         )
         return "\n".join(lines)
 
@@ -788,7 +835,7 @@ class SentenceScreener:
                 self._stats["error_items"] += len(tasks)
                 self._record_request_locked(elapsed, usage, failed=True)
             return [
-                {"extractable": None, "reason": f"调用失败：{exc!r}", "source": "error"}
+                {"extractable": None, "extractable_reason": f"调用失败：{exc!r}", "source": "error"}
                 for _ in tasks
             ]
 
@@ -802,16 +849,14 @@ class SentenceScreener:
                 continue
             by_id[item_id] = {
                 "extractable": bool(item.extractable),
-                "grammatical": item.grammatical,
-                "spatial_coherent": item.spatial_coherent,
-                "reason": item.reason,
-                "grammar_reason": item.grammar_reason,
-                "spatial_reason": item.spatial_reason,
+                "grammar_semantic": item.grammar_semantic,
+                "extractable_reason": item.extractable_reason,
+                "grammar_semantic_reason": item.grammar_semantic_reason,
                 "source": "llm",
             }
-            if item.grammatical is None or item.spatial_coherent is None:
+            if item.grammar_semantic is None:
                 by_id[item_id]["source"] = "error"
-                by_id[item_id]["reason"] = "模型未完整给出语法和空间自洽判定；" + item.reason
+                by_id[item_id]["extractable_reason"] = "模型未给出句法语义判定；" + item.extractable_reason
 
         missing = [item_id for item_id in range(len(tasks)) if item_id not in by_id]
         # 延迟包含响应解析与 item_id 校验；失败/非法批也进入分布。
@@ -832,7 +877,7 @@ class SentenceScreener:
             if missing:
                 detail.append(f"缺少 item_id {missing}")
             reason = "批量响应不完整（" + "；".join(detail) + "），整批保留落盘、不进入判定"
-            return [{"extractable": None, "reason": reason, "source": "error"} for _ in tasks]
+            return [{"extractable": None, "extractable_reason": reason, "source": "error"} for _ in tasks]
 
         incomplete = sum(1 for value in by_id.values() if value.get("source") == "error")
         with self._stats_lock:
@@ -968,7 +1013,7 @@ class SentenceScreener:
             if skipped:
                 limit_result = {
                     "extractable": None,
-                    "reason": (
+                    "extractable_reason": (
                         f"已达 LLM 筛选发送上限 {self.budget.max_items} 条，本条未送模型；"
                         "保留落盘、不进入判定"
                     ),
@@ -1033,8 +1078,8 @@ class SentenceScreener:
         if not self.enabled:
             return [
                 {"index": item["target"].get("index"), "word": item["target"].get("word"),
-                 "extractable": None, "grammatical": None, "spatial_coherent": None,
-                 "source": "no_llm", "reason": self.disabled_reason}
+                 "extractable": None, "grammar_semantic": None,
+                 "source": "no_llm", "extractable_reason": self.disabled_reason}
                 for item in items
             ]
         tasks = [
@@ -1131,7 +1176,7 @@ class SentenceScreener:
                     "status": SCREENING_ERROR,
                     "extractable": None,
                     "verdicts": [],
-                    "reason": "前序步骤没有提取到属于本词表的目标词，未送 LLM",
+                    "extractable_reason": "前序步骤没有提取到属于本词表的目标词，未送 LLM",
                 }
                 self._note_record_status(SCREENING_ERROR)
                 continue
@@ -1178,7 +1223,7 @@ class SentenceScreener:
         与 ``screen_rows`` 的区别：
         - 目标不是从 match_tree 重新推导全部目标词，而是**逐条复用原 verdict 的
           index/word**；因此 mixed 记录里已经成功的 llm verdict 不会被重跑；
-        - 未选中的 verdict 原样保留；
+        - 同行未选中的 verdict 只统一筛选理由键，保留原判定；
         - 只对真正重判过的行调用 ``_finalize_record``，其余行不动。
 
         该入口只供显式补判程序使用；筛选器未启用时直接报错，避免把未判记录
@@ -1243,6 +1288,9 @@ class SentenceScreener:
 
         results = self._resolve_tasks(tasks)
         updated = 0
+        for row_index in retried_rows:
+            row = rows[row_index]
+            row["screening"] = normalize_screening_reasons(row["screening"])
         for (row_index, verdict_index), result in zip(slots, results):
             verdicts = rows[row_index]["screening"]["verdicts"]
             old = verdicts[verdict_index]
@@ -1265,10 +1313,9 @@ class SentenceScreener:
                 history.append(
                     {
                         "source": result.get("source"),
-                        "reason": result.get("reason") or "",
+                        "extractable_reason": extractable_reason(result),
                         "extractable": result.get("extractable"),
-                        "grammatical": result.get("grammatical"),
-                        "spatial_coherent": result.get("spatial_coherent"),
+                        "grammar_semantic": grammar_semantic_value(result),
                     }
                 )
                 old["retry_history"] = history

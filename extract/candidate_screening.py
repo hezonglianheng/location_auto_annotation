@@ -1,7 +1,9 @@
 # encoding: utf8
 """v3 候选级筛选：只把双前序通过的位置送 LLM，并按候选原地更新状态。
 
-不裁树、不改候选顺序；模型字段在落盘时映射为 ``grammar`` / ``semantic``。
+不裁树、不改候选顺序；模型字段在落盘时映射为 ``grammar_semantic`` /
+``extractable``。旧判定（``grammatical`` / ``semantic``、``spatial_coherent``）
+的读取统一走 :mod:`extract.records` 的合并口径，本模块不另写回退。
 补判只处理选择器命中的候选，其余位置（含已通过项）保持原样。
 """
 
@@ -17,13 +19,11 @@ ROLE_STAGE = "role_extract"
 LEXEME_STAGE = "lexeme_check"
 EMPTY_SCREENING = {
     "status": "skip",
-    "grammar": None,
-    "semantic": None,
+    "grammar_semantic": None,
     "extractable": None,
     "source": "screening",
-    "reason": "前序步骤未通过，未送 LLM",
-    "grammar_reason": "",
-    "semantic_reason": "",
+    "extractable_reason": "前序步骤未通过，未送 LLM",
+    "grammar_semantic_reason": "",
 }
 
 
@@ -33,7 +33,7 @@ def new_screening(*, status: str = "skip", reason: str = "") -> dict[str, Any]:
     if status in {"error", "limit", "no_llm"}:
         block["source"] = status
     if reason:
-        block["reason"] = reason
+        block["extractable_reason"] = reason
     return block
 
 
@@ -154,7 +154,7 @@ def screen_candidates(
             )
         for (row, candidate_index), result in zip(slots, results):
             candidate = row["candidates"][candidate_index]
-            old = candidate.get("screening") if isinstance(candidate.get("screening"), dict) else {}
+            old = record_schema.normalize_screening_reasons(candidate["screening"])
             if not isinstance(result, dict):
                 raise RuntimeError(f"筛选返回非法结果：{result!r}")
             if result.get("index") != candidate.get("token_index") or result.get("word") != candidate.get("word"):
@@ -173,13 +173,14 @@ def screen_candidates(
                 history.append(
                     {
                         "source": result.get("source"),
-                        "reason": result.get("reason") or "",
+                        "extractable_reason": record_schema.extractable_reason(result),
                         "extractable": result.get("extractable"),
-                        "grammatical": result.get("grammatical"),
-                        "spatial_coherent": result.get("spatial_coherent"),
+                        "grammar_semantic": record_schema.grammar_semantic_value(result),
+                        "grammar_semantic_reason": record_schema.grammar_semantic_reason(result),
                     }
                 )
                 old["retry_history"] = history
+                candidate["screening"] = old
                 continue
             block = record_schema.screening_from_verdict(result)
             if history:

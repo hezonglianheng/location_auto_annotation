@@ -51,8 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-llm-screen",
         action="store_true",
-        help="关闭规则命中后的 LLM 筛选。默认开启，但只有 system_prompt/extract/screen_localization.txt "
-        "或 screen_direction.txt 填了正文时才真正调模型；提示语为空时自动跳过、记录原样输出",
+        help="关闭规则命中后的 LLM 筛选。默认开启，但只有 system_prompt/extract/judgement_criteria.txt "
+        "与 config_files/<类型>/extractable.txt 都有正文时才真正调模型；提示语为空时自动跳过、记录原样输出",
     )
     parser.add_argument(
         "--screen-model",

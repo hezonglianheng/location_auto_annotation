@@ -28,6 +28,17 @@ SCREENING_STATUSES = frozenset({"pass", "fail", "skip", "no_llm", "limit", "erro
 SUMMARY_PRIORITY = ("error", "limit", "pass", "no_llm", "fail", "skip")
 """只读汇总的优先级；落盘不写第二份准入开关。"""
 
+GRAMMAR_SEMANTIC = "grammar_semantic"
+"""合并后的句法语义判定键：原 ``grammatical``（语法）与 ``semantic``（一般语义）两项。"""
+GRAMMAR_SEMANTIC_REASON = "grammar_semantic_reason"
+"""合并后的句法语义理由键：原 ``grammar_reason`` 与 ``semantic_reason``。"""
+LEGACY_GRAMMAR_KEYS = ("grammatical", "grammar")
+"""旧判定的语法键：逐词 verdict 用 ``grammatical``，v3 落盘块用 ``grammar``。"""
+LEGACY_SEMANTIC_KEYS = ("semantic", "spatial_coherent")
+"""旧判定的语义键：v3 落盘块用 ``semantic``，更早的结果用 ``spatial_coherent``。"""
+LEGACY_GRAMMAR_REASON_KEYS = ("grammar_reason",)
+LEGACY_SEMANTIC_REASON_KEYS = ("semantic_reason", "spatial_reason")
+
 
 @functools.lru_cache(maxsize=1)
 def program_version() -> str:
@@ -180,6 +191,82 @@ def _bool_or_none(value: Any, field: str) -> None:
         raise ValueError(f"{field} 必须是布尔值或 null，收到 {value!r}")
 
 
+def _first_present(block: dict, keys: tuple[str, ...]):
+    """按顺序取第一个存在的键；显式 False/None 不能被当成缺键（不能用 or 链）"""
+    for key in keys:
+        if key in block:
+            return block[key]
+    return None
+
+
+def extractable_reason(block: Any) -> str:
+    """新键即使为空也优先；仅旧筛选记录回读 reason。"""
+    if not isinstance(block, dict):
+        return ""
+    value = block.get("extractable_reason", block.get("reason"))
+    return value if isinstance(value, str) else ""
+
+
+def normalize_screening_reasons(block: dict) -> dict:
+    """复制筛选判定及其历史，仅重命名筛选理由，不改原始证据和状态。"""
+    result = block.copy()
+    if "reason" in result:
+        result["extractable_reason"] = extractable_reason(result)
+        del result["reason"]
+    for key in ("retry_history", "verdicts"):
+        if isinstance(result.get(key), list):
+            result[key] = [
+                normalize_screening_reasons(item) if isinstance(item, dict) else item
+                for item in result[key]
+            ]
+    return result
+
+
+def grammar_semantic_value(block: Any) -> bool | None:
+    """读出一条判定/落盘块里的句法语义结论（只写新键，读取兼容旧键）。
+
+    - 新键 ``grammar_semantic`` 存在时以它为准：显式 False/None 不会被旧键翻掉。
+    - 只有旧键时按原准入口径合并：``grammatical``/``grammar`` 与
+      ``semantic``/``spatial_coherent`` 任一明确为 False 即 False，两者都为 True
+      才是 True，其余（缺键、None、脏值）一律 None。
+
+    旧键不要求成对出现：旧 ``verdict_status`` 对 ``grammatical=False`` 而语义键缺失
+    的输入本来就判 false，这里必须保持同一结论，不能把明确的 False 吞成 None。
+
+    旧键合并只是**历史准入状态的等价投影**，不代表用合并后的判据重判过旧语料：
+    旧 ``semantic`` 判的是空间自洽，新 ``grammar_semantic`` 判的是一般语义。
+    """
+    if not isinstance(block, dict):
+        return None
+    if GRAMMAR_SEMANTIC in block:
+        value = block[GRAMMAR_SEMANTIC]
+        return value if isinstance(value, bool) else None
+    grammar = _first_present(block, LEGACY_GRAMMAR_KEYS)
+    semantic = _first_present(block, LEGACY_SEMANTIC_KEYS)
+    if grammar is False or semantic is False:
+        return False
+    if grammar is True and semantic is True:
+        return True
+    return None
+
+
+def grammar_semantic_reason(block: Any) -> str:
+    """句法语义理由：新键优先，缺键时把旧的语法/语义两段理由拼起来。"""
+    if not isinstance(block, dict):
+        return ""
+    if isinstance(block.get(GRAMMAR_SEMANTIC_REASON), str):
+        return block[GRAMMAR_SEMANTIC_REASON]
+    parts = [
+        reason
+        for reason in (
+            _first_present(block, LEGACY_GRAMMAR_REASON_KEYS),
+            _first_present(block, LEGACY_SEMANTIC_REASON_KEYS),
+        )
+        if isinstance(reason, str) and reason.strip()
+    ]
+    return "；".join(parts)
+
+
 def _check_stage(candidate: dict, name: str, index: int) -> None:
     stage = candidate.get(name)
     if not isinstance(stage, dict):
@@ -244,22 +331,37 @@ def _check_screening(candidate: dict, index: int, migrated: bool) -> None:
     status = block.get("status")
     if status not in SCREENING_STATUSES:
         raise ValueError(f"候选 {index} 的 screening.status 非法：{status!r}")
-    for field in ("grammar", "semantic", "extractable"):
-        _bool_or_none(block.get(field), f"候选 {index} 的 screening.{field}")
-    if status == "pass" and not all(
-        block.get(field) is True for field in ("grammar", "semantic", "extractable")
-    ):
-        raise ValueError(f"候选 {index} 的 screening.status=pass 但三项未全部为 true")
-    if status == "fail" and not any(
-        block.get(field) is False for field in ("grammar", "semantic", "extractable")
-    ):
-        raise ValueError(f"候选 {index} 的 screening.status=fail 但三项没有 false")
+    new_shape = GRAMMAR_SEMANTIC in block
+    legacy_shape = any(key in block for key in (*LEGACY_GRAMMAR_KEYS, *LEGACY_SEMANTIC_KEYS))
+    if not new_shape and not legacy_shape:
+        raise ValueError(
+            f"候选 {index} 的 screening 缺少 {GRAMMAR_SEMANTIC}"
+            "（旧的 grammar + semantic 双键仍可读）"
+        )
+    if new_shape:
+        _bool_or_none(block.get(GRAMMAR_SEMANTIC), f"候选 {index} 的 screening.{GRAMMAR_SEMANTIC}")
+    else:
+        # 旧块里实际存在的键仍按原类型校验，避免脏值经合并被静默吞掉；
+        # 不要求两个旧键成对出现（旧验证也不要求，缺一个按未知处理）。
+        for key in (*LEGACY_GRAMMAR_KEYS, *LEGACY_SEMANTIC_KEYS):
+            if key in block:
+                _bool_or_none(block[key], f"候选 {index} 的 screening.{key}")
+    _bool_or_none(block.get("extractable"), f"候选 {index} 的 screening.extractable")
+    results = (block.get("extractable"), grammar_semantic_value(block))
+    if status == "pass" and not all(value is True for value in results):
+        raise ValueError(
+            f"候选 {index} 的 screening.status=pass 但 extractable 与 {GRAMMAR_SEMANTIC} 未全部为 true"
+        )
+    if status == "fail" and not any(value is False for value in results):
+        raise ValueError(
+            f"候选 {index} 的 screening.status=fail 但 extractable 与 {GRAMMAR_SEMANTIC} 没有 false"
+        )
     role = candidate.get("role_extract") or {}
     lexeme = candidate.get("lexeme_check") or {}
-    if status in {"pass", "fail"} and any(
-        block.get(field) is None for field in ("grammar", "semantic", "extractable")
-    ):
-        raise ValueError(f"候选 {index} 的 screening.status={status} 但三项存在 null")
+    if status in {"pass", "fail"} and any(value is None for value in results):
+        raise ValueError(
+            f"候选 {index} 的 screening.status={status} 但 extractable 或 {GRAMMAR_SEMANTIC} 为 null"
+        )
     if not migrated:
         if status in {"pass", "fail", "no_llm"} and (
             role.get("status") != "pass" or lexeme.get("status") != "pass"
@@ -422,28 +524,29 @@ def summary_status(record: dict) -> str:
 def screening_from_verdict(verdict: dict) -> dict[str, Any]:
     """把现有 ``screen_items`` 返回值映射成 v3 的 ``screening`` 块。
 
-    模型字段 ``grammatical`` / ``spatial_coherent`` 落盘为 ``grammar`` / ``semantic``；
-    ``semantic`` 就是原来的空间自洽判定，不增加第四项。
+    模型字段 ``grammar_semantic`` 落盘为同名键；旧判定/旧提示语的
+    ``grammatical`` + ``semantic``（或 ``spatial_coherent``）按原准入口径合并读取
+    （见 :func:`grammar_semantic_value`），落盘时不再保留两项旧键。
     """
-    grammar = verdict.get("grammatical")
-    semantic = verdict.get("spatial_coherent")
+    grammar_semantic = grammar_semantic_value(verdict)
+    grammar_semantic = grammar_semantic if isinstance(grammar_semantic, bool) else None
     extractable = verdict.get("extractable")
+    extractable = extractable if isinstance(extractable, bool) else None
     source = verdict.get("source") or "screening"
+    # 先归一化布尔类型再定状态：脏值不能被当成"非 None 且非 False"而混成 pass。
     if source in {"error", "limit", "no_llm"}:
         status = source
-    elif any(value is None for value in (grammar, semantic, extractable)):
+    elif grammar_semantic is None or extractable is None:
         status = "error"
-    elif any(value is False for value in (grammar, semantic, extractable)):
+    elif not grammar_semantic or not extractable:
         status = "fail"
     else:
         status = "pass"
     return {
         "status": status,
-        "grammar": grammar if isinstance(grammar, bool) else None,
-        "semantic": semantic if isinstance(semantic, bool) else None,
-        "extractable": extractable if isinstance(extractable, bool) else None,
+        "grammar_semantic": grammar_semantic,
+        "extractable": extractable,
         "source": source,
-        "reason": verdict.get("reason") or "",
-        "grammar_reason": verdict.get("grammar_reason") or "",
-        "semantic_reason": verdict.get("spatial_reason") or "",
+        "extractable_reason": extractable_reason(verdict),
+        "grammar_semantic_reason": grammar_semantic_reason(verdict),
     }

@@ -28,10 +28,14 @@ DEFAULT_CORPUS_TYPE = "方位词"
 """缺省语料类型：与默认语料 results/location_corpus.jsonl 同一口径"""
 
 SCREEN_PROMPT_FILES: dict[str, str] = {
-    "方位词": "extract/screen_localization",
-    "趋向动词": "extract/screen_direction",
+    "方位词": "extract/judgement_criteria",
+    "趋向动词": "extract/judgement_criteria",
 }
-"""词类型 -> system_prompt/ 下的提示语文件名（不含 .txt；含模块子目录 extract/）。"""
+"""词类型 -> system_prompt/ 下的提示语文件名（不含 .txt；含模块子目录 extract/）。
+
+两类语料共用同一份模板：模板的「句法语义是否合理（grammar_semantic）」一段判据通用，
+按词类不同的 extractable 判据不写在这里，由 config_files/<类型>/extractable.txt 注入。
+映射仍按词类型保留：命令行 ``--screen-kind``、rescreen 的选项与提示都从这组键派生。"""
 
 PAIR_CORPORA: dict[str, str] = {
     "方位词": "location_pairs.jsonl",

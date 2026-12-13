@@ -37,13 +37,11 @@ KIND_LABELS = {"方位词": "localization", "趋向词": "direction"}
 NEGATIVE_CANDIDATE_STATUSES = {"failed", "rejected", "skip", "skipped"}
 NO_LLM_SCREENING = {
     "status": "no_llm",
-    "grammar": None,
-    "semantic": None,
+    "grammar_semantic": None,
     "extractable": None,
     "source": "no_llm",
-    "reason": "",
-    "grammar_reason": "",
-    "semantic_reason": "",
+    "extractable_reason": "",
+    "grammar_semantic_reason": "",
 }
 
 
@@ -302,41 +300,21 @@ def _screening_from_verdict(
         # 缺失判定不能默认成 no_llm：那会让迁移记录直接进入下游。
         return {
             "status": "error",
-            "grammar": None,
-            "semantic": None,
+            "grammar_semantic": None,
             "extractable": None,
             "source": "error",
-            "reason": "旧记录缺少该位置的 LLM 判定，迁移无法恢复",
-            "grammar_reason": "",
-            "semantic_reason": "",
+            "extractable_reason": "旧记录缺少该位置的 LLM 判定，迁移无法恢复",
+            "grammar_semantic_reason": "",
         }
-    grammar = verdict.get("grammatical")
-    semantic = verdict.get("spatial_coherent")
-    extractable = verdict.get("extractable")
+    # 旧 verdict 的 grammatical + semantic/spatial_coherent 经契约合并；状态推导也复用
+    # 同一份实现，避免迁移与筛选/落盘对“缺键、null、脏值”的口径分叉。
     source = verdict.get("source") or (
         row_source if isinstance(row_source, str) and row_source else "screening"
     )
-    if source in {"error", "limit", "no_llm"}:
-        status = source
-    elif any(value is None for value in (grammar, semantic, extractable)):
-        status = "error"
-    elif any(value is False for value in (grammar, semantic, extractable)):
-        status = "fail"
-    else:
-        status = "pass"
-    block: dict[str, Any] = {
-        "status": status,
-        "grammar": grammar if isinstance(grammar, bool) else None,
-        "semantic": semantic if isinstance(semantic, bool) else None,
-        "extractable": extractable if isinstance(extractable, bool) else None,
-        "source": source,
-        "reason": verdict.get("reason") or "",
-        "grammar_reason": verdict.get("grammar_reason") or "",
-        "semantic_reason": verdict.get("spatial_reason") or "",
-    }
+    block = records.screening_from_verdict({**verdict, "source": source})
     if "retry_history" in verdict:
         block["retry_history"] = verdict["retry_history"]
-    return block
+    return records.normalize_screening_reasons(block)
 
 
 def _summarize_unassigned_attempts(
@@ -385,7 +363,7 @@ def _candidate_from_entry(
     tokens: list[str],
     token_spans: list[list[int]],
     attempts: list[dict],
-    row_source: Any,
+    row_screening: dict,
     line_no: int,
     index: int,
 ) -> tuple[dict, list[str]]:
@@ -508,6 +486,7 @@ def _candidate_from_entry(
         }
 
     verdict = entry["verdicts"][0][1] if entry["verdicts"] else None
+    row_source = row_screening.get("source")
     screening = _screening_from_verdict(verdict, row_source)
     if verdict is None:
         missing.append("missing_verdict")
@@ -519,6 +498,7 @@ def _candidate_from_entry(
     )
     if verdict is None and row_source in {"no_llm", "unfilled_prompt"}:
         # 旧记录明确未启用 LLM：no_llm 是真实状态，不算缺失。
+        screening["extractable_reason"] = records.extractable_reason(row_screening)
         incomplete = not (
             role_extract["status"] == "pass" and lexeme["status"] == "pass"
         )
@@ -554,7 +534,12 @@ def _build_record(
             raise _error(line_no, f"已是 v3 但不通过 validate_record：{exc}") from exc
         sources = record.get("sources") if isinstance(record.get("sources"), dict) else {}
         source_file = sources.get("source_file")
-        return record, {
+        migrated = record.copy()
+        migrated["candidates"] = [
+            {**candidate, "screening": records.normalize_screening_reasons(candidate["screening"])}
+            for candidate in record["candidates"]
+        ]
+        return migrated, {
             "line_no": line_no,
             "already_v3": True,
             "old_source_file": source_file,
@@ -656,8 +641,9 @@ def _build_record(
         )
 
     screening = record.get("screening")
-    row_source = screening.get("source") if isinstance(screening, dict) else None
-    verdicts = screening.get("verdicts") if isinstance(screening, dict) else None
+    if not isinstance(screening, dict):
+        screening = {}
+    verdicts = screening.get("verdicts")
     if verdicts is not None:
         if not isinstance(verdicts, list):
             raise _error(line_no, "screening.verdicts 必须是数组")
@@ -688,7 +674,7 @@ def _build_record(
             tokens,
             token_spans,
             attempts,
-            row_source,
+            screening,
             line_no,
             index,
         )

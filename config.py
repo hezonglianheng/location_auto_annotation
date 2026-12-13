@@ -316,7 +316,7 @@ SENTENCE_DEDUP_WINDOW = 200_000
 SCREEN_MODEL = "deepseek-flash"
 """LLM 筛选默认使用的模型配置名（model_config/api_keys.json 里的键）
 
-只有 system_prompt/extract/screen_*.txt 填了正文时才会真正读这份配置、建模型；提示语为空时
+只有 system_prompt/extract/judgement_criteria.txt 填了正文时才会真正读这份配置、建模型；提示语为空时
 筛选器直接跳过，不要求本机存在该模型配置。"""
 
 SCREEN_WORKERS = 8

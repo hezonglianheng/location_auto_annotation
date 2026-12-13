@@ -55,7 +55,7 @@ from file_paths import atomic_write_text, validate_output_paths
 
 @dataclass(frozen=True)
 class ErrorRule:
-    """一种可补判的错误类型：只匹配 reason 文本，不扫描句子正文。"""
+    """一种可补判的错误类型：只匹配筛选理由，不扫描句子正文。"""
 
     name: str
     description: str
@@ -90,8 +90,8 @@ ERROR_RULES: dict[str, ErrorRule] = {
     ),
     "missing_fields": ErrorRule(
         "missing_fields",
-        "模型未完整给出语法和空间自洽判定",
-        re.compile(r"模型未完整给出语法和空间自洽判定"),
+        "模型未完整给出句法语义判定（旧记录为语法和空间自洽判定）",
+        re.compile(r"模型未(?:完整)?给出(?:句法语义|语法和空间(?:自洽|语义))判定"),
     ),
 }
 """内置错误类型。默认只用 insufficient_balance；新增类型只需在这里加一项。"""
@@ -125,16 +125,17 @@ class ErrorSelector:
     def matches_verdict(self, verdict: Any) -> bool:
         if not isinstance(verdict, dict):
             return False
-        if "grammar" in verdict or "semantic" in verdict:
-            # v3 screening 块：只有 error 才是可补判目标；已 pass/fail 不重跑。
+        if "status" in verdict:
+            # v3 screening 块（逐词 verdict 没有 status）：只有 error 才是可补判目标；
+            # 已 pass/fail 不重跑。
             if verdict.get("status") != sentence_screening.SCREENING_ERROR:
                 return False
-            return self.matches_reason(verdict.get("reason"))
+            return self.matches_reason(record_schema.extractable_reason(verdict))
         if verdict.get("source") == "llm":
             return False
         if sentence_screening.verdict_status(verdict) != sentence_screening.SCREENING_ERROR:
             return False
-        return self.matches_reason(verdict.get("reason"))
+        return self.matches_reason(record_schema.extractable_reason(verdict))
 
     def matches_record(self, record: dict) -> bool:
         if record_schema.is_v3_record(record):
@@ -160,7 +161,7 @@ class ErrorSelector:
         block = record.get("screening")
         if not isinstance(block, dict):
             return False
-        if self.matches_reason(block.get("reason")):
+        if self.matches_reason(record_schema.extractable_reason(block)):
             return True
         verdicts = block.get("verdicts")
         if isinstance(verdicts, list):
@@ -539,6 +540,12 @@ def _process(
                 for key in ("verdicts_retried", "verdicts_updated", "unmappable_verdicts", "rows_rescreened"):
                     stats[key] += int(retry_stats.get(key, 0))
                 for index, record in zip(selected_indices, rescreened_rows):
+                    # 只归一将被重新编码的行；未选中行沿用原字节。
+                    targets = record["candidates"] if record_schema.is_v3_record(record) else [record]
+                    for item in targets:
+                        block = item.get("screening")
+                        if isinstance(block, dict):
+                            item["screening"] = record_schema.normalize_screening_reasons(block)
                     _validate_v3_record(
                         record,
                         input_path,
@@ -691,7 +698,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="append",
         default=None,
         metavar="TEXT",
-        help="额外按 reason 中的字面关键词选择错误，可重复；与 --error-type 取并集",
+        help="额外按 extractable_reason（兼容旧 reason）中的字面关键词选择错误，可重复；与 --error-type 取并集",
     )
     parser.add_argument(
         "--screen-model",

@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Annotated, Any, Callable, NamedTuple, TypedDic
 from langgraph.graph import END, START, StateGraph
 
 import batch_inference as bi
+from extract.records import grammar_semantic_reason
+from spatial_records import normalize_pair_screening
 from replace import corpus_pairs as cp
 from annotate import spatial_tools as st
 
@@ -54,7 +56,7 @@ class BaseState(TypedDict, total=False):
     """本次需要重点关注的词 {"index", "word", "kind", "source"}，见 spatial_tools.pick_focus_word
 
     ``pick_focus_words`` 还会按位置挂上前序空间标注 ``grounding`` 与语料筛选判定
-    ``screening``（extractable/grammatical/spatial_coherent）；reality / semantic 两步直接读
+    ``screening``（extractable/grammar_semantic）；reality / semantic 两步直接读
     ``screening``，不再各自调用模型。
 
     它是 record 的纯函数，各图都要用（single 图也拿它标注这一句是为哪个词抽的），
@@ -453,7 +455,7 @@ def prepared_init_states(records: list[dict], agents, output_file: str) -> list[
         {"record": record, "output_file": str(output_file), "stage": "unknown",
          "status_reason": "", "history": [], "focus_word": record.get("focus_word"),
          "candidate_index": (record.get("candidate") or {}).get("candidate_index", 0)}
-        for record in records
+        for record in map(normalize_pair_screening, records)
     ]
 
 
@@ -513,10 +515,13 @@ def prepared_pair_node(state: dict) -> dict:
     semantic = {}
     for side in ("a", "b"):
         check = checks[side]
+        # 两侧在准备阶段已通过句法语义、空间义与空间自洽检查；这里只是转写证据。
+        # check["extractable_reason"] 是 extractable 的依据，不能拿来当句法语义理由：
+        # 走共享契约取合并后的句法语义理由（旧句对会拼接旧 grammar/spatial 两段）。
         semantic[side] = {
-            "is_fluent": True, "grammar_ok": True, "spatial_ok": True,
-            "reason": check.get("reason", ""), "grammar_reason": check.get("grammar_reason", ""),
-            "spatial_reason": check.get("spatial_reason", ""), "source": "preparation",
+            "is_fluent": True,
+            "reason": grammar_semantic_reason(check),
+            "source": "preparation",
         }
     return {
         "stage": "semantic_ok", "status_reason": "",
@@ -596,9 +601,9 @@ def reality_queries_single(records: list[dict], agents) -> list[tuple[str, dict 
 
 
 REALITY_OK = "spatial_ok"
-"""闸门放行的 stage：关注词确实在表达本类语料认定的空间语义"""
+"""闸门放行的 stage：关注词满足本类语料的空间场景与空间自洽要求（extractable=true）"""
 REALITY_NOT_SPATIAL = "not_spatial"
-"""闸门停下（记录 status 也是它）的 stage：关注词在这一句里不是空间用法"""
+"""闸门停下（记录 status 也是它）的 stage：关注词在本句不满足空间场景或空间自洽要求"""
 REALITY_SKIPPED = "spatial_skipped"
 """闸门放行的 stage：没调 LLM（--no-llm），无从判断"""
 REALITY_UNKNOWN = "spatial_unknown"
@@ -622,7 +627,7 @@ def reality_gate(value: dict) -> tuple[str, str]:
     if value.get("is_spatial_scene") is True:
         return REALITY_OK, ""
     if value.get("is_spatial_scene") is False:
-        return REALITY_NOT_SPATIAL, f"关注词在句中没有表达本类语料认定的空间语义：{value.get('reason')}"
+        return REALITY_NOT_SPATIAL, f"关注词在本句不满足本类语料的空间场景与空间自洽要求：{value.get('reason')}"
     if value.get("source") == "no_llm":
         return REALITY_SKIPPED, "未调用 LLM（--no-llm），跳过空间场景闸门"
     return REALITY_UNKNOWN, value.get("reason") or "没有判出是否表达本类语料认定的空间语义"
@@ -1386,6 +1391,14 @@ def record_order_key(record: dict) -> tuple[int, int]:
     )
 
 
+def _pair_screening_fields(state: dict) -> dict:
+    return normalize_pair_screening({
+        "pair_screening": state["record"].get("pair_screening", {}),
+        "focus_word": state.get("focus_word"),
+        "focus_word_b": state.get("focus_word_b"),
+    })
+
+
 def _serialize_pair_common(state: dict, *, mode: str, status: str, admission: dict) -> dict:
     """装配正式句对结果的公共身份、来源、句对及上下文，不执行任务判断。
 
@@ -1412,15 +1425,13 @@ def _serialize_pair_common(state: dict, *, mode: str, status: str, admission: di
         "status_reason": state.get("status_reason", ""),
         "schema_version": st.RESULT_SCHEMA_VERSION,
         "annotation_mode": mode,
-        "pair_screening": record.get("pair_screening", {}),
+        **_pair_screening_fields(state),
         "sentence_id": st.sentence_id(record),
         "content_hash": st.content_hash(record.get("sentence") or []) if record.get("sentence") else None,
         "candidate_key": _candidate_key(state),
         "line_no": record.get("line_no"),
         "output_file": state.get("output_file"),
         "candidate": _candidate_block(state),
-        "focus_word": state.get("focus_word"),
-        "focus_word_b": state.get("focus_word_b"),
         "source": {
             "source_file": record.get("source_file"),
             "source_document_id": st.source_document_id(record),
@@ -1685,7 +1696,7 @@ class SingleSentenceState(BaseState):
     slice: list[str]
     sentence: str
     semantic: dict
-    """{is_fluent, grammar_ok, spatial_ok, reason, grammar_reason, spatial_reason, source}"""
+    """{is_fluent, reason, source}；is_fluent 即整句的句法语义判定（grammar_semantic）"""
     features: dict
     features_source: str
     features_detail: dict
@@ -1919,14 +1930,12 @@ def serialize_alter_check(state: AlterCheckState) -> dict:
     record = state["record"]
     return {
         "status": alter_check_final_status(state),
-        "pair_screening": record.get("pair_screening", {}),
+        **_pair_screening_fields(state),
         "stage": state.get("stage", "unknown"),
         "status_reason": state.get("status_reason", ""),
         "line_no": record.get("line_no"),
         "output_file": state.get("output_file"),
         "candidate": _candidate_block(state),
-        "focus_word": state.get("focus_word"),
-        "focus_word_b": state.get("focus_word_b"),
         "source": {
             "source_file": record.get("source_file"),
             "filter_methods": record.get("filter_methods"),

@@ -12,8 +12,8 @@
    跑哪种类型由 spatial_runner.py 的 --corpus-type 指定（默认方位词），构造期注入 agent。
    哪一组文件缺了或内容为空都按空表跑，对应环节退化为 LLM 兜底或原样返回，并在结果记录的
    source 字段里如实标记来源；跑批入口启动时会逐张打印实际路径与内容摘要，绝不静默降级。
-   这两组目录下还各有一份空间判据片段（reality.txt，见 CONFIG_PROMPT_FILES），由
-   system_prompt/extract/screen_<词类型>.txt 注入；reality/semantic 诊断 agent 与语料筛选共用这一份。
+   这两组目录下还各有一份提取判据片段（extractable.txt，见 CONFIG_PROMPT_FILES），由
+   system_prompt/extract/judgement_criteria.txt 的 {{extractable}} 注入；reality/semantic 诊断 agent 与语料筛选共用这一份。
    正式三条标注链路不重筛或注入此片段。路径与读法见 config_prompt_path / utils.read_prompt_path。
 2. 纯规则工具：切片改写 alter_sentence（一个原句按命中的规则组产出多个待选句）、词组定位
    find_word_groups、schema 查表 lookup_schema（先按关注词收窄、再按语义特征匹配）、
@@ -126,14 +126,15 @@ def config_path(table: str, corpus_type: str | None = None) -> Path:
 
 CONFIG_PROMPT_FILES: dict[str, str] = {
     # 逻辑名 -> 文件名。与四张表一样按语料类型分两组（见 CORPUS_TYPE_DIRS）
-    "reality": "reality.txt",
+    "reality": "extractable.txt",
 }
 """与四张表同放在 config_files/<语料类型>/ 下的**提示语**（目前只有 reality_agent 这一份）
 
 为什么不进 system_prompt/annotate/（其余标注提示语都在那儿）：判据随词类不同——方位词要挡的是
 「会上/意义上/三天内」这类引申与时间用法，趋向动词要挡的是「笑起来/看出来/走出困境」
 这类时体、结果与比喻用法，两类词的判据不是一回事。与四张表同一个目录、同一套按类型分组的
-口径，改一类的标准碰不到另一类。读与报错见 utils.read_prompt_path。
+口径，改一类的标准碰不到另一类。它同时是筛选模板 ``{{extractable}}`` 的注入源，
+文件名的含义就是「这个待提取的词能不能被提取」。读与报错见 utils.read_prompt_path。
 """
 
 
@@ -1345,7 +1346,7 @@ def _with_grounding(entry: dict, record: dict) -> dict:
     """给一份关注词挂上本位置的前序空间标注与筛选判定
 
     - ``grounding``：目标物/参照物/动词三元组（没有就不加这个键）；
-    - ``screening``：本位置的 extractable/grammatical/spatial_coherent（有筛选结果时）。
+    - ``screening``：本位置的 extractable/grammar_semantic（有筛选结果时）。
 
     不把整棵 match_tree / filter_methods 挂到关注词上：它们已经在本条记录里，重复携带会把
     每个候选的结果都撑大；旧语料回退时用空树也能按同一份提示语判定（判据在系统提示语里）。

@@ -21,6 +21,7 @@ from replace import limit_sampler
 from replace import replacement_log
 from replace.cli import parse_args
 from filter_funcs import VERDICT_FOCUS_ORDER_KEY
+from spatial_records import normalize_pair_screening
 import file_paths
 from extract import local_model_service
 from extract import sentence_screening as ss
@@ -236,7 +237,7 @@ class PairPreparer:
             checks = pair["pair_screening"]
             checks.update(b=check_b, status=cp.pair_status(checks["a"], check_b))
             self.counts[checks["status"]] += 1
-        return pairs
+        return [normalize_pair_screening(pair) for pair in pairs]
 
 
 def _iter_source_rows(path: Path):

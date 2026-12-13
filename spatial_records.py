@@ -133,19 +133,44 @@ def is_v3_record(record: dict) -> bool:
 
 
 def _screening_view(candidate: dict) -> dict[str, Any]:
+    from extract import records as record_schema
+
     block = candidate.get("screening") or {}
     status = block.get("status")
     return {
         "index": candidate.get("token_index"),
         "word": candidate.get("word"),
         "extractable": block.get("extractable"),
-        "grammatical": block.get("grammar"),
-        "spatial_coherent": block.get("semantic"),
-        "reason": block.get("reason") or "",
-        "grammar_reason": block.get("grammar_reason") or "",
-        "spatial_reason": block.get("semantic_reason") or "",
+        # 旧块的 grammar+semantic 由契约层按原口径合并，视图只暴露合并后的新键。
+        "grammar_semantic": record_schema.grammar_semantic_value(block),
+        "extractable_reason": record_schema.extractable_reason(block),
+        "grammar_semantic_reason": record_schema.grammar_semantic_reason(block),
         "source": block.get("source") or ("llm" if status in {"pass", "fail"} else status),
     }
+
+
+def normalize_pair_screening(record: dict) -> dict:
+    """只归一句对中各处的筛选副本，保留标注及其他证据的独立 reason。"""
+    from extract.records import normalize_screening_reasons
+
+    result = record.copy()
+    if isinstance(record.get("screening"), dict):
+        result["screening"] = normalize_screening_reasons(record["screening"])
+    checks = record.get("pair_screening")
+    if isinstance(checks, dict):
+        result["pair_screening"] = {
+            key: normalize_screening_reasons(value) if key in ("a", "b") and isinstance(value, dict) else value
+            for key, value in checks.items()
+        }
+    for key in ("focus_word", "focus_word_b", "candidate"):
+        if isinstance(record.get(key), dict):
+            result[key] = normalize_pair_screening(record[key])
+    if isinstance(record.get("candidates"), list):
+        result["candidates"] = [
+            normalize_pair_screening(item) if isinstance(item, dict) else item
+            for item in record["candidates"]
+        ]
+    return result
 
 
 def _view_status(record: dict, candidates: list[dict]) -> tuple[str, bool | None, str]:

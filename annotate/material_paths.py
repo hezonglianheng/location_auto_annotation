@@ -34,7 +34,7 @@ def annotation_material_paths(
 
     extract_dir = base / "system_prompt" / "extract"
     if extract_dir.is_dir():
-        paths.extend(sorted(extract_dir.glob("screen_*.txt")))
+        paths.extend(sorted(extract_dir.glob("judgement_criteria.txt")))
 
     # 模型配置文件同样是只读输入：`--batch-cache` / `--sync-cache` 指到它时必须
     # 在截断前被识别出来（实际是否配置由 load_model_config 决定，这里只列现存文件）。

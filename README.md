@@ -104,6 +104,14 @@ python -m pip install -r requirements.txt
    python download_stanza_models.py --language cmn
    python download_spacy_models.py --language cmn
    ```
+   `--language` 接受 ISO 639（1/2/3，如 `cmn`/`eng`/`jpn`、`zho`/`chi`）、BCP 47（`zh-Hans`、`zh-Hant`、`zh-CN`、`en-US`）
+   和项目别名（`zh`/`en`/`ja`、`中文`/`英语`/`日本語` 等），可用写法见
+   [`language_check.py`](language_check.py) 的 `LANGUAGE_ALIASES`。显式指定 `--language` 时，
+   下载前会读取 Stanza 资源清单或 spaCy 官方模型元数据，校验模型声明语言；不一致会直接报错，
+   不会先下载权重。若 spaCy 官方 meta 不可达或损坏，只打印警告并继续下载，发布前仍用解压出的
+   `config.cfg`/`meta.json` 强校验，校验失败不会写入模型目录。`--refresh-resources` 是
+   `download_stanza_models.py` 的参数（不是 `extract` 参数），会先刷新 Stanza 清单，再按
+   刷新后的清单校验。
    两个目录均可分别用 `STANZA_MODEL_DIR` / `SPACY_MODEL_DIR` 覆盖。
 4. **LLM 接口配置**：复制 [`model_config/api_keys.example.json`](model_config/api_keys.example.json) 为 `model_config/api_keys.json` 并填写真实服务信息：
    ```json
@@ -195,7 +203,7 @@ python pipeline.py --config path/to/your_pipeline.json5 --corpus-type localizati
 
 | 模块 | 主要作用 | 典型命令 | 核心注意点 |
 | --- | --- | --- | --- |
-| **[`extract`](extract/README.md)** | 切句、LTP/Stanza/spaCy 分析、规则 & 词网过滤、LLM 初筛 | `python -m extract data/raw.jsonl -f config_files/localization/dependency_rules.json5 -t results -o location_corpus --screen-model my-model` | `-f` 必填；独立运行时 `-t` 目录须已存在并允许重写；未通过/出错的句也会落盘，记录级状态看 `screening.status`（`true`/`false`/`error`/`limit`/`no_llm`），逐词细节看 `screening.verdicts`（`no_llm` 时为 `[]`） |
+| **[`extract`](extract/README.md)** | 切句、LTP/Stanza/spaCy 分析、规则 & 词网过滤、LLM 初筛 | `python -m extract data/raw.jsonl -f config_files/localization/dependency_rules.json5 -t results -o location_corpus --screen-model my-model` | `-f` 必填；独立运行时 `-t` 目录须已存在并允许重写；主文件按候选落盘，`candidates[].screening.status` 为 `pass`/`fail`/`skip`/`no_llm`/`limit`/`error`，只有前序 `pass` 且筛选 `pass`/`no_llm` 的位置进入下游；旧语料用 `python -m extract.old_results_migrate` 显式迁移 |
 | **[`replace`](replace/README.md)** | 按 `alter_rules.json5` 单位置机械替换并做双侧检查 | `python -m replace --corpus results/location_corpus.jsonl --corpus-type localization --out-file results/location_pairs.jsonl --model my-model` | 默认拒绝覆盖（需 `--overwrite`）；`--limit` 默认限制**可用原句数**（在 `aligned` + `--reference-level verdict` 下按展开的 verdict 计数）；支持 `sequential`/`random`/`proportional`/`aligned`；`--no-llm` 产物不可入标注 |
 | **[`annotate`](annotate/README.md)** | 抽取空间特征、匹配图式并做同义判断或投票 | `python -m annotate --graph pair --corpus results/location_pairs.jsonl --corpus-type localization --model my-model --limit 100 --batch off` | 正式图默认 `--limit`：`pair`(100)、`synonym`(100)、`all_in_one`(1)，禁传 `0`（仅 `aligned` 省略时对齐全量）；兼容 `--engine staged\|all-in-one` 与 `python -m annotate.all_in_one`；下游只采纳 `admission.is_admitted=true` 记录 |
 | **[`evaluate`](evaluate/README.md)** | 以 `annotate` 结果为参考，对模型做五档同义评测 | `python -m evaluate --corpus results/location_annotated.jsonl --corpus-type localization --models my-model --step 0 --limit 100 --batch off` | `--step` 0~4：0 直接判断，1/2 单次全标注（禁/启用查表），3/4 分步标注（禁/启用查表）；默认跑全量（`--limit 0` 为 0 条）；参考标签并非人工金标准，参与投票的模型结果会偏乐观 |
@@ -244,8 +252,9 @@ python analyze_tools/replace/compare_replace_pairs.py run_a.jsonl run_b.jsonl --
 python analyze_tools/annotate/compare_annotate_results.py run_a.jsonl run_b.jsonl --output-dir analyze_results/annotate_check
 
 # 下载句法模型：Stanza 默认当前语言到 stanza_models/，spaCy 默认 zh_core_web_sm 到 spacy_models/
-python download_stanza_models.py
-python download_spacy_models.py
+# --language 也接受 zh-Hant / zh-TW 等 BCP 47 写法；显式指定时会在下载前校验模型语言
+python download_stanza_models.py --language cmn
+python download_spacy_models.py --language cmn
 
 # Stanza 句法分析：分词 / 词性 / 依存句法，输出文本、CSV 与 SVG；模型目录取 config.STANZA_MODEL_DIR（默认 stanza_models/），输出 analyze_results/grammar_analysis/
 # --download-model 现在委托根目录 download_stanza_models.py 的共享实现
@@ -307,7 +316,7 @@ python -m annotate.spatial_agents --list
 
 1. **包入口与导入规范（旧脚本已删除）**：旧根目录转发脚本（`sentence_extract.py`、`sentence_replace.py`、`spatial_runner.py`、`all_in_one.py`、`word_sampler.py`、`migrate_result_ids.py` 等）已移除。请勿 `cd` 进子包目录运行或把子目录单独加入 `PYTHONPATH`；请统一在仓库根目录运行 `python -m extract`、`python -m replace`、`python -m annotate`、`python -m evaluate` 或 `python pipeline.py`，外部 Python 脚本应使用完整包路径导入（如 `from annotate import spatial_runner`）。
 2. **调整分词切分配置须整批重跑**：新链路按语料类型读取各自配置目录下的 `split_rules.json5`（方位词 `config_files/localization/`、趋向动词 `config_files/direction/`）；某类目录没有该文件时跳过切分并继续执行。显式 `--split-config` 会覆盖本次运行的所有类型，指向不存在的路径仍会报错；混合两类且需要不同规则时请分两次运行。改变切分规则会引起 token 下标位移，旧数据不可增量续跑。旧 `--nlp-backend ltp` 链路仍使用 [`config.py`](config.py) 的 `LOCATIVE_SPLIT_*` 常量，与本表相互独立。
-3. **语义口径与语言**：句法规则与词表目前仍以**汉语**为主。Stanza / spaCy 按 `--language`（ISO 639-3：`cmn`/`eng`/`jpn`）选择句法模型和角色词元的词网，[角色配置](#填写角色词网配置)里的根词始终用英文。旧 `--nlp-backend ltp` 链路按中文表面词查询，部分 LTP 词性会近似映射为 UPOS。新增语言时在 [`config.py`](config.py) 的 `LANGUAGE_PROFILES` 配置词网和模型，在 `LANGUAGE_ALIASES` 注册语言代码与别名，可另补冒烟词。
+3. **语义口径与语言**：句法规则与词表目前仍以**汉语**为主。Stanza / spaCy 按 `--language` 选择句法模型和角色词元的词网；支持 ISO 639（1/2/3，如 `cmn`/`eng`/`jpn`、`zho`/`chi`）、BCP 47（`zh-Hans`、`zh-Hant`、`zh-CN`、`en-US`）和项目别名（`zh`/`en`/`ja`、`中文`/`英语`/`日本語` 等，见 [`language_check.py`](language_check.py) 的 `LANGUAGE_ALIASES`）。显式指定语言时，下载模型前会校验模型声明语言，不一致直接报错。中文默认简体，`zh-Hant`/`zh-TW`/`zh-HK` 会选用 Stanza 繁体模型；spaCy 的 `zh` 模型不区分简繁。[角色配置](#填写角色词网配置)里的根词始终用英文。旧 `--nlp-backend ltp` 链路按中文表面词查询，部分 LTP 词性会近似映射为 UPOS。新增语言时在 [`language_check.py`](language_check.py) 的 `LANGUAGE_PROFILES` 配置词网和模型，在 `LANGUAGE_ALIASES` 注册语言代码与别名，可另补冒烟词。
 4. **提示词、Batch 续跑与本地服务范围**：
    - `annotate` 提示词按链路存放在 [`system_prompt/annotate/`](system_prompt/annotate/) 下的 `pair/`、`synonym/`、`all_in_one/` 及共享片段 `annotate_shared_feature_*.txt`；[`system_prompt/evaluate/`](system_prompt/evaluate/) 为历史留存模板，当前 `evaluate` 统一复用 `annotate` 提示词与查表资源。
    - `evaluate` 在原生 Batch 受理后出现失败/缺失项时不会自动改走同步重发，需用 `python -m evaluate.rerun` 补跑；`--batch-resume` 必须搭配显式 `--batch-cache`（`evaluate` 每次默认报告路径含新时间戳）。

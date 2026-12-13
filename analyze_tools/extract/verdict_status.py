@@ -25,6 +25,17 @@ v3 语料（``schema_version=3.0``）改为逐候选判定：``pass``→``true``
 
 from __future__ import annotations
 
+try:
+    from extract.records import grammar_semantic_value
+except ImportError:  # pragma: no cover - 直接执行脚本时仓库根不在 sys.path
+    import sys
+    from pathlib import Path
+
+    _ROOT = Path(__file__).resolve().parents[2]
+    if str(_ROOT) not in sys.path:
+        sys.path.insert(0, str(_ROOT))
+    from extract.records import grammar_semantic_value
+
 STRICT_TRUE = "true"
 STRICT_FALSE = "false"
 STRICT_ERROR = "error"
@@ -52,7 +63,7 @@ STRICT_EFFECTIVE = frozenset({STRICT_TRUE, STRICT_FALSE})
 """能算作“完成了有效判定”的状态；不包含 error/limit/no_llm/skip/unknown。"""
 
 STRICT_BLOCKING_SOURCES = (STRICT_ERROR, STRICT_LIMIT, STRICT_NO_LLM)
-"""与生产 ``verdict_status`` 一致：这些来源优先于三项布尔值。"""
+"""与生产 ``verdict_status`` 一致：这些来源优先于两项布尔值。"""
 
 SCREENING_STATUSES = frozenset(
     {STRICT_TRUE, STRICT_FALSE, STRICT_ERROR, STRICT_LIMIT, STRICT_NO_LLM, STRICT_SKIP}
@@ -77,9 +88,6 @@ CANDIDATE_SCREENING_TO_STRICT = {
 
 CANDIDATE_SCREENING_STATUSES = frozenset(CANDIDATE_SCREENING_TO_STRICT)
 """v3 候选允许的原始筛选状态；缺证据（空串）在读取时投影为 unknown。"""
-
-_BOOLEAN_FIELDS = ("extractable", "grammatical", "spatial_coherent")
-
 
 def is_v3_record(record: dict | None) -> bool:
     """是否为候选级 v3 记录；离线工具不导入 ``extract.records``。"""
@@ -133,13 +141,16 @@ def strict_verdict_state(verdict: dict | None) -> str:
     """一个逐词 verdict（或 v3 candidate）的严格状态。
 
     - 旧逐词 verdict：与生产 ``verdict_status`` 同口径：来源为 error/limit/no_llm
-      时直接返回该来源；否则三项中任一为 False → false，全为 True → true，
-      其余（含缺字段、混合值）→ error。
+      时直接返回该来源；否则两项 ``extractable`` 与合并后的 ``grammar_semantic``
+      中任一为 False → false，全为 True → true，其余（含缺字段、混合值）→ error。
     - v3 candidate：直接读取 ``screening.status``，pass→true、fail→false；
       no_llm/limit/error/skip 各自保留，缺证据 → unknown，绝不记成 false。
 
-    注意 ``extractable=False`` 且其他字段缺失仍算 ``false``，因为生产口径先看
-    “任一 False”，再看“全部 True”。
+    合并后的 ``grammar_semantic`` 由 :func:`extract.records.grammar_semantic_value`
+    读取：新键优先；旧 verdict 的 ``grammatical`` + ``semantic`` / ``spatial_coherent``
+    按“任一明确为 False 即 False，两者都为 True 才 True，其余 None”合并。因此
+    ``extractable=False`` 且合并值为 None 仍算 ``false``：生产口径先看“任一 False”，
+    再看“全部 True”。
     """
     if _is_v3_candidate(verdict):
         return candidate_strict_state(verdict)
@@ -148,7 +159,10 @@ def strict_verdict_state(verdict: dict | None) -> str:
     source = verdict.get("source")
     if source in STRICT_BLOCKING_SOURCES:
         return source
-    values = [verdict.get(key) for key in _BOOLEAN_FIELDS]
+    values = [
+        verdict.get("extractable"),
+        grammar_semantic_value(verdict),
+    ]
     if any(value is False for value in values):
         return STRICT_FALSE
     if all(value is True for value in values):

@@ -20,8 +20,10 @@
    ``unknown``，共七种严格状态。``error``、``limit``、``no_llm``
    **分别独立**，绝不互算相同；只有 ``true`` 与 ``false`` 内部允许包含不同的底层
    字段组合（例如 true 可以由不同理由/来源得到）。严格 true 要求
-   ``extractable``、``grammatical``、``spatial_coherent`` 全为 true，且来源不是
-   error/limit/no_llm。v3 候选按 ``screening.status`` 映射：pass→true、fail→false，
+   ``extractable`` 与合并后的 ``grammar_semantic`` 全为 true，且来源不是
+   error/limit/no_llm。``grammar_semantic`` 是原 ``grammatical``/``grammar`` + ``semantic`` /
+   ``spatial_coherent`` 的契约合并（任一明确 False 即 False，两者都为 True 才 True）。
+   v3 候选按 ``screening.status`` 映射：pass→true、fail→false，
    no_llm/limit/error/skip 各自独立，缺证据记 ``unknown``；skip/unknown 不是有效
    判定，不进入有效判定分母。
 3. **整句状态与下游准入**（仅 JSONL）：按 ``screening_status`` 统计整句严格状态
@@ -29,9 +31,13 @@
    “可进入判定工作流”的句集（true 或 no_llm）。CSV 导出会漏掉 ``verdicts=[]`` 的
    no_llm 句，无法还原全量句级指标，因此 CSV 的句级指标记 ``N/A（需 JSONL）``。
 
-旧版 CSV 没有 ``extractable``、``grammatical``、``spatial_coherent``、
-``逐词判定来源`` 四列，无法反推严格状态：此时仍输出原始 extractable 一致率，
-严格指标记 ``N/A（缺列，请重新导出）``，不把缺列伪装成生产 ``error``。
+新版 CSV 用 ``extractable``、``grammar_semantic``、``逐词判定来源`` 三列复算严格
+状态；旧四列组 ``extractable``、``grammatical``、``spatial_coherent``、
+``逐词判定来源``，以及旧 v3 四列组 ``extractable``、``grammar``、``semantic``、
+``逐词判定来源`` 仍可读，读取时都按共享契约 ``grammar_semantic_value`` 合并。
+三组严格列全无时无法反推严格状态：此时仍输出原始 extractable 一致率，严格指标记
+``N/A（缺列，请重新导出）``，不把缺列伪装成生产 ``error``；表头有重复列名、列组
+混用、或只出现一组的一部分会直接报错。
 
 对齐口径（默认）::
 
@@ -115,6 +121,11 @@ if __package__:
         validate_csv_candidate_row,
         validate_v3_record,
     )
+    try:
+        from extract.records import extractable_reason, grammar_semantic_value
+    except ImportError:  # pragma: no cover - 直接执行脚本时仓库根不在 sys.path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from extract.records import extractable_reason, grammar_semantic_value
     from .grounding_fields import (
         GroundingFieldError,
         candidate_by_index,
@@ -148,6 +159,11 @@ else:
         validate_csv_candidate_row,
         validate_v3_record,
     )
+    try:
+        from extract.records import extractable_reason, grammar_semantic_value  # noqa: E402
+    except ImportError:  # pragma: no cover - 直接执行脚本时仓库根不在 sys.path
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from extract.records import extractable_reason, grammar_semantic_value  # noqa: E402
     from grounding_fields import (  # noqa: E402
         GroundingFieldError,
         candidate_by_index,
@@ -214,8 +230,7 @@ CSV_COLUMNS = [
     "role_status",
     "lexeme_status",
     "screening_status",
-    "grammar",
-    "semantic",
+    "grammar_semantic",
     "candidate_error_stage",
     "candidate_error_reason",
     "migration_incomplete",
@@ -237,12 +252,39 @@ CSV_REQUIRED = frozenset(
     }
 )
 CSV_STRICT_REQUIRED = frozenset(
+    {"extractable", "grammar_semantic", "逐词判定来源"}
+)
+"""新版导出用于复算严格状态的三列。
+
+严格 true 要求 ``extractable`` 与合并后的 ``grammar_semantic`` 都是 true；来源列
+用于提前识别 error/limit/no_llm。三组严格列全无 = 旧版 CSV，严格指标记 N/A；
+只出现一组的一部分 = 导出被截断/手工改坏，直接报错，避免把“缺列”静默当成
+“字段缺失的 error”。
+"""
+CSV_LEGACY_STRICT_REQUIRED = frozenset(
     {"extractable", "grammatical", "spatial_coherent", "逐词判定来源"}
 )
-"""新版导出用于复算严格状态的四列。
+"""更早版本导出的四列组；读取时按契约合并 ``grammatical`` + ``spatial_coherent``。
 
-四列全无 = 旧版 CSV，严格指标记 N/A；只出现一部分 = 导出被截断/手工改坏，
-直接报错，避免把“缺列”静默当成“字段缺失的 error”。
+新旧两组都齐全说明列组被混用/拼接，直接报错；不能猜哪组是权威。
+"""
+CSV_V3_STRICT_REQUIRED = frozenset(
+    {"extractable", "grammar", "semantic", "逐词判定来源"}
+)
+"""旧 v3 导出的四列组；读取时按契约合并 ``grammar`` + ``semantic``。
+
+合并口径与 ``grammar_semantic_value`` 完全一致（任一明确 False 即 False，
+两者都 True 才 True），不在本模块另写一套。
+"""
+CSV_STRICT_GROUPS = (
+    ("grammar_semantic", ("grammar_semantic",), CSV_STRICT_REQUIRED),
+    ("grammatical", ("grammatical", "spatial_coherent"), CSV_LEGACY_STRICT_REQUIRED),
+    ("grammar", ("grammar", "semantic"), CSV_V3_STRICT_REQUIRED),
+)
+"""严格状态列组的识别顺序：新单列、旧 ``grammatical`` 组、旧 v3 ``grammar`` 组。
+
+每组给出「用于合并句法语义的列」和「复算严格状态所需的完整列」；只出现某组的
+一半视为导出损坏，出现多组视为列组混用，都在读取行之前拒绝。
 """
 
 DETAIL_COLUMNS = [
@@ -268,11 +310,9 @@ DETAIL_COLUMNS = [
     "右严格状态",
     "严格比较结果",
     "左extractable",
-    "左grammatical",
-    "左spatial_coherent",
+    "左grammar_semantic",
     "右extractable",
-    "右grammatical",
-    "右spatial_coherent",
+    "右grammar_semantic",
     "左逐词来源",
     "右逐词来源",
     "左整句状态",
@@ -371,10 +411,9 @@ class VerdictRow:
     reference: str
     verb: str
     verdict: bool | None
-    reason: str
+    extractable_reason: str
     status: str
-    grammatical: bool | None = None
-    spatial_coherent: bool | None = None
+    grammar_semantic: bool | None = None
     verdict_source: str = ""
     record_status: str = ""
     strict_state: str | None = None
@@ -391,8 +430,6 @@ class VerdictRow:
     role_status: str = ""
     lexeme_status: str = ""
     screening_status: str = ""
-    grammar: bool | None = None
-    semantic: bool | None = None
     candidate_error_stage: str = ""
     candidate_error_reason: str = ""
     migration_incomplete: bool | None = None
@@ -1167,10 +1204,9 @@ def _make_row(
     reference: Any,
     verb: Any,
     verdict: bool | None,
-    reason: Any = "",
+    extractable_reason: Any = "",
     status: Any = "",
-    grammatical: bool | None = None,
-    spatial_coherent: bool | None = None,
+    grammar_semantic: bool | None = None,
     verdict_source: Any = "",
     record_status: Any = "",
     strict_state: str | None = None,
@@ -1186,8 +1222,6 @@ def _make_row(
     role_status: Any = "",
     lexeme_status: Any = "",
     screening_status: Any = "",
-    grammar: bool | None = None,
-    semantic: bool | None = None,
     candidate_error_stage: Any = "",
     candidate_error_reason: Any = "",
     migration_incomplete: bool | None = None,
@@ -1222,10 +1256,9 @@ def _make_row(
         reference=_cell(reference),
         verb=_cell(verb),
         verdict=verdict,
-        reason=_cell(reason),
+        extractable_reason=_cell(extractable_reason),
         status=_cell(status),
-        grammatical=grammatical,
-        spatial_coherent=spatial_coherent,
+        grammar_semantic=grammar_semantic,
         verdict_source=_cell(verdict_source),
         record_status=_cell(record_status) or _cell(status),
         strict_state=strict_state,
@@ -1241,8 +1274,6 @@ def _make_row(
         role_status=_cell(role_status),
         lexeme_status=_cell(lexeme_status),
         screening_status=_cell(screening_status),
-        grammar=grammar,
-        semantic=semantic,
         candidate_error_stage=_cell(candidate_error_stage),
         candidate_error_reason=_cell(candidate_error_reason),
         migration_incomplete=migration_incomplete,
@@ -1279,6 +1310,74 @@ def _csv_bool(value: Any, field: str, source: Path, line_no: int) -> bool | None
     )
 
 
+def _strict_column_group(
+    fieldnames: Sequence[str], source: Path
+) -> tuple[bool, str | None]:
+    """识别 CSV 的严格状态列组；返回 ``(是否可复算, 合并列组长)``。
+
+    支持三种完整列组：新 ``grammar_semantic``、旧 ``grammatical`` +
+    ``spatial_coherent``、旧 v3 ``grammar`` + ``semantic``。三组严格列全无时返回
+    ``(False, None)``；只出现一组的一半、或同时出现多组（含别名冲突）直接报错。
+    """
+    fieldset = set(fieldnames)
+    complete: list[tuple[str, frozenset[str]]] = []
+    partial: list[tuple[str, tuple[str, ...]]] = []
+    for group, syntax_fields, required in CSV_STRICT_GROUPS:
+        present = [name for name in syntax_fields if name in fieldset]
+        if not present:
+            continue
+        if len(present) == len(syntax_fields):
+            complete.append((group, required))
+        else:
+            partial.append((group, tuple(syntax_fields)))
+
+    groups = [group for group, _ in complete] + [group for group, _ in partial]
+    if not groups:
+        stray = sorted(CSV_STRICT_REQUIRED & fieldset)
+        if stray:
+            missing = sorted(CSV_STRICT_REQUIRED - fieldset)
+            raise ValueError(
+                f"{source} 严格状态列不完整，缺：{', '.join(missing)}"
+                f"（已出现 {', '.join(stray)}）；"
+                "请用新版 export_extract_verdicts_csv.py 重新导出，"
+                "或删除全部严格状态列后按旧版 CSV 比较"
+            )
+        return False, None
+    if len(groups) > 1:
+        new_present = "grammar_semantic" in groups
+        old_present = [group for group in groups if group != "grammar_semantic"]
+        if new_present and old_present:
+            raise ValueError(
+                f"{source} 同时含新旧严格状态列组"
+                f"（grammar_semantic 与 {', '.join(old_present)} 对应列）；"
+                "两组不能混用，请重新导出或删除其中一组"
+            )
+        raise ValueError(
+            f"{source} 同时含多组旧严格状态列组（{' / '.join(groups)}）；"
+            "列组别名不能混用，请重新导出或删除其中一组"
+        )
+    group = groups[0]
+    for partial_group, syntax_fields in partial:
+        if partial_group != group:
+            continue
+        missing = sorted(name for name in syntax_fields if name not in fieldset)
+        raise ValueError(
+            f"{source} 严格状态列不完整，缺：{', '.join(missing)}"
+            f"（{group} 列组只出现一部分）；"
+            "请用新版 export_extract_verdicts_csv.py 重新导出，"
+            "或删除全部严格状态列后按旧版 CSV 比较"
+        )
+    required = next(req for name, req in complete if name == group)
+    missing = sorted(required - fieldset)
+    if missing:
+        raise ValueError(
+            f"{source} 严格状态列不完整，缺：{', '.join(missing)}；"
+            "请用新版 export_extract_verdicts_csv.py 重新导出，"
+            "或删除全部严格状态列后按旧版 CSV 比较"
+        )
+    return True, group
+
+
 def read_csv_rows(
     path: str | Path,
     *,
@@ -1290,7 +1389,8 @@ def read_csv_rows(
     """读新版或旧版逐词 CSV。
 
     ``capabilities["strict_available"]`` 会写回严格状态是否可复算：
-    四列全有 = True；四列全无 = 旧版 False；只出现一部分直接报错。
+    三种完整列组之一齐全 = True；全无 = 旧版 False；只出现一组的一部分、
+    同时出现多组、或表头有重复列名时直接报错。
     """
     source = Path(path)
     if not source.is_file():
@@ -1299,7 +1399,18 @@ def read_csv_rows(
     with source.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         try:
-            fieldnames = reader.fieldnames or []
+            fieldnames = list(reader.fieldnames or [])
+            # DictReader 对重复表头静默保留最后一列的值；手工合表出现两个
+            # grammar_semantic 时可能直接反转严格结论，必须在读行前拒绝。
+            duplicates = sorted(
+                name for name, count in Counter(fieldnames).items() if count > 1
+            )
+            if duplicates:
+                raise ValueError(
+                    f"{source} 表头存在重复列名：{', '.join(duplicates)}；"
+                    "重复列会被静默覆盖，严格结论不可信，"
+                    "请重新导出或删除重复列"
+                )
             missing = sorted(CSV_REQUIRED - set(fieldnames))
             if missing:
                 hint = (
@@ -1309,17 +1420,10 @@ def read_csv_rows(
                     else ""
                 )
                 raise ValueError(f"{source} 缺列：{', '.join(missing)}{hint}")
-            strict_present = CSV_STRICT_REQUIRED & set(fieldnames)
-            if strict_present and strict_present != CSV_STRICT_REQUIRED:
-                missing_strict = sorted(CSV_STRICT_REQUIRED - strict_present)
-                raise ValueError(
-                    f"{source} 严格状态列不完整，缺：{', '.join(missing_strict)}；"
-                    "请用新版 export_extract_verdicts_csv.py 重新导出，"
-                    "或删除全部四个严格状态列后按旧版 CSV 比较"
-                )
-            strict_available = strict_present == CSV_STRICT_REQUIRED
+            strict_available, strict_group = _strict_column_group(fieldnames, source)
             if capabilities is not None:
                 capabilities["strict_available"] = strict_available
+                capabilities["strict_group"] = strict_group
             for raw in reader:
                 # DictReader 对行尾缺失字段返回 None，对多余字段用 None 作键。
                 # 合法空单元格是空串；None 说明这一行的物理列数与表头不一致，
@@ -1360,7 +1464,7 @@ def read_csv_rows(
                         f"与「原句/方位词」不一致：offset={offset}, "
                         f"方位词={locative_value!r}"
                     )
-                grammatical = spatial_coherent = None
+                grammar_semantic = None
                 verdict_source = ""
                 strict_state = None
                 candidate_index = (
@@ -1375,16 +1479,6 @@ def read_csv_rows(
                     _cell(raw.get("screening_status"))
                     if "screening_status" in fieldnames
                     else ""
-                )
-                grammar = (
-                    _csv_bool(raw.get("grammar"), "grammar", source, reader.line_num)
-                    if "grammar" in fieldnames
-                    else None
-                )
-                semantic = (
-                    _csv_bool(raw.get("semantic"), "semantic", source, reader.line_num)
-                    if "semantic" in fieldnames
-                    else None
                 )
                 candidate_error_stage = (
                     _cell(raw.get("candidate_error_stage"))
@@ -1418,15 +1512,50 @@ def read_csv_rows(
                             f"{source} 第 {reader.line_num} 行「extractable」与"
                             f"「模型判定」不一致：{csv_extractable!r} != {verdict!r}"
                         )
-                    grammatical = _csv_bool(
-                        raw.get("grammatical"), "grammatical", source, reader.line_num
-                    )
-                    spatial_coherent = _csv_bool(
-                        raw.get("spatial_coherent"),
-                        "spatial_coherent",
-                        source,
-                        reader.line_num,
-                    )
+                    if strict_group == "grammar_semantic":
+                        merge_block = {
+                            "grammar_semantic": _csv_bool(
+                                raw.get("grammar_semantic"),
+                                "grammar_semantic",
+                                source,
+                                reader.line_num,
+                            )
+                        }
+                    elif strict_group == "grammatical":
+                        # 旧四列组：grammatical + spatial_coherent。
+                        merge_block = {
+                            "grammatical": _csv_bool(
+                                raw.get("grammatical"),
+                                "grammatical",
+                                source,
+                                reader.line_num,
+                            ),
+                            "spatial_coherent": _csv_bool(
+                                raw.get("spatial_coherent"),
+                                "spatial_coherent",
+                                source,
+                                reader.line_num,
+                            ),
+                        }
+                    else:
+                        # 旧 v3 四列组：grammar + semantic。
+                        merge_block = {
+                            "grammar": _csv_bool(
+                                raw.get("grammar"),
+                                "grammar",
+                                source,
+                                reader.line_num,
+                            ),
+                            "semantic": _csv_bool(
+                                raw.get("semantic"),
+                                "semantic",
+                                source,
+                                reader.line_num,
+                            ),
+                        }
+                    # 合并语义只走共享契约（任一明确 False 即 False，两者都 True
+                    # 才 True），三个列组不各写一套。
+                    grammar_semantic = grammar_semantic_value(merge_block)
                     # 不 strip：生产 verdict_status 按精确字符串判断 limit/error/no_llm，
                     # " limit " 与 "limit" 不是同一状态；往返必须保真。
                     verdict_source = _cell(raw.get("逐词判定来源"))
@@ -1440,15 +1569,14 @@ def read_csv_rows(
                         strict_state = screening_status_state(screening_status)
                     elif candidate_index:
                         # 是 v3 候选行但 screening.status 缺失：按 unknown 处理，
-                        # 不能退回旧三字段推导成 error。
+                        # 不能退回旧字段推导成 error。
                         strict_state = screening_status_state(None)
                     else:
-                        # 旧 CSV（或旧记录行）仍从四个原始字段复算。
+                        # 旧 CSV（或旧记录行）仍从两项原始字段复算。
                         strict_state = strict_verdict_state(
                             {
                                 "extractable": verdict,
-                                "grammatical": grammatical,
-                                "spatial_coherent": spatial_coherent,
+                                "grammar_semantic": grammar_semantic,
                                 "source": verdict_source or None,
                             }
                         )
@@ -1549,10 +1677,9 @@ def read_csv_rows(
                         reference=roles["ground"],
                         verb=roles["event"],
                         verdict=verdict,
-                        reason=raw.get("判定理由"),
+                        extractable_reason=raw.get("判定理由"),
                         status=raw.get("整句筛选状态"),
-                        grammatical=grammatical,
-                        spatial_coherent=spatial_coherent,
+                        grammar_semantic=grammar_semantic,
                         verdict_source=verdict_source,
                         record_status=raw.get("整句筛选状态"),
                         strict_state=strict_state,
@@ -1576,8 +1703,6 @@ def read_csv_rows(
                             else ""
                         ),
                         screening_status=screening_status,
-                        grammar=grammar,
-                        semantic=semantic,
                         candidate_error_stage=candidate_error_stage,
                         candidate_error_reason=candidate_error_reason,
                         migration_incomplete=migration_incomplete,
@@ -1692,10 +1817,9 @@ def _jsonl_v3_rows(
             reference=roles["ground"],
             verb=roles["event"],
             verdict=verdict_value,
-            reason=item["reason"],
+            extractable_reason=item["extractable_reason"],
             status=record_status,
-            grammatical=item["grammar"],
-            spatial_coherent=item["semantic"],
+            grammar_semantic=item["grammar_semantic"],
             verdict_source=item["source"],
             record_status=record_status,
             strict_state=strict_verdict_state(candidate),
@@ -1711,8 +1835,6 @@ def _jsonl_v3_rows(
             role_status=item["role_status"],
             lexeme_status=item["lexeme_status"],
             screening_status=item["screening_status"],
-            grammar=item["grammar"],
-            semantic=item["semantic"],
             candidate_error_stage=error.get("stage", ""),
             candidate_error_reason=error.get("reason", ""),
             migration_incomplete=migration_incomplete,
@@ -1786,10 +1908,9 @@ def _jsonl_verdict_rows(
             reference=roles["ground"],
             verb=roles["event"],
             verdict=extractable_value,
-            reason=verdict.get("reason"),
+            extractable_reason=extractable_reason(verdict),
             status=record_status,
-            grammatical=verdict.get("grammatical"),
-            spatial_coherent=verdict.get("spatial_coherent"),
+            grammar_semantic=grammar_semantic_value(verdict),
             verdict_source=_cell(verdict_source),
             record_status=record_status,
             strict_state=strict_verdict_state(verdict),
@@ -2081,13 +2202,13 @@ def _format_example(index: int, left: VerdictRow, right: VerdictRow | None) -> s
         f"三元组: {triple}"
     )
     if right is None:
-        return f"{head}\n    仅左侧判定: {left_verdict} | 理由: {_short(left.reason)}"
+        return f"{head}\n    仅左侧判定: {left_verdict} | 理由: {_short(left.extractable_reason)}"
     right_triple = " / ".join(part or "∅" for part in right.triple)
     return (
         f"{head}\n"
-        f"    左: {left_verdict} | {_short(left.reason)}\n"
+        f"    左: {left_verdict} | {_short(left.extractable_reason)}\n"
         f"    右: {right.verdict_text}/{right.strict_state_text} | "
-        f"三元组: {right_triple} | {_short(right.reason)}"
+        f"三元组: {right_triple} | {_short(right.extractable_reason)}"
     )
 
 
@@ -2114,7 +2235,7 @@ def format_examples(comparison: Comparison, limit: int) -> str:
             f"[{i}] 右行 {row.line_no} | {Path(row.source_file).name} | "
             f"{row.locative}[{row.locative_index}] | "
             f"三元组: {' / '.join(part or '∅' for part in row.triple)} | "
-            f"判定: {row.verdict_text} | 理由: {_short(row.reason)}"
+            f"判定: {row.verdict_text} | 理由: {_short(row.extractable_reason)}"
             for i, row in enumerate(only_right, 1)
         )
     return "\n".join(lines)
@@ -2156,11 +2277,9 @@ def _detail_row(comparison: Comparison, key: tuple, kind: str) -> dict[str, str]
         "右严格状态": right.strict_state_text if right else "",
         "严格比较结果": strict_kind,
         "左extractable": _bool_cell(left.verdict) if left else "",
-        "左grammatical": _bool_cell(left.grammatical) if left else "",
-        "左spatial_coherent": _bool_cell(left.spatial_coherent) if left else "",
+        "左grammar_semantic": _bool_cell(left.grammar_semantic) if left else "",
         "右extractable": _bool_cell(right.verdict) if right else "",
-        "右grammatical": _bool_cell(right.grammatical) if right else "",
-        "右spatial_coherent": _bool_cell(right.spatial_coherent) if right else "",
+        "右grammar_semantic": _bool_cell(right.grammar_semantic) if right else "",
         "左逐词来源": left.verdict_source if left else "",
         "右逐词来源": right.verdict_source if right else "",
         "左整句状态": left.record_status if left else "",
@@ -2168,8 +2287,8 @@ def _detail_row(comparison: Comparison, key: tuple, kind: str) -> dict[str, str]
         "三元组是否变化": (
             ("是" if left.triple != right.triple else "否") if left and right else ""
         ),
-        "左理由": left.reason if left else "",
-        "右理由": right.reason if right else "",
+        "左理由": left.extractable_reason if left else "",
+        "右理由": right.extractable_reason if right else "",
         "左角色齐全": (
             ""
             if left is None
@@ -2950,7 +3069,7 @@ def format_candidate_stats_sections(files: Sequence[LoadedFile]) -> list[str]:
             "",
             "### screening 字段三态",
             "",
-            "- **这张表看什么**：grammar / semantic / extractable 的 true/false/unknown。null 或缺失记 unknown，不并进 false。",
+            "- **这张表看什么**：grammar_semantic / extractable 的 true/false/unknown。grammar_semantic 是语法+语义按契约合并的单一判定；null 或缺失记 unknown，不并进 false。",
             "",
         ]
     )
@@ -2958,7 +3077,7 @@ def format_candidate_stats_sections(files: Sequence[LoadedFile]) -> list[str]:
     for item in files:
         candidates = int(_stats_block(item).get("candidates") or 0)
         has_stats = bool(_stats_block(item))
-        for name in ("grammar", "semantic", "extractable"):
+        for name in ("grammar_semantic", "extractable"):
             values = _field_stats(item, name)
             field_rows.append(
                 {
@@ -3255,7 +3374,7 @@ def format_candidate_stats_sections(files: Sequence[LoadedFile]) -> list[str]:
                 "",
                 "### 逐词 screening 字段（分母=该词候选数）",
                 "",
-                "- **这张表看什么**：每个词的 grammar / semantic / extractable true/false/unknown 计数与占比；null/缺失记 unknown。",
+                "- **这张表看什么**：每个词的 grammar_semantic / extractable true/false/unknown 计数与占比；grammar_semantic 为语法+语义合并值；null/缺失记 unknown。",
                 "",
             ]
         )
@@ -3267,7 +3386,7 @@ def format_candidate_stats_sections(files: Sequence[LoadedFile]) -> list[str]:
                 candidates = int(block.get("candidates") or 0)
                 status = _word_status(base, item, word, index)
                 fields = block.get("screening_fields") or {}
-                for name in ("grammar", "semantic", "extractable"):
+                for name in ("grammar_semantic", "extractable"):
                     values = fields.get(name) or {}
                     word_field_rows.append(
                         {
@@ -3324,8 +3443,8 @@ def format_overall_markdown(
         "",
         "### 1. 这份报告为什么分「三层」来比较？",
         "",
-        "- **第一层 · 原始 `extractable`**：只看模型对单个词“有没有表达空间信息”的单项回答。保留它主要是为了和历史旧报告对齐；**注意：单项为 true 并不代表这句话能进下游**（因为句子可能语法不通或空间逻辑不自洽）。",
-        "- **第二层 · 严格逐词状态**：把“空间可提取（`extractable`）+ 语法通顺（`grammatical`）+ 空间自洽（`spatial_coherent`）+ 是否成功调用模型”合在一起算出的最终逐词状态。只有 `true` / `false` 算有效判定；`error` / `limit` / `no_llm` / `skip` / `unknown` 各自独立。",
+        "- **第一层 · 原始 `extractable`**：只看模型对单个词的“是否表达本类空间场景且空间语义自洽”的单项回答。保留它主要是为了和历史旧报告对齐；**注意：单项为 true 并不代表这句话能进下游**（还要看该词的 `grammar_semantic`，以及整句是否报错/超限）。",
+        "- **第二层 · 严格逐词状态**：把“空间场景成立且空间语义自洽（`extractable`）+ 句法语义合理（`grammar_semantic`，原语法+语义两项合并）+ 是否成功调用模型”合在一起算出的最终逐词状态。只有 `true` / `false` 算有效判定；`error` / `limit` / `no_llm` / `skip` / `unknown` 各自独立。",
         "- **第三层 · 整句与下游准入**（仅输入 `.jsonl` 时可统计）：看一条原句整体是否能放行给后续的替换（`replace`）与正式标注（`annotate`）。",
         "",
         "### 2. 推荐阅读顺序",
@@ -3337,10 +3456,10 @@ def format_overall_markdown(
         "",
         "### 3. 看数字前先避开这 4 个坑",
         "",
-        "- **「原始 true」≠「可用语料」**：必须三项全为 true 且没报错，才算严格 `true`。",
+        "- **「原始 true」≠「可用语料」**：必须 `extractable` 与 `grammar_semantic` 两项全为 true 且没报错，才算严格 `true`。",
         "- **「两边都是 unknown / skip / error / limit」也会算成“相同”**：在词级「原始一致率」和「严格一致率」里，两侧状态相同就记为一致，哪怕两边都没判出来。真正衡量“模型想法像不像”，请看 **「有效判定一致率」**（只比两边都给出了明确 `true`/`false` 的项）。",
         "- **词级一致率的分母是「两侧并集」**：也就是“共同项 + 仅左有 + 仅右有”。如果两份文件扫描到的词位集合差很多，即使共同项都一致，并集一致率也会被拉低。",
-        "- **旧版 CSV 与任意 CSV 的限制**：输入 CSV 时缺少“没有逐词判定的 `no_llm` 整句”，因此句级统计统一标 `N/A（需 JSONL）`；旧版 CSV 缺少严格四列时，严格指标统一标 `N/A（缺列，请重新导出）`。",
+        "- **旧版 CSV 与任意 CSV 的限制**：输入 CSV 时缺少“没有逐词判定的 `no_llm` 整句”，因此句级统计统一标 `N/A（需 JSONL）`；新版严格三列（`extractable` / `grammar_semantic` / `逐词判定来源`）全缺时，严格指标统一标 `N/A（缺列，请重新导出）`。旧四列组（`grammatical`+`spatial_coherent`）与旧 v3 四列组（`grammar`+`semantic`）仍可读；表头重复列名、列组混用或只出现一组的一部分会直接报错。",
         "",
         "## 白话名词对照表",
         "",
@@ -3355,8 +3474,8 @@ def format_overall_markdown(
                     "大白话解释": desc,
                 }
                 for term, code_ref, desc in [
-                    ("原始 `extractable`", "`verdict.extractable`", "只看这一个词是否表达空间信息（`true` / `false` / `unknown`）。"),
-                    ("严格 `true` / `false`", "严格逐词状态", "只有 `extractable`、`grammatical`（语法通顺）、`spatial_coherent`（空间自洽）三项全为 true 且调用正常，才是严格 `true`；任一为 false（且非异常/限额/未启用）为严格 `false`。"),
+                    ("原始 `extractable`", "`verdict.extractable`", "只看这一个词是否表达本类空间场景且空间语义自洽（`true` / `false` / `unknown`）。"),
+                    ("严格 `true` / `false`", "严格逐词状态", "只有 `extractable` 与 `grammar_semantic`（语法+语义合并）两项全为 true 且调用正常，才是严格 `true`；任一为 false（且非异常/限额/未启用）为严格 `false`。旧语料的 `grammatical`/`grammar` + `semantic`/`spatial_coherent` 先按“任一明确 False 即 False，两者都 True 才 True”合并。"),
                     ("`error`（调用/数据异常）", "`source=error` 或字段缺失损坏", "请求失败、模型返回格式不对或关键字段缺失（不是“判假”）。"),
                     ("`limit`（超额未送）", "`source=limit`", "达到了配置的发送上限，根本没发给模型（不是“判假”）。"),
                     ("`no_llm`（未启用模型）", "`source=no_llm`", "未启用大模型筛选或历史旧语料；整句层面按规则允许直接放行下游。"),
@@ -3782,7 +3901,7 @@ def format_overall_markdown(
             "## 口径补充与明细 CSV 怎么看",
             "",
             "- **对齐方式**：词级按 `(源文件, 原句, 方位词, 字符偏移, 同位置出现序号)` 对齐；句级按 `(源文件, 原句, 同句出现序号)` 对齐。JSONL 行号、三元组文本与整句状态都不参与词级对齐。",
-            "- **严格判定规则**：严格 `true` 要求 `extractable`、`grammatical`、`spatial_coherent` 全为 true 且来源不是 `error`/`limit`/`no_llm`；来源不是上述三类且三项中任一为 false 时为严格 `false`；其余（如缺字段、非布尔脏值）为 `error`。v3 候选直接按 `screening.status` 取 `true`/`false`/`skip`/`unknown` 等状态。",
+            "- **严格判定规则**：严格 `true` 要求 `extractable` 与合并后的 `grammar_semantic` 全为 true 且来源不是 `error`/`limit`/`no_llm`；来源不是上述三类且两项中任一为 false 时为严格 `false`；其余（如缺字段、非布尔脏值）为 `error`。旧记录先按契约合并 `grammatical`/`grammar` + `semantic`/`spatial_coherent`（任一明确 False 即 False，两者都 True 才 True）。v3 候选直接按 `screening.status` 取 `true`/`false`/`skip`/`unknown` 等状态。",
             "- **三元组变化**：只统计共同项中 `(目标物, 参照物, 动词)` 文本是否不同；混合真值句中被判 `false` 的词位三元组可能已被剪除。",
             "- **无逐词判定的记录**：未启用 LLM 且没有逐词判定的 `no_llm` 句子只计入句级统计，不会伪造词级行。",
             "- **明细 CSV 怎么看**：同目录下的 `.csv` 可用 Excel 打开，包含全部共同项和仅单侧项。",

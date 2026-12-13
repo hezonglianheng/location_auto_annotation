@@ -27,9 +27,9 @@ fail / skip / error / no_llm / limit 与迁移不完整的候选。
 - **stages**：role_extract / lexeme_check / screening 分别统计
   pass / fail / skip；screening 另列原始六态。没有阶段证据的旧格式计入 ``na``，
   不伪造成 pass 或 skip。
-- **screening_fields**：grammar / semantic / extractable 的
-  true / false / unknown；旧格式读取 ``grammatical`` / ``spatial_coherent`` /
-  ``extractable``。null 或缺失 = unknown。
+- **screening_fields**：grammar_semantic / extractable 的 true / false /
+  unknown；``grammar_semantic`` 由契约合并读取（新键优先，旧格式回退
+  ``grammatical`` / ``semantic`` / ``spatial_coherent``）。null 或缺失 = unknown。
 - **eligible**：生产准入候选数（与 ``extract.records.eligible_candidates`` /
   ``verdict_status.judgement_eligible`` 同口径）以及至少一个 eligible 候选的句数。
   旧格式没有候选级准入证据时，按旧逐词严格状态 true/no_llm 近似；旧 JSONL 的
@@ -50,6 +50,7 @@ from typing import Any, Iterable, Iterator, Mapping
 
 if __package__:
     from .grounding_fields import (
+        grammar_semantic_value,
         grounding_block_key,
         is_v3_record,
         iter_candidate_rows,
@@ -60,6 +61,7 @@ else:  # pragma: no cover - 直接执行/测试时的兼容导入
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from grounding_fields import (  # noqa: E402
+        grammar_semantic_value,
         grounding_block_key,
         is_v3_record,
         iter_candidate_rows,
@@ -70,13 +72,20 @@ else:  # pragma: no cover - 直接执行/测试时的兼容导入
     )
 
 STATS_SCHEMA = "extract_candidate_stats"
-STATS_SCHEMA_VERSION = "1.0"
+STATS_SCHEMA_VERSION = "2.0"
+"""统计结构版本。
+
+1.0 → 2.0：``screening_fields`` 由 ``grammar`` / ``semantic`` / ``extractable``
+三项改为 ``grammar_semantic`` / ``extractable`` 两项，合并列取自
+:func:`extract.records.grammar_semantic_value`。自定义解析 ``summary.json`` /
+``file_stats.csv`` 的调用方需同步。
+"""
 
 FINAL_STATES = ("pass", "fail", "skip")
 STAGE_NAMES = ("role_extract", "lexeme_check", "screening")
 STAGE_BUCKETS = ("pass", "fail", "skip", "na")
 SCREENING_RAW_STATES = ("pass", "fail", "skip", "no_llm", "limit", "error")
-SCREENING_FIELD_NAMES = ("grammar", "semantic", "extractable")
+SCREENING_FIELD_NAMES = ("grammar_semantic", "extractable")
 FIELD_BUCKETS = ("true", "false", "unknown")
 ELIGIBLE_SCREENING_STATUSES = frozenset({"pass", "no_llm"})
 STAGE_STATUSES = frozenset({"pass", "fail", "skip"})
@@ -197,8 +206,7 @@ class CandidateFact:
     role_status: str | None
     lexeme_status: str | None
     screening_status: str | None
-    grammar: bool | None
-    semantic: bool | None
+    grammar_semantic: bool | None
     extractable: bool | None
     eligible: bool
     legacy: bool = False
@@ -226,8 +234,7 @@ def candidate_fact_from_v3(candidate: Mapping[str, Any]) -> CandidateFact:
     migration_incomplete = (
         isinstance(migration, Mapping) and migration.get("incomplete") is True
     )
-    grammar = _tri(screening.get("grammar")) if isinstance(screening, Mapping) else None
-    semantic = _tri(screening.get("semantic")) if isinstance(screening, Mapping) else None
+    grammar_semantic = grammar_semantic_value(screening)
     extractable = (
         _tri(screening.get("extractable")) if isinstance(screening, Mapping) else None
     )
@@ -243,8 +250,7 @@ def candidate_fact_from_v3(candidate: Mapping[str, Any]) -> CandidateFact:
         role_status=role_status,
         lexeme_status=lexeme_status,
         screening_status=screening_status,
-        grammar=grammar,
-        semantic=semantic,
+        grammar_semantic=grammar_semantic,
         extractable=extractable,
         eligible=candidate_is_eligible(
             role_status,
@@ -280,12 +286,11 @@ def _legacy_fact_from_verdict(
     """旧格式候选：阶段证据 N/A，final 由旧逐词严格状态近似。"""
     if isinstance(verdict, Mapping):
         strict = strict_verdict_state(dict(verdict))
-        grammar = _tri(verdict.get("grammatical"))
-        semantic = _tri(verdict.get("spatial_coherent"))
+        grammar_semantic = grammar_semantic_value(verdict)
         extractable = _tri(verdict.get("extractable"))
     else:
         strict = "unknown"
-        grammar = semantic = extractable = None
+        grammar_semantic = extractable = None
     final = {"true": "pass", "false": "fail"}.get(strict, "skip")
     # 旧 JSONL 没有候选级准入：选中的候选沿用整句生产准入。
     eligible = bool(sentence_eligible)
@@ -295,8 +300,7 @@ def _legacy_fact_from_verdict(
         role_status=None,
         lexeme_status=None,
         screening_status=None,
-        grammar=grammar,
-        semantic=semantic,
+        grammar_semantic=grammar_semantic,
         extractable=extractable,
         eligible=eligible,
         legacy=True,
@@ -308,20 +312,23 @@ def _csv_value(row: Mapping[str, Any], name: str) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _csv_faithful_text(row: Mapping[str, Any], name: str) -> str:
+    """按原样读取一个字符串单元格，不做 strip。
+
+    与生产 ``verdict_status`` / 比较器的口径一致：``source`` 按精确字符串判断
+    ``error`` / ``limit`` / ``no_llm``，``" limit "`` 与 ``limit`` 不是同一状态。
+    只用于这类逐词判定来源列；其余字段仍走 :func:`_csv_value`（去空白）。
+    """
+    value = row.get(name)
+    return value if isinstance(value, str) else ""
+
+
 def _csv_bool(value: Any) -> bool | None:
     text = _csv_value({"value": value}, "value").lower()
     if text == "true":
         return True
     if text == "false":
         return False
-    return None
-
-
-def _csv_field(row: Mapping[str, Any], primary: str, fallback: str) -> Any:
-    if primary in row:
-        return row.get(primary)
-    if fallback in row:
-        return row.get(fallback)
     return None
 
 
@@ -334,6 +341,75 @@ def _csv_bool_strict(value: Any, field: str, where: str) -> bool | None:
     if text == "false":
         return False
     raise ValueError(f"{where} 的 {field} 非法：{text!r}（只接受 true/false/空串）")
+
+
+_CSV_LEGACY_GRAMMAR_FIELDS = ("grammar", "grammatical")
+"""旧 CSV 的语法列：v3 候选级导出用 ``grammar``，更早的逐词导出用 ``grammatical``。"""
+_CSV_LEGACY_SEMANTIC_FIELDS = ("semantic", "spatial_coherent")
+"""旧 CSV 的语义列：v3 候选级导出用 ``semantic``，更早的逐词导出用 ``spatial_coherent``。"""
+
+
+def _csv_legacy_side(
+    row: Mapping[str, Any], names: tuple[str, ...], where: str
+) -> tuple[bool | None, bool]:
+    """读取一组同义旧列；返回 ``(值, 是否出现)``，同义列冲突直接报错。"""
+    present = [name for name in names if name in row]
+    if not present:
+        return None, False
+    value = _csv_bool_strict(row.get(present[0]), present[0], where)
+    for name in present[1:]:
+        other = _csv_bool_strict(row.get(name), name, where)
+        if other != value:
+            raise ValueError(
+                f"{where} 的 {present[0]} 与 {name} 冲突：{value!r} != {other!r}"
+            )
+    return value, True
+
+
+def grammar_semantic_from_csv(row: Mapping[str, Any], where: str) -> bool | None:
+    """从 CSV 行恢复合并后的句法语义判定。
+
+    - 新导出的 ``grammar_semantic`` 列优先，且不能与旧列同时出现（混用无法判断
+      以哪组为准）；
+    - 旧 CSV 读取成对的 ``grammar`` / ``semantic`` 或 ``grammatical`` /
+      ``spatial_coherent``，按契约合并：任一明确 False → False，两者都 True →
+      True，其余（含空串）→ None；
+    - 只出现一组旧列中的一半属于导出损坏，直接报错，不静默降级成 unknown；
+    - 新旧句法语义列都不存在（更早的 CSV）→ None。
+    """
+    legacy_present = any(
+        name in row
+        for name in _CSV_LEGACY_GRAMMAR_FIELDS + _CSV_LEGACY_SEMANTIC_FIELDS
+    )
+    if "grammar_semantic" in row:
+        if legacy_present:
+            raise ValueError(
+                f"{where} 同时含 grammar_semantic 与旧 grammar/semantic 列，"
+                "新旧列组不能混用；请重新导出或删除其中一组"
+            )
+        return _csv_bool_strict(row.get("grammar_semantic"), "grammar_semantic", where)
+    grammar, has_grammar = _csv_legacy_side(row, _CSV_LEGACY_GRAMMAR_FIELDS, where)
+    semantic, has_semantic = _csv_legacy_side(row, _CSV_LEGACY_SEMANTIC_FIELDS, where)
+    if not has_grammar and not has_semantic:
+        return None
+    if not has_grammar or not has_semantic:
+        present = sorted(
+            name
+            for name in _CSV_LEGACY_GRAMMAR_FIELDS + _CSV_LEGACY_SEMANTIC_FIELDS
+            if name in row
+        )
+        raise ValueError(
+            f"{where} 的旧句法语义列不完整：只出现 {', '.join(present)}；"
+            "需要 grammar + semantic 或 grammatical + spatial_coherent 成对出现"
+        )
+    grammar_name = next(
+        name for name in _CSV_LEGACY_GRAMMAR_FIELDS if name in row
+    )
+    semantic_name = next(
+        name for name in _CSV_LEGACY_SEMANTIC_FIELDS if name in row
+    )
+    # 合并语义只保留一份实现：与 JSONL / 生产共用共享契约。
+    return grammar_semantic_value({grammar_name: grammar, semantic_name: semantic})
 
 
 def _csv_stage_status(value: Any, field: str, where: str) -> str:
@@ -387,33 +463,28 @@ def candidate_fact_from_csv(row: Mapping[str, Any]) -> CandidateFact:
                 f"{where} 的 screening_status 非法：{screening_raw!r}"
                 "（只接受 pass/fail/skip/no_llm/limit/error）"
             )
-        grammar = _csv_bool_strict(
-            _csv_field(row, "grammar", "grammatical"), "grammar", where
-        )
-        semantic = _csv_bool_strict(
-            _csv_field(row, "semantic", "spatial_coherent"), "semantic", where
-        )
+        grammar_semantic = grammar_semantic_from_csv(row, where)
         extractable = _csv_bool_strict(row.get("extractable"), "extractable", where)
         if screening_status in {"pass", "fail"}:
-            if any(value is None for value in (grammar, semantic, extractable)):
+            if any(value is None for value in (grammar_semantic, extractable)):
                 raise ValueError(
                     f"{where} 的 screening_status={screening_status} 但 "
-                    "grammar/semantic/extractable 存在 null/空串；"
-                    "pass/fail 行三项都必须是布尔"
+                    "grammar_semantic/extractable 存在 null/空串；"
+                    "pass/fail 行两项都必须是布尔"
                 )
             if screening_status == "pass" and not all(
-                value is True for value in (grammar, semantic, extractable)
+                value is True for value in (grammar_semantic, extractable)
             ):
                 raise ValueError(
-                    f"{where} 的 screening_status=pass 但 grammar/semantic/extractable"
-                    f" 未全部为 true：{grammar!r}/{semantic!r}/{extractable!r}"
+                    f"{where} 的 screening_status=pass 但 grammar_semantic/extractable"
+                    f" 未全部为 true：{grammar_semantic!r}/{extractable!r}"
                 )
             if screening_status == "fail" and not any(
-                value is False for value in (grammar, semantic, extractable)
+                value is False for value in (grammar_semantic, extractable)
             ):
                 raise ValueError(
-                    f"{where} 的 screening_status=fail 但 grammar/semantic/extractable"
-                    f" 没有 false：{grammar!r}/{semantic!r}/{extractable!r}"
+                    f"{where} 的 screening_status=fail 但 grammar_semantic/extractable"
+                    f" 没有 false：{grammar_semantic!r}/{extractable!r}"
                 )
         error_stage = _csv_value(row, "candidate_error_stage")
         error_reason = _csv_value(row, "candidate_error_reason")
@@ -470,8 +541,7 @@ def candidate_fact_from_csv(row: Mapping[str, Any]) -> CandidateFact:
             role_status=role_status,
             lexeme_status=lexeme_status,
             screening_status=screening_status,
-            grammar=grammar,
-            semantic=semantic,
+            grammar_semantic=grammar_semantic,
             extractable=extractable,
             eligible=candidate_is_eligible(
                 role_status,
@@ -483,11 +553,14 @@ def candidate_fact_from_csv(row: Mapping[str, Any]) -> CandidateFact:
             legacy=False,
         )
 
+    line_no = _csv_value(row, "JSONL行号") or _csv_value(row, "源文件") or "?"
+    where = f"CSV 第 {line_no} 行候选 ?"
+    grammar_semantic = grammar_semantic_from_csv(row, where)
     verdict = {
         "extractable": _csv_bool(row.get("extractable")),
-        "grammatical": _csv_bool(row.get("grammatical")),
-        "spatial_coherent": _csv_bool(row.get("spatial_coherent")),
-        "source": _csv_value(row, "逐词判定来源") or None,
+        "grammar_semantic": grammar_semantic,
+        # 来源按原样保留：strip 会把 " limit " 误读成 limit，与比较器/生产冲突。
+        "source": _csv_faithful_text(row, "逐词判定来源") or None,
     }
     strict = strict_verdict_state(verdict)
     final = {"true": "pass", "false": "fail"}.get(strict, "skip")
@@ -500,8 +573,7 @@ def candidate_fact_from_csv(row: Mapping[str, Any]) -> CandidateFact:
         role_status=None,
         lexeme_status=None,
         screening_status=None,
-        grammar=_csv_bool(row.get("grammatical")),
-        semantic=_csv_bool(row.get("spatial_coherent")),
+        grammar_semantic=grammar_semantic,
         extractable=_csv_bool(row.get("extractable")),
         eligible=bool(sentence_eligible),
         legacy=True,
@@ -661,8 +733,7 @@ class _Aggregate:
         raw = fact.screening_status if fact.screening_status else "na"
         self.screening_raw[raw] += 1
         for name, value in (
-            ("grammar", fact.grammar),
-            ("semantic", fact.semantic),
+            ("grammar_semantic", fact.grammar_semantic),
             ("extractable", fact.extractable),
         ):
             self.fields[name][_bucket(value)] += 1

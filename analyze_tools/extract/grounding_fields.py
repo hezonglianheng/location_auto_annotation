@@ -22,6 +22,17 @@ from __future__ import annotations
 import json
 from typing import Any, Iterator
 
+try:
+    from extract.records import extractable_reason, grammar_semantic_value
+except ImportError:  # pragma: no cover - 直接执行脚本时仓库根不在 sys.path
+    import sys
+    from pathlib import Path
+
+    _ROOT = Path(__file__).resolve().parents[2]
+    if str(_ROOT) not in sys.path:
+        sys.path.insert(0, str(_ROOT))
+    from extract.records import extractable_reason, grammar_semantic_value
+
 ROLE_NAMES = ("figure", "ground", "event")
 LEGACY_ROLE_NAMES = {"figure": "target", "ground": "reference", "event": "verb"}
 V3_SCHEMA_VERSION = "3.0"
@@ -361,11 +372,10 @@ def _candidate_row(
         "screening_status": _status_text(screening.get("status"))
         if isinstance(screening, dict)
         else "",
-        "grammar": screening.get("grammar") if isinstance(screening, dict) else None,
-        "semantic": screening.get("semantic") if isinstance(screening, dict) else None,
+        "grammar_semantic": grammar_semantic_value(screening),
         "extractable": screening.get("extractable") if isinstance(screening, dict) else None,
         "source": _status_text(screening.get("source")) if isinstance(screening, dict) else "",
-        "reason": _status_text(screening.get("reason")) if isinstance(screening, dict) else "",
+        "extractable_reason": extractable_reason(screening),
         "roles": roles,
         "requirements": reqs,
         "requirements_source": req_source,

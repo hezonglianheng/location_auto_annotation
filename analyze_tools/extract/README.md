@@ -36,7 +36,7 @@ consumer_view / `eligible_candidates` 过滤：主文件每条有效记录、每
 | `candidate_final` | 候选最终三态 `pass` / `fail` / `skip` | 候选数 |
 | `sentence_final` | 整句最终三态 `pass` / `fail` / `skip` | 句数 |
 | `stages` | `role_extract` / `lexeme_check` / `screening` 各自 `pass` / `fail` / `skip` / `na`；`screening` 另含原始六态 | 候选数 |
-| `screening_fields` | `grammar` / `semantic` / `extractable` 的 `true` / `false` / `unknown` | 候选数 |
+| `screening_fields` | `grammar_semantic` / `extractable` 的 `true` / `false` / `unknown` | 候选数 |
 | `eligible` | 生产准入候选数，以及至少一个 eligible 候选的句数 | 候选数 / 句数 |
 | `by_word.<词>` | 同构的候选指标，另加 `sentences`（含该词的句数） | 候选指标用该词候选数；句子指标用含该词句数 |
 
@@ -59,8 +59,9 @@ consumer_view / `eligible_candidates` 过滤：主文件每条有效记录、每
 ### legacy 的 N/A 规则
 
 旧格式没有候选阶段证据时，`stages.*.na` 记 N/A，**不伪造成 pass 或 skip**；
-`screening_fields` 仍读取旧字段 `grammatical` / `spatial_coherent` /
-`extractable`，null/缺失记 unknown。旧格式的 candidate final 由旧逐词严格状态近似
+`screening_fields.grammar_semantic` 统一走共享契约：新键优先，旧格式把 `grammatical`/`grammar`
+与 `semantic`/`spatial_coherent` 按“任一明确 False 即 False、两者都为 True 才 True、其余 None”
+合并；`extractable` 口径不变，null/缺失记 unknown。旧格式的 candidate final 由旧逐词严格状态近似
 （true→pass、false→fail、其余→skip），并在统计顶层写 `legacy=true`。旧 JSONL 的
 选中候选按整句生产准入近似 eligible；旧 CSV 优先读取 `整句准入` 列。旧 CSV 无法
 表示没有逐词 verdict 的记录，因此旧格式的句级/候选数与 JSONL 不保证完全一致。
@@ -74,8 +75,8 @@ direction 记录不会被误按 `localization_grounding` 读取而丢掉全部�
 `candidates[]` 等必需结构的记录**不会降级成 legacy**：JSONL 统计会调用生产
 `extract.records.validate_record`，空 `candidates`、非法 index/状态、pass/fail 与
 字段矛盾都会拒绝；错误信息带来源文件和行号。CSV v3 行也会校验六态
-`screening_status`、阶段状态枚举，以及 `pass` 必须三字段全 true / `fail` 必须至少
-一个 false（pass/fail 三项均不得为空），并复刻阶段组合：pass/fail/no_llm 要求
+`screening_status`、阶段状态枚举，以及 `pass` 必须 `grammar_semantic` 与 `extractable`
+全 true / `fail` 至少一个 false（pass/fail 两项均不得为空），并复刻阶段组合：pass/fail/no_llm 要求
 role/lex 均为 pass，role=fail 要求 lex=skip，lex=fail 要求 role=pass，role/lex
 均 pass 且 screening=skip（无 candidate_error）会拒绝；`candidate_error_stage` 与
 `candidate_error_reason` 必须同时为空或同时非空。正常 `migration.incomplete` 记录
@@ -93,7 +94,7 @@ stdout 与 `summary.md` 的占比固定两位小数，0 分母写 `N/A`。旧整
 ```text
 {
   "schema": "extract_candidate_stats",
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "corpus_schema_version": "3.0",
   "format": "jsonl" | "csv",
   "legacy": false,
@@ -110,9 +111,11 @@ scope, word, metric, count, denominator, pct
 ```
 
 `scope` 为 `overall` 或 `word`；`metric` 形如 `candidate_final.pass`、
-`stage.role_extract.skip`、`stage.screening.raw.no_llm`、`field.grammar.unknown`、
-`eligible.sentences`。导出的 `<csv>.summary.csv` 和比较目录的 `file_stats.csv`
-都使用这一结构。
+`stage.role_extract.skip`、`stage.screening.raw.no_llm`、
+`field.grammar_semantic.unknown`、`eligible.sentences`。导出的 `<csv>.summary.csv`
+和比较目录的 `file_stats.csv` 都使用这一结构。`STATS_SCHEMA_VERSION` 因
+`screening_fields` 由三项变两项已从 `1.0` 升到 `2.0`；自定义解析 summary 的调用方
+需同步字段名。
 
 JSONL 统计按记录立即并入 `overall` / `by_word` 桶，不保存逐句或逐候选对象；只有
 CSV 输入会保留按 `JSONL行号` / `(源文件, 原句)` 的句分组缓冲。`delta_stats.csv`
@@ -188,8 +191,8 @@ denominator/pct`）；`delta_stats.csv` 以第一个文件为基准，逐 **over
 左方位词下标, 右方位词下标,
 左目标物, 左参照物, 左动词, 右目标物, 右参照物, 右动词,
 左判定, 右判定, 左严格状态, 右严格状态, 严格比较结果,
-左extractable, 左grammatical, 左spatial_coherent,
-右extractable, 右grammatical, 右spatial_coherent,
+左extractable, 左grammar_semantic,
+右extractable, 右grammar_semantic,
 左逐词来源, 右逐词来源, 左整句状态, 右整句状态,
 三元组是否变化, 左理由, 右理由,
 左角色齐全, 左必填角色满足, 右角色齐全, 右必填角色满足,
@@ -197,9 +200,9 @@ denominator/pct`）；`delta_stats.csv` 以第一个文件为基准，逐 **over
 ```
 
 `比较结果` 只反映原始 extractable 三态；`严格比较结果` 反映严格状态（旧五态 + v3 skip/unknown）。
-`左/右extractable`、`左/右grammatical`、`左/右spatial_coherent` 写小写
-true/false/空串；JSONL 中的非布尔脏值会写成 `非布尔:<repr>`，不会按 Python
-真值伪装成 true/false。
+`左/右extractable`、`左/右grammar_semantic` 写小写 true/false/空串；
+`grammar_semantic` 是语法+语义的契约合并值（新键优先，旧 pair 任一 False 即 False，
+两者都 True 才 True）。
 
 `目标物/参照物/动词` 是旧展示列，分别取自 `figure/ground/event`；新版的
 `event` 允许合法为空，因此“动词”为空不自动等于数据损坏。`左/右角色齐全` 表示三项
@@ -237,14 +240,16 @@ true/false/空串；JSONL 中的非布尔脏值会写成 `非布尔:<repr>`，�
 
 ### 三层口径
 
-1. **原始 extractable 三态**：只比较 `extractable` 的 true/false/unknown。这是旧报告
-   的“一致率”，保留用于对照，但 `extractable=true` 不代表下游可用。
+1. **原始 extractable 三态**：只比较 `extractable` 的 true/false/unknown。它现在指
+   “本类空间场景成立且空间语义自洽”，但仍是单项判定；保留这一层主要用于对照旧报告，
+   `extractable=true` 不代表下游可用（还要看 `grammar_semantic`）。
 2. **严格逐词状态**：按生产 `verdict_status` 口径，旧数据分为
    `true / false / error / limit / no_llm`；v3 候选另产生 `skip` / `unknown`，共七种。
    `error` 是调用/输出异常或字段不完整，`limit` 是额度未送，`no_llm` 是未启用 LLM；
    它们与 `skip` / `unknown` 各自独立，绝不互算相同。只有 `true` 和 `false` 是有效判定；
-   严格 true 要求 `extractable`、`grammatical`、`spatial_coherent` 全为 true，且来源不是
-   error/limit/no_llm。
+   严格 true 要求 `extractable` 与合并后的 `grammar_semantic` 全为 true，且来源不是
+   error/limit/no_llm。旧记录先按契约合并 `grammatical` + `semantic`/`spatial_coherent`
+   （任一明确 False 即 False，两者都 True 才 True，其余 unknown）。
 3. **整句状态与下游准入**（仅 JSONL）：按 `screening_status` 统计整句严格状态
    （v3 含 skip/unknown），并按“true 或 no_llm”比较下游准入句集。CSV 会漏掉
    `verdicts=[]` 的 no_llm 句，所以 CSV 的句级指标记 `N/A（需 JSONL）`，不用词行数
@@ -264,12 +269,24 @@ true/false/空串；JSONL 中的非布尔脏值会写成 `非布尔:<repr>`，�
 - 对角线表示“不与自己比较”，写 `—`；分母为 0 时写 `N/A (0/0)`，
   严格列不可用时写 `N/A（缺列，请重新导出）`，句级不可用时写 `N/A（需 JSONL）`。
 
-### 旧版 CSV
+### CSV 严格列兼容
 
-旧版 CSV 没有 `extractable`、`grammatical`、`spatial_coherent`、`逐词判定来源`
-四列，无法反推严格状态。此时仍输出原始 extractable 一致率；严格指标记
-`N/A（缺列，请重新导出）`，不把缺列伪装成生产 `error`。只出现其中一部分列属于
-导出损坏，直接报错。新版导出脚本会写全这四列及展示用的 `严格状态`、`整句准入`。
+新版 CSV 用 `extractable`、`grammar_semantic`、`逐词判定来源` 三列复算严格状态。
+旧版四列组 `extractable`、`grammatical`、`spatial_coherent`、`逐词判定来源`，
+以及旧 v3 四列组 `extractable`、`grammar`、`semantic`、`逐词判定来源` 仍可读：
+读取时都按共享契约 `grammar_semantic_value` 合并（任一明确 False 即 False，两者都
+True 才 True），不在比较脚本里另写一套合并逻辑。三组严格列全无时无法反推严格
+状态，仍输出原始 extractable 一致率，严格指标记 `N/A（缺列，请重新导出）`，不把
+缺列伪装成生产 `error`。**表头出现重复列名**（例如手工合表留下两个
+`grammar_semantic`）会在读取行之前直接报错：`DictReader` 会静默取最后一列，可能
+反转严格结论。列组混用（同时给新列和旧列，或同时给两组旧列），或只出现一组的
+一部分列，同属导出损坏/拼接，直接报错。新版导出脚本写全新三列及展示用的
+`严格状态`、`整句准入`。
+
+`逐词判定来源` 与生产 `verdict_status` 一样按**原样字符串**判断
+`error` / `limit` / `no_llm`，读取时不做 `strip()`：`" limit "` 不是 `limit`，
+CSV 与 JSONL 必须得到同一严格状态。`candidate_stats` 的 CSV 读取同样保真该列，
+其余字段仍去首尾空白。
 
 角色迁移追加列（`figure/ground/event/requirements/...`）同样按“缺列即降级”处理：
 旧 CSV 没有这些列时，`必填角色满足` 记为未知；三项角色齐全仍可由旧
@@ -353,11 +370,12 @@ python analyze_tools/extract/compare_extract_verdicts.py \
   `del comparison`，避免下一对构造期间旧对象仍驻留。N 个文件仍会生成
   `N(N-1)/2` 个 pair CSV，输出与时间为 `O(N²)`，但不额外复制 N 份行对象。
 - 全量明细 CSV 可能很大（三份真实结果约 166MB），但不做静默截断。
-- 全量明细 CSV 可能很大（三份真实结果约 166MB），但不做静默截断。
 - 原始指标只比较 `extractable` 的 true/false/unknown；严格指标另外读取
-  `grammatical`、`spatial_coherent` 与逐词来源，理由文本不参与一致率。
+  `grammar_semantic`（旧 CSV 为 `grammatical` + `spatial_coherent` 或
+  `grammar` + `semantic` 合并）与逐词来源，理由文本不参与一致率。
 - 句级指标只对 JSONL 计算；CSV 缺 `verdicts=[]` 的记录，不能反推句级全量。
-- 旧版 CSV 四列严格字段全缺时降级为“原始指标可用、严格指标 N/A”；只缺一部分会报错。
+- 新版严格三列与两组旧四列组全缺时降级为“原始指标可用、严格指标 N/A”；只缺
+  一组的一部分、列组混用、或表头有重复列名会报错。
 - 重复 base 的顺序配对歧义无法完全消除；`summary.md` 的警告只量化原始 extractable
   的相同数范围，严格状态和句级指标存在同样的配对歧义但未量化，解释时不能假定它们无歧义。
 
@@ -389,32 +407,36 @@ python analyze_tools/extract/compare_extract_verdicts.py \
 JSONL行号, 原句, 源文件, 方位词, 方位词下标, 方位词字符偏移,
 目标物, 参照物, 动词,
 模型判定, 判定理由, 判定来源, 整句筛选状态,
-extractable, grammatical, spatial_coherent, 逐词判定来源, 严格状态, 整句准入,
+extractable, grammar_semantic, 逐词判定来源, 严格状态, 整句准入,
 figure, ground, event, requirements, requirements_source,
 roles_complete, required_complete, extract_schema_version,
 candidate_index, token_index, role_status, lexeme_status, screening_status,
-grammar, semantic, candidate_error_stage, candidate_error_reason, migration_incomplete
+candidate_error_stage, candidate_error_reason, migration_incomplete
 ```
 
 字段口径：
 
 - `模型判定` 仍是原始 `extractable` 三态 true/false/unknown；
+- `判定理由` 和比较明细的 `左理由`、`右理由` 读取候选 `screening` 或逐词 verdict 的
+  `extractable_reason`；仅缺少该键时回读旧 `reason`，新值为空时保留空值；
 - `目标物/参照物/动词` 是旧展示列，分别来自 `figure/ground/event`；
 - `figure/ground/event` 是规范角色列，旧语料没有新字段时从旧角色回退；
 - `requirements` 保存该候选的必填角色布尔对象；`requirements_source` 为 `explicit`、`legacy` 或空串；
 - `roles_complete` 表示三项角色文本是否都非空；
 - `required_complete` 只检查 requirements 中为 true 的角色；空串表示无法确定（旧 CSV 或无 candidate），不是 false；
 - `extract_schema_version` 原样记录新语料的 `2.0` / `3.0`，旧语料留空；
-- `extractable`/`grammatical`/`spatial_coherent` 写小写 true/false，缺失写空串，
-  不把 null 伪装成 false；
+- `extractable`/`grammar_semantic` 写小写 true/false，缺失写空串，不把 null 伪装成
+  false；`grammar_semantic` 是原 `grammatical`（语法）+ `semantic`/`spatial_coherent`
+  （语义）的契约合并值，旧记录行也写这一列；
 - `判定来源` 为兼容列，缺失时回退到整句 `screening.source`；
 - `逐词判定来源` 只写该 verdict 自己的 `source`，供比较脚本按生产
   `verdict_status` 复算；
 - `严格状态` 是展示用严格状态：旧语料为 true/false/error/limit/no_llm，v3 另有
   skip/unknown；比较脚本从原始字段复算，不直接信任该列；
 - `整句准入` 按“整句 true 或 no_llm”写 true/false；
-- `candidate_index`/`token_index`/`role_status`/`lexeme_status`/`screening_status`/
-  `grammar`/`semantic` 是 v3 候选级列；旧记录写空串；
+- `candidate_index`/`token_index`/`role_status`/`lexeme_status`/`screening_status`
+  是 v3 候选级列；旧记录写空串；v3 与旧记录都只写一个 `grammar_semantic`，不再写
+  `grammar`/`semantic` 两列；
 - `candidate_error_stage`/`candidate_error_reason`/`migration_incomplete` 保留候选
   错误与迁移证据，使 CSV 能复算 final 三态与 eligible；旧记录写空串。
 

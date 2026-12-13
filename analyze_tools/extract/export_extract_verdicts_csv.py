@@ -18,13 +18,18 @@ CSV 行。CSV 同时写出方位词在拼接原句中的字符偏移，供比较
 和“满足该规则 required”分开。混合判定的整句里，被判 false 的候选会被前序流程裁掉，
 或 grounding 本身失败（``candidates=[]``），此时角色留空，不猜测补全。
 
-除兼容列外，另导出可复算严格判定的字段：``extractable``、``grammatical``、
-``spatial_coherent``、``逐词判定来源``、``严格状态``、``整句准入``。``模型判定`` 保持
-原始 extractable 三态；``严格状态`` 是生产 ``verdict_status`` 的严格状态
-（旧五态 true/false/error/limit/no_llm；v3 另有 skip/unknown），error/limit/no_llm
-分别独立。比较脚本不信任
-``严格状态`` 的文本，而是从四个原始字段复算；这四列缺任意一列都会被比较脚本拒绝
-（四列全无则按旧版 CSV 降级为“严格指标 N/A”）。
+除兼容列外，另导出可复算严格判定的字段：``extractable``、``grammar_semantic``、
+``逐词判定来源``、``严格状态``、``整句准入``。``模型判定`` 保持原始 extractable
+三态；``严格状态`` 是生产 ``verdict_status`` 的严格状态（旧五态
+true/false/error/limit/no_llm；v3 另有 skip/unknown），error/limit/no_llm 分别独立。
+``grammar_semantic`` 是原 ``grammatical``（语法）+ ``semantic``/``spatial_coherent``
+（语义）按契约合并的单一判定：新键直接读，旧数据任一明确 False 即 False，两者都为
+True 才 True，其余为空串（unknown）。比较脚本不信任 ``严格状态`` 的文本，而是从
+``extractable`` / ``grammar_semantic`` / ``逐词判定来源`` 复算；新三列缺任意一列都会
+被比较脚本拒绝。旧四列组（``extractable`` / ``grammatical`` / ``spatial_coherent`` /
+``逐词判定来源``）与旧 v3 四列组（``extractable`` / ``grammar`` / ``semantic`` /
+``逐词判定来源``）仍可读；三组全无则按旧版 CSV 降级为“严格指标 N/A”。表头重复
+列名、列组混用或只出现一组的一部分列会被比较脚本拒绝。
 
 一行对应一个方位词判定，因此同一句可能有多行。输出为 UTF-8 BOM 的 CSV，方便 Excel
 直接打开；不按句子或词形去重，保持输入顺序。
@@ -32,9 +37,11 @@ CSV 行。CSV 同时写出方位词在拼接原句中的字符偏移，供比较
 v3 语料（``schema_version=3.0``）按顶层 ``candidates[]`` 逐个导出一行（含
 fail/skip/error），原句取顶层 ``sentence``，字符偏移直接取 ``span[0]``；并追加
 ``candidate_index``/``token_index``/``role_status``/``lexeme_status``/
-``screening_status``/``grammar``/``semantic`` 列，以及
+``screening_status`` 列，以及
 ``candidate_error_stage``/``candidate_error_reason``/``migration_incomplete``
-三列，保证 CSV 能复算候选最终三态与准入。旧记录这些列写空串，原有列与行为不变。
+三列，保证 CSV 能复算候选最终三态与准入。v3 的句法语义只写一个
+``grammar_semantic`` 列（同时供旧记录行使用），不再写 ``grammar``/``semantic``。
+旧记录这些 v3 专属列写空串，原有列与行为不变。
 
 除逐候选 CSV 外，同时写出 ``<csv>.summary.json`` 与 ``<csv>.summary.csv``
 （long-format 统计，CSV 为 UTF-8 BOM），并在 stdout 打印总体摘要。``--overwrite``
@@ -113,6 +120,14 @@ else:
         strict_verdict_state,
     )
 
+try:
+    from extract.records import extractable_reason, grammar_semantic_value
+except ImportError:  # pragma: no cover - 直接执行脚本时仓库根不在 sys.path
+    _EXTRACT_ROOT = Path(__file__).resolve().parents[2]
+    if str(_EXTRACT_ROOT) not in sys.path:
+        sys.path.insert(0, str(_EXTRACT_ROOT))
+    from extract.records import extractable_reason, grammar_semantic_value
+
 ROOT_DIR = Path(__file__).resolve().parents[2]
 RESULTS_DIR = ROOT_DIR / "results" / "extract_result"
 CORPUS_GLOB = "location_corpus_with_locative_split_*.jsonl"
@@ -131,11 +146,11 @@ CSV_COLUMNS = [
     "判定理由",
     "判定来源",
     "整句筛选状态",
-    # 以下六列让比较脚本能复算严格状态；缺这四列（或只出现一部分）的旧 CSV
-    # 不能反推严格判定，比较时会明确降级/报错。
+    # 以下三列让比较脚本能复算严格状态；旧四列组（extractable/grammatical/
+    # spatial_coherent/逐词判定来源）与旧 v3 四列组（extractable/grammar/semantic/
+    # 逐词判定来源）仍可读，列组混用、重复列名或缺一组的一部分会报错。
     "extractable",
-    "grammatical",
-    "spatial_coherent",
+    "grammar_semantic",
     "逐词判定来源",
     "严格状态",
     "整句准入",
@@ -154,8 +169,6 @@ CSV_COLUMNS = [
     "role_status",
     "lexeme_status",
     "screening_status",
-    "grammar",
-    "semantic",
     # 以下三列保留候选错误/迁移证据，使 CSV 能复算最终三态与准入；旧记录写空串。
     "candidate_error_stage",
     "candidate_error_reason",
@@ -339,12 +352,11 @@ def _v3_candidate_rows(
             "参照物": roles["ground"],
             "动词": roles["event"],
             "模型判定": verdict_text,
-            "判定理由": item["reason"],
+            "判定理由": item["extractable_reason"],
             "判定来源": item["source"],
             "整句筛选状态": status,
             "extractable": _bool_text(screening.get("extractable")),
-            "grammatical": _bool_text(screening.get("grammar")),
-            "spatial_coherent": _bool_text(screening.get("semantic")),
+            "grammar_semantic": _bool_text(item["grammar_semantic"]),
             # 不 strip：来源字符串用于复算严格状态，往返必须保真。
             "逐词判定来源": item["source"],
             "严格状态": strict_verdict_state(candidate),
@@ -362,8 +374,6 @@ def _v3_candidate_rows(
             "role_status": item["role_status"],
             "lexeme_status": item["lexeme_status"],
             "screening_status": item["screening_status"],
-            "grammar": _bool_text(item["grammar"]),
-            "semantic": _bool_text(item["semantic"]),
             "candidate_error_stage": _cell(error.get("stage")),
             "candidate_error_reason": _cell(error.get("reason")),
             "migration_incomplete": _bool_text(migration_incomplete),
@@ -448,12 +458,11 @@ def _verdict_rows(
             "参照物": roles["ground"],
             "动词": roles["event"],
             "模型判定": verdict_text,
-            "判定理由": _cell(verdict.get("reason")),
+            "判定理由": extractable_reason(verdict),
             "判定来源": _cell(verdict.get("source") or screening.get("source")),
             "整句筛选状态": status,
             "extractable": _bool_text(extractable),
-            "grammatical": _bool_text(verdict.get("grammatical")),
-            "spatial_coherent": _bool_text(verdict.get("spatial_coherent")),
+            "grammar_semantic": _bool_text(grammar_semantic_value(verdict)),
             # 不 strip：生产按精确来源字符串判断 limit/error/no_llm，往返必须保真。
             "逐词判定来源": _cell(verdict.get("source")),
             "严格状态": strict_verdict_state(verdict),
@@ -472,8 +481,6 @@ def _verdict_rows(
             "role_status": "",
             "lexeme_status": "",
             "screening_status": "",
-            "grammar": "",
-            "semantic": "",
             "candidate_error_stage": "",
             "candidate_error_reason": "",
             "migration_incomplete": "",
@@ -602,8 +609,7 @@ def format_stats_summary(stats: dict[str, Any]) -> str:
         f"  阶段 role_extract: {stage_text('role_extract')}",
         f"  阶段 lexeme_check: {stage_text('lexeme_check')}",
         f"  阶段 screening: {stage_text('screening')}",
-        f"  字段 grammar: {field_text('grammar')}",
-        f"  字段 semantic: {field_text('semantic')}",
+        f"  字段 grammar_semantic: {field_text('grammar_semantic')}",
         f"  字段 extractable: {field_text('extractable')}",
         f"  准入: 候选={eligible.get('candidates', 0)} "
         f"({pct_text(int(eligible.get('candidates', 0)), candidates)}), "

@@ -14,6 +14,9 @@ results/
 log/
 nohup.out
 
+# config_editor 删除文件前的本地备份
+/config_files/.config_editor_backups/
+
 # 重写前 evaluate 的本地只读备份；新 evaluate/ 仍由 Git 管理
 /evaluate_legacy/
 

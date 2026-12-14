@@ -219,6 +219,24 @@ python pipeline.py --config path/to/your_pipeline.json5 --corpus-type localizati
 - 导入外部原始 SpaCE 句对（需自备含 `context1`/`context2`/`judge` 的 JSON/JSONL）：`python -m evaluate.import_sentence_pairs <原始文件>.json --output results/evaluate/imported.jsonl`
 - 补跑评测失败条目：`python -m evaluate.rerun --details results/evaluate/<模型>_step<N>_<时间戳>.details.jsonl --timeout-seconds 240`
 
+### 可视化配置编辑器（`config_editor`）
+
+`config_editor` 用本地浏览器编辑 `config_files/`，不修改现有提取/替换/标注流程。它需要可选的 NiceGUI 依赖：
+
+```bash
+uv sync --locked --extra editor --extra llm
+python -m config_editor
+```
+
+- 默认同时展示**方位词**与**趋向动词**；`--corpus-type localization|direction` 只看一类，`--port 8765` 固定端口。
+- 左侧按“语料类型 → `extract`/`annotate` → 文件”逐层展开。本期可编辑 `extract/split_rules.json5`、`extract/dependency_rules.json5`、`extract/role_lexeme.json5` 与类型根部的 `extractable.txt`；`annotate` 只展示、暂不支持编辑。
+- 表单修改后点“保存”才写盘；保存前用现有加载器（`load_split_config`、`load_rule_set` + spaCy 编译、`load_role_lexeme`）校验，失败不会覆盖原文件。若文件被其他程序改过，保存会拒绝并提示重新加载；多标签页同时保存/删除同一文件时按文件加锁，只有一个成功。
+- 保存期间继续修改表单/提示词会先暂存，保存结束后写回并保持“未保存”状态。默认模式浏览器打不开时会报错并停止服务；`--no-browser` 是显式例外。
+- 源码预览默认只读；点“编辑源码/注释”可在预览中加入 `//`、`/* */` 注释。表单修改会规范化缩进/引号，但**已有注释与手工新增注释会保留**；保存仍以预览文本为准。读取时 CRLF 统一归一为 LF，保存时恢复原换行与 BOM。
+- 删除文件前会备份到 `config_files/.config_editor_backups/`，并检测编辑期间的外部修改。缺失的 `direction/extract/split_rules.json5` 可直接新建。
+- 编辑器只监听 `127.0.0.1`，启动时自动打开系统默认浏览器；Windows、Linux、macOS 桌面均可用。**没有图形浏览器的服务器环境不会启动**（无 `DISPLAY`/`WAYLAND_DISPLAY` 时明确报错）；自动化测试可加 `--no-browser` 后自行访问本地地址。
+- `requirements.txt` 保持原流水线用途，不包含编辑器依赖；用 pip 安装时额外执行 `python -m pip install "nicegui>=3.17.1,<4"`。
+
 ### 填写角色词网配置
 
 [`role_lexeme.json5` 编写指南](config_files/role_lexeme.md)提供完整模板、根词查询方法、修改前后的中文词例和排错步骤。词网术语见 [OMW 官方文档原文](https://omwn.org/docs.html)、[词性代码](https://omwn.org/doc/pos.html)和[上位关系](https://globalwordnet.github.io/gwadoc/#hypernym)。
@@ -292,6 +310,10 @@ python -m annotate.spatial_agents --list
 ├── download_wn_models.py                                           # 准备 OMW 词网到 wn_data/（固定版本、离线导入、来源清单）
 ├── pipeline_config/full.example.json5                              # pipeline --config 完整模板
 ├── model_config/api_keys.example.json                              # 模型配置与密钥模板
+├── config_editor/                                                  # 浏览器配置编辑器（python -m config_editor，需 --extra editor）
+│   ├── cli.py / repository.py / session.py                         # 轻量 CLI、文件仓库、编辑会话
+│   ├── json5_document.py / validation.py / templates.py            # 注释保留、复用现有校验器、新建模板
+│   └── ui/                                                         # NiceGUI 页面与 split/dependency/lexeme/prompt 表单
 ├── config.py / corpus_metadata.py                                  # 全局默认参数与语料类型元数据
 ├── agents.py / batch_inference.py / sync_cache.py / retry.py       # 模型调用、Batch 与同步缓存/重试
 ├── structured_schema.py / temperature_policy.py / pipeline_utils.py / file_paths.py / filter_funcs.py / agent_log.py / utils.py

@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 import json5
 
@@ -284,8 +284,12 @@ def _derive_kind(rule_path: Path) -> str:
         return directory
 
 
-def load_rule_set(path: str | Path) -> RuleSet:
-    """读取并严格校验一份 ``dependency_rules.json5``。"""
+def load_rule_set(path: str | Path, *, require_vocab: bool = True) -> RuleSet:
+    """读取并严格校验一份 ``dependency_rules.json5``。
+
+    ``require_vocab=False`` 用于词表缺失时只校验规则文件自身的 JSON5 结构与字段约束，
+    此时返回的 ``RuleSet.anchors.words`` 为空、``rule_hash`` 为空，不计算实际哈希。
+    """
     rule_path = Path(path)
     data = _require_mapping(_load_json5(rule_path), str(rule_path))
 
@@ -297,14 +301,14 @@ def load_rule_set(path: str | Path) -> RuleSet:
 
     kind = _derive_kind(rule_path)
     anchors_raw = _require_mapping(data.get("anchors"), f"{rule_path}.anchors")
-    vocab_path = _discover_vocab(rule_path)
+    vocab_path: Path | None = _discover_vocab(rule_path) if require_vocab else None
     anchors = AnchorSpec(
-        vocab_file=vocab_path.name,
-        words=frozenset(_load_word_list(vocab_path)),
+        vocab_file=vocab_path.name if vocab_path is not None else "",
+        words=frozenset(_load_word_list(vocab_path)) if vocab_path is not None else frozenset(),
         upos=_str_list(anchors_raw.get("upos"), f"{rule_path}.anchors.upos"),
         xpos=_str_list(anchors_raw.get("xpos"), f"{rule_path}.anchors.xpos"),
     )
-    if not anchors.words:
+    if require_vocab and vocab_path is not None and not anchors.words:
         raise RuleConfigError(f"{rule_path} 的锚点词表为空：{vocab_path}")
 
     backends_raw = _require_mapping(data.get("backends"), f"{rule_path}.backends")
@@ -447,8 +451,10 @@ def load_rule_set(path: str | Path) -> RuleSet:
         backends=backends,
         path=rule_path,
         rule_hash="",
-        referenced_paths=(vocab_path,),
+        referenced_paths=(vocab_path,) if vocab_path is not None else (),
     )
+    if not require_vocab or vocab_path is None:
+        return rule_set
     payload = json.dumps(rule_set.to_hash_payload(), ensure_ascii=False, sort_keys=True)
     return RuleSet(
         kind=rule_set.kind,
@@ -686,7 +692,7 @@ def apply_token_splits(
 
     new_tokens: list[LexicalToken] = []
     changed = False
-    for token, upos, xpos in zip(unit.tokens, tagged.upos, tagged.xpos):
+    for token, upos, xpos in zip(unit.tokens, tagged.upos, tagged.xpos, strict=False):
         text = token.text
         if text in cfg.protected_words:
             new_tokens.append(token)

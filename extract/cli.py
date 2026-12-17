@@ -14,7 +14,7 @@ if __package__ in (None, ""):
 from utils.settings import config
 from utils.corpus import language_check
 from utils.corpus.corpus_metadata import CorpusTypeValue, raw_corpus_type
-from extract.cli_constants import DEFAULT_FILTER_CONFIG, LEGACY_OUTPUT_NAME
+from extract.cli_constants import LEGACY_OUTPUT_NAME
 
 
 def build_parser() -> argparse.ArgumentParser:

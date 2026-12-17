@@ -31,7 +31,7 @@ from utils.corpus.corpus_metadata import (
 from extract import extraction_log
 from extract.llm_screen import local_model_service
 from extract.llm_screen import sentence_screening
-from extract.cli_constants import DEFAULT_FILTER_CONFIG, LEGACY_OUTPUT_NAME
+from extract.cli_constants import DEFAULT_FILTER_CONFIG
 from extract.role_extract.vocab_paths import load_vocab_file
 
 
@@ -287,7 +287,7 @@ def _run_new_backend(
     parsed_language, explicit_language = _resolve_run_language(language, filter_configs)
 
     families: list[str] = []
-    for rule_set, path in zip(rule_sets, filter_configs):
+    for rule_set, path in zip(rule_sets, filter_configs, strict=False):
         try:
             kind = normalize_corpus_type(rule_set.kind)
         except ValueError as exc:
@@ -368,7 +368,7 @@ def _run_new_backend(
     screeners: dict[str, Any] = {}
     # 多套规则共用一份发送额度：上限是本次跑批送 LLM 的条数，不是每套规则各一份。
     budget = sentence_screening.ScreenItemBudget(config.SCREEN_MAX_ITEMS)
-    for rule_set, path, family in zip(rule_sets, filter_configs, families):
+    for _rule_set, path, family in zip(rule_sets, filter_configs, families, strict=False):
         kind = normalized_screen_kind or family
         screeners[family] = sentence_screening.SentenceScreener(
             family=family,
@@ -398,7 +398,7 @@ def _run_new_backend(
         from extract.role_extract.rule_config import profile_dir_for_rule
 
         profile_by_kind: dict[str, Path] = {}
-        for kind, path in zip(families, filter_configs):
+        for kind, path in zip(families, filter_configs, strict=False):
             profile_by_kind.setdefault(kind, profile_dir_for_rule(path))
         split_cfgs = {}
         for kind in kinds:

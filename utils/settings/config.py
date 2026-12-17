@@ -4,7 +4,6 @@
 配置文件
 """
 
-import hashlib
 import os
 from pathlib import Path
 
@@ -201,12 +200,8 @@ ZenMux 文档写 Qwen 最小 256 tokens，千问官方文档写 1024；这里按
 FILTER_WORKERS = 1
 """筛选阶段进程数，0 表示自动使用 CPU 核数。
 
-实测在 config.LTP_DEVICE = "cuda" 时，单张 GPU 上开 2 个进程仅比单进程快约 1.2 倍，
-却要多一份 LTP 模型副本（约 0.66GB 显存）和约 5s 的进程启动开销；配合 LTP 批量推理后
-单进程已能打满单卡，故默认为 1。config.LTP_DEVICE = "cpu" 时没有显存副本，但每多一个
-进程仍会多一份模型内存与启动开销，是否加速取决于 CPU 核数与批大小，需要实测。多进程
-分支保留在 entry_in_linux.py 与 entry_in_win.py 中，需要时改回即可；命令行
---filter-workers 可以临时覆盖，不必改文件。"""
+默认为 1：单进程可避免多份句法模型内存与进程启动开销，是否增加进程数取决于 CPU 核数
+与批大小，需要实测；命令行 --filter-workers 可以临时覆盖，不必改文件。"""
 
 FILTER_PREFETCH_BATCHES = 1
 """单进程筛选时允许后台预计算的批数（1 = 当前批等 LLM 时算下一批；0 = 完全串行）

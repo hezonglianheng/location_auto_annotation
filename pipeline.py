@@ -20,7 +20,6 @@ from utils.corpus.corpus_metadata import (
     DEFAULT_CORPUS_TYPE,
     CorpusTypeValue,
     ProfileError,
-    corpus_output_prefix,
     default_annotated_filename,
     default_corpus_filename,
     default_pairs_filename,
@@ -643,8 +642,6 @@ def _apply_config(args) -> argparse.Namespace:
         resolve_profile(Path(ROOT), raw_type)
     except ProfileError as exc:
         raise ValueError(str(exc)) from exc
-    suffix = canonical
-    prefix = corpus_output_prefix(canonical)
     base = config_path.parent
 
     # 诊断图不属于接力链路；先于任何输入存在性检查拒绝，避免被上游缺失文件掩盖。
@@ -780,7 +777,6 @@ def build_commands(args) -> list[tuple[str, list[str]]]:
     except ProfileError as exc:
         raise ValueError(str(exc)) from exc
     suffix = canonical
-    prefix = corpus_output_prefix(canonical)
     extracted = Path(args.extracted or ROOT / "results" / default_corpus_filename(canonical)).resolve()
     pairs = Path(args.pairs or ROOT / "results" / default_pairs_filename(canonical)).resolve()
     output = Path(args.output or ROOT / "results" / default_annotated_filename(canonical)).resolve()

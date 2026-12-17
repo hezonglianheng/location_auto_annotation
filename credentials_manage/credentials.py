@@ -28,194 +28,154 @@
   供 list/check 使用；索引丢失不影响按名读写。
 - 旧命名空间 ``direction-verb-extraction/`` 仍会被读取：读到即就地搬到新命名空间，
   所以改名前存下的密钥不会「凭空消失」。
+
+实现拆分为三部分：名称/环境变量/状态模型与运行期记忆在
+:mod:`credentials_manage.credential_names`；Keyring 后端、锁、索引与回滚在
+:mod:`credentials_manage.credential_keyring`；本模块保留全部公开入口与兼容导出。
 """
 
 from __future__ import annotations
 
-import getpass
 import json
-import os
 import platform
-import re
-import sys
-import tempfile
-import threading
-from contextlib import contextmanager
-from pathlib import Path
 from collections.abc import Mapping
 
 from . import model_config
+from .credential_keyring import (
+    _INSECURE_CLASSES,
+    _INSECURE_MODULES,
+    _LOCK_TIMEOUT_SECONDS,
+    _adopt_legacy,
+    _backend_hint,
+    _backend_identity,
+    _chained_backends,
+    _current_backend,
+    _delete_if_present,
+    _drop_compound_shadow,
+    _is_chainer_backend,
+    _legacy_service,
+    _parse_index,
+    _read_index,
+    _rollback_applied,
+    _service,
+    _short_error,
+    _update_index,
+    _update_legacy_index,
+    _warn_legacy_namespace_once,
+    _write_index,
+    credential_lock,
+    is_secure_backend,
+)
+from .credential_names import (
+    _MAX_SECRET_LENGTH,
+    _NAME_PATTERN,
+    ANONYMOUS_KEY,
+    ENV_PREFIX,
+    INDEX_SERVICE,
+    INDEX_USERNAME,
+    LEGACY_ENV_PREFIXES,
+    LEGACY_INDEX_SERVICE,
+    LEGACY_SERVICE_PREFIX,
+    SERVICE_PREFIX,
+    SERVICE_USERNAME,
+    BackendInfo,
+    CredentialBackendError,
+    CredentialConflict,
+    CredentialError,
+    CredentialInvalid,
+    CredentialMissing,
+    CredentialRollbackError,
+    CredentialStatus,
+    _env_warned,
+    backend_available,
+    config_references,
+    env_name,
+    forget_secrets,
+    is_credential_env_var,
+    known_secrets,
+    legacy_env_names,
+    read_env,
+    remember,
+    status,
+    validate_name,
+    validate_secret,
+)
 
-SERVICE_PREFIX = "location_auto_annotation/llm/"
-"""每个凭据一个服务名，避免各平台对「一个服务多个用户名」的实现差异"""
+__all__ = [
+    "ANONYMOUS_KEY",
+    "ENV_PREFIX",
+    "INDEX_SERVICE",
+    "INDEX_USERNAME",
+    "LEGACY_ENV_PREFIXES",
+    "LEGACY_INDEX_SERVICE",
+    "LEGACY_SERVICE_PREFIX",
+    "SERVICE_PREFIX",
+    "SERVICE_USERNAME",
+    "_INSECURE_CLASSES",
+    "_INSECURE_MODULES",
+    "_LOCK_TIMEOUT_SECONDS",
+    "_MAX_SECRET_LENGTH",
+    "_NAME_PATTERN",
+    "BackendInfo",
+    "CredentialBackendError",
+    "CredentialConflict",
+    "CredentialError",
+    "CredentialInvalid",
+    "CredentialMissing",
+    "CredentialRollbackError",
+    "CredentialStatus",
+    "_adopt_legacy",
+    "_apply_credentials_unlocked",
+    "_backend_hint",
+    "_backend_identity",
+    "_chained_backends",
+    "_current_backend",
+    "_delete_credential_unlocked",
+    "_delete_if_present",
+    "_drop_compound_shadow",
+    "_env_warned",
+    "_is_chainer_backend",
+    "_keyring",
+    "_keyring_module",
+    "_legacy_key",
+    "_legacy_service",
+    "_parse_index",
+    "_read_index",
+    "_rollback_applied",
+    "_service",
+    "_set_credential_unlocked",
+    "_short_error",
+    "_update_index",
+    "_update_legacy_index",
+    "_warn_legacy_namespace_once",
+    "_write_index",
+    "apply_credentials",
+    "backend_available",
+    "backend_info",
+    "config_references",
+    "credential_lock",
+    "delete_credential",
+    "env_name",
+    "forget_secrets",
+    "has_stored",
+    "is_credential_env_var",
+    "is_secure_backend",
+    "known_secrets",
+    "legacy_env_names",
+    "peek_stored",
+    "peek_stored_layers",
+    "read_env",
+    "read_stored",
+    "remember",
+    "resolve",
+    "resolve_for_config",
+    "set_credential",
+    "status",
+    "stored_names",
+    "validate_name",
+    "validate_secret",
+]
 
-SERVICE_USERNAME = "api_key"
-"""服务名里的用户名固定为这个值（凭据名已经在服务名里）"""
-
-INDEX_SERVICE = "location_auto_annotation/credentials"
-"""只存「已保存过哪些凭据名」的索引项服务名"""
-
-LEGACY_SERVICE_PREFIX = "direction-verb-extraction/llm/"
-"""改名前的服务名前缀（只读兼容，见 _adopt_legacy）"""
-
-LEGACY_INDEX_SERVICE = "direction-verb-extraction/credentials"
-"""改名前的索引项服务名（只读兼容）"""
-
-INDEX_USERNAME = "__index__"
-"""索引项的用户名；与普通凭据的服务名不同，不会撞名"""
-
-ENV_PREFIX = "LOCATION_AUTO_ANNOTATION_LLM_KEY_"
-"""环境变量前缀：``LOCATION_AUTO_ANNOTATION_LLM_KEY_`` + 大写凭据名"""
-
-LEGACY_ENV_PREFIXES = ("SPACE_LLM_KEY_",)
-"""改名前的环境变量前缀（只读兼容）。
-
-旧前缀仍会被读取一次，并在 stderr 提示迁移到新名字；不自动改写用户的环境变量
-（那需要动 shell 配置，程序不该替用户做）。写侧只用 ``ENV_PREFIX``。
-"""
-
-ANONYMOUS_KEY = "EMPTY"
-"""免认证端点传给 SDK 的占位值。
-
-OpenAI 兼容客户端要求 ``api_key`` 非空，本地 vLLM 等服务并不校验它；
-沿用 extract/llm_screen/local_model_service.py 里既有写法，避免各处自造占位串。
-"""
-
-_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-_MAX_SECRET_LENGTH = 4096
-"""单条密钥的长度上限（Windows 凭据管理器的单条容量远小于此，仅作防呆）"""
-
-_INSECURE_MODULES = ("keyrings.alt", "keyring.backends.fail", "keyring.backends.null")
-_INSECURE_CLASSES = frozenset({
-    "FailKeyring", "NullKeyring", "PlaintextKeyring", "EncryptedKeyring",
-    "UncryptedKeyring", "FileKeyring",
-})
-"""不是「安全系统凭据库」的后端。
-
-只拒绝两类：keyrings.alt 的文件后端（把密钥写进用户目录的普通文件，与本次改造
-目的相反），以及 Null/Fail 后端（什么都不保存）。``ChainerBackend`` 不在名单里：
-它只是把某个平台上多个可用后端串起来（例如 Linux 桌面同时有 Secret Service 与
-KWallet），本身仍然是系统凭据库，拒绝它会误伤正常的跨平台环境。
-"""
-
-
-class CredentialError(RuntimeError):
-    """凭据相关错误的基类。信息里只含凭据名与修复建议，永远不含密钥本身。"""
-
-
-class CredentialMissing(CredentialError):
-    """该凭据既没有环境变量也没有保存到 Keyring。"""
-
-
-class CredentialBackendError(CredentialError):
-    """系统凭据后端不可用（未安装、被锁定、无桌面环境、后端不安全等）。"""
-
-
-class CredentialConflict(CredentialError):
-    """预检之后凭据状态被其他进程改变，不能按原计划覆盖。"""
-
-
-class CredentialRollbackError(CredentialBackendError):
-    """批量写入失败后回滚也失败；消息只含受影响的凭据名。"""
-
-
-class CredentialInvalid(CredentialError, ValueError):
-    """凭据名或密钥值不合法。"""
-
-
-# --------------------------------------------------------------------------- #
-# 名字与环境变量
-# --------------------------------------------------------------------------- #
-def validate_name(name: str) -> str:
-    """校验并返回规范化的凭据名。
-
-    只允许小写字母/数字/下划线，是为了让环境变量名在不同平台上都能稳定推导：
-    Windows 的环境变量大小写不敏感，混入大写或连字符会让 ``LOCATION_AUTO_ANNOTATION_LLM_KEY_*``
-    与配置里的名字对不上。
-    """
-    text = str(name or "").strip()
-    if not _NAME_PATTERN.match(text):
-        raise CredentialInvalid(
-            f"凭据名不合法（长度 {len(text)}）；只允许小写字母开头，由小写字母、数字、"
-            "下划线组成，长度 1-64（例如 deepseek_main）"
-        )
-    return text
-
-
-def validate_secret(value: str, *, name: str = "") -> str:
-    """校验并返回规范化的密钥值（去掉首尾空白）。
-
-    写侧（:func:`set_credential` / :func:`apply_credentials`）统一走这里，
-    避免两套校验规则漂移。错误信息里只带凭据名，**绝不回显密钥值本身**。
-    """
-    text = str(value or "").strip()
-    label = f"凭据 {name!r} 的" if name else "密钥"
-    if not text:
-        raise CredentialInvalid(f"{label}值为空")
-    if "\n" in text or "\r" in text:
-        raise CredentialInvalid(f"{label}值里不能有换行")
-    if len(text) > _MAX_SECRET_LENGTH:
-        raise CredentialInvalid(
-            f"{label}值过长（{len(text)} 字节），超过 {_MAX_SECRET_LENGTH}"
-        )
-    return text
-
-
-def env_name(name: str) -> str:
-    """该凭据对应的环境变量名（规范名字，写侧只用这个）。"""
-    return ENV_PREFIX + validate_name(name).upper()
-
-
-def legacy_env_names(name: str) -> tuple[str, ...]:
-    """改名前的环境变量名（只读兼容用）。"""
-    suffix = validate_name(name).upper()
-    return tuple(prefix + suffix for prefix in LEGACY_ENV_PREFIXES)
-
-
-def is_credential_env_var(key: str) -> bool:
-    """这个环境变量名是否属于本程序的凭据（含旧前缀）。
-
-    启动本地模型服务时要把它从子进程环境里剔掉：服务脚本及其 reaper 不需要、
-    也不该拿到 API 密钥。
-    """
-    upper = str(key).upper()
-    return upper.startswith(ENV_PREFIX) or any(
-        upper.startswith(prefix) for prefix in LEGACY_ENV_PREFIXES
-    )
-
-
-_env_warned: set[str] = set()
-"""已经提示过「旧环境变量名仍在使用」的凭据名（同一进程每个名字只提示一次）"""
-
-
-def read_env(name: str) -> str | None:
-    """读取环境变量里的密钥；未设置或为空时返回 None。
-
-    规范名字优先；读不到时再看旧前缀（``SPACE_LLM_KEY_*``）。旧名字命中会提示
-    一次改名命令：环境变量是用户自己的 shell 配置，程序只能提示，不能替他改。
-    """
-    name = validate_name(name)
-    value = (os.environ.get(env_name(name)) or "").strip()
-    if value:
-        return value
-    for legacy in legacy_env_names(name):
-        legacy_value = (os.environ.get(legacy) or "").strip()
-        if not legacy_value:
-            continue
-        if name not in _env_warned:
-            _env_warned.add(name)
-            print(
-                f"提示：凭据 {name!r} 仍在使用旧环境变量名 {legacy}；"
-                f"请改成 {env_name(name)}（旧名字只作兼容读取）",
-                file=sys.stderr,
-            )
-        return legacy_value
-    return None
-
-
-# --------------------------------------------------------------------------- #
-# Keyring 后端
-# --------------------------------------------------------------------------- #
 _keyring_module = None
 """缓存的 keyring 模块（导入一次即可；导入失败时给出可读的错误）"""
 
@@ -224,210 +184,13 @@ def _keyring():
     global _keyring_module
     if _keyring_module is None:
         try:
-            import keyring  # noqa: PLC0415 —— 延迟导入：只用环境变量时不加载系统后端
+            import keyring
         except ImportError as exc:  # pragma: no cover —— 依赖缺失时给一句能看懂的错
             raise CredentialBackendError(
                 "当前 Python 环境没有安装 keyring；请先执行 `uv add keyring`（或 `uv sync`）"
             ) from exc
         _keyring_module = keyring
     return _keyring_module
-
-
-def _backend_identity(backend) -> tuple[str, str]:
-    """(类名, 模块名)，用于判断后端是否安全、以及展示给用户。"""
-    cls = type(backend)
-    return cls.__name__, getattr(cls, "__module__", "")
-
-
-def _is_chainer_backend(backend) -> bool:
-    """按类名/模块名判断是不是 Keyring 的多后端串联器。"""
-    name, module = _backend_identity(backend)
-    return name == "ChainerBackend" or "chainer" in module.lower()
-
-
-def _chained_backends(backend) -> list | None:
-    """Chainer 后端的子后端列表。
-
-    返回 ``None`` 表示「这是链式后端，但无法枚举子后端」，调用方必须按不安全
-    处理；非链式后端返回空列表。
-
-    ``keyring`` 25.x 把 ``backends`` 实现成返回列表的 ``classproperty``，而旧版
-    本可能是方法。这里两种都支持；属性为 ``None`` 或枚举抛错时，链式后端不能
-    假设自己是安全的——否则「SecretService + 明文文件后端」会被整体放行。
-    """
-    try:
-        children = getattr(backend, "backends", None)
-        if children is None:
-            return None if _is_chainer_backend(backend) else []
-        values = children() if callable(children) else children
-        return list(values)
-    except Exception:  # noqa: BLE001 —— 探测失败按「链不可信」处理
-        return None
-
-
-def is_secure_backend(backend) -> bool:
-    """后端是否是真正的系统密钥库（含链式后端的逐个检查）。
-
-    ``keyrings.alt`` 的明文/加密文件后端把密钥写进用户目录的普通文件，
-    Null/Fail 后端干脆不保存；这些都不算「安全存储」，与本次改造的目的相反。
-    链式后端只要有一个子后端不安全、或无法枚举子后端，就整体判为不安全。
-    """
-    name, module = _backend_identity(backend)
-    if name in _INSECURE_CLASSES:
-        return False
-    lowered = module.lower()
-    if any(token in lowered for token in _INSECURE_MODULES):
-        return False
-    children = _chained_backends(backend)
-    if children is None:
-        return False
-    if children:
-        return all(is_secure_backend(child) for child in children)
-    # 空链没有任何存储能力；真正的 ChainerBackend 不能算「安全可用」。
-    return not _is_chainer_backend(backend)
-
-
-def _current_backend():
-    """取得当前生效的 Keyring 后端；不可用或不安全时抛 CredentialBackendError。"""
-    keyring = _keyring()
-    try:
-        backend = keyring.get_keyring()
-    except Exception as exc:  # noqa: BLE001 —— 后端探测异常种类因平台而异
-        raise CredentialBackendError(f"无法初始化系统凭据后端：{_short_error(exc)}") from exc
-    if not is_secure_backend(backend):
-        name, module = _backend_identity(backend)
-        raise CredentialBackendError(
-            f"当前 Keyring 后端 {module + '.' + name if module else name} 不是安全的系统凭据库"
-            "（明文文件 / Null / Fail 后端）；请改用系统凭据管理器，"
-            "或通过环境变量注入密钥（见 credentials.env_name）"
-        )
-    return backend
-
-
-def _short_error(exc: BaseException, *secrets: str) -> str:
-    """异常的一句话描述；只保留类型名与简短信息，并剔除可能被回显的密钥。
-
-    后端异常（例如某些平台的 D-Bus 错误）会把调用参数带进消息里，而这时待写入的
-    密钥还没进 ``known_secrets``，所以这里显式按值替换。
-    """
-    message = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
-    for secret in secrets:
-        text = str(secret or "")
-        if text:
-            message = message.replace(text, "***")
-    text = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
-    return text[:300]
-
-
-def _backend_hint() -> str:
-    """按平台给出「没有后端怎么办」的一行建议。"""
-    system = platform.system()
-    if system == "Windows":
-        return "Windows 自带凭据管理器，通常无需配置；若报错请检查是否被组策略禁用"
-    if system == "Darwin":
-        return "macOS 使用钥匙串；首次读写可能弹出授权对话框，允许即可"
-    if system == "Linux":
-        return (
-            "Linux 桌面需要 Secret Service（gnome-keyring / KWallet）；"
-            "无桌面服务器或容器请改用环境变量 LOCATION_AUTO_ANNOTATION_LLM_KEY_<大写凭据名>"
-        )
-    return "请确认系统有可用的凭据后端，或改用环境变量 LOCATION_AUTO_ANNOTATION_LLM_KEY_<大写凭据名>"
-
-
-_LOCK_TIMEOUT_SECONDS = 60.0
-"""等待其他凭据写入操作的最长时间；不包含用户面对确认提示的时间。"""
-
-
-@contextmanager
-def credential_lock():
-    """跨进程串行化本工具对 Keyring 的写操作。
-
-    Keyring 没有事务接口，索引也只有「整串覆盖写」。两个 CLI 进程同时导入时，
-    只靠写入前复检无法避免检查之后的竞态，因此写、删、旧命名空间搬迁和导出/
-    导入的计划读取统一经过同一把文件锁。锁文件放在系统临时目录，按当前用户
-    区分；锁内不等待用户输入。
-
-    Raises:
-        CredentialBackendError: 等待锁超时（通常是另一个导入正在运行）。
-    """
-    try:
-        from filelock import FileLock, Timeout  # noqa: PLC0415 —— 仅写操作需要
-    except ImportError as exc:  # pragma: no cover —— 依赖缺失时给一句能看懂的错
-        raise CredentialBackendError(
-            "缺少 filelock 依赖，无法安全串行化凭据写入；请执行 `uv sync` 或 "
-            "`python -m pip install filelock`"
-        ) from exc
-
-    try:
-        user = getpass.getuser()
-    except Exception:  # noqa: BLE001 —— 极端环境下没有用户名也不能阻断主流程
-        user = "default"
-    user = re.sub(r"[^A-Za-z0-9_.-]", "_", user or "default")
-    lock_path = Path(tempfile.gettempdir()) / (
-        f"location_auto_annotation-credentials-{user}.lock"
-    )
-    try:
-        with FileLock(str(lock_path), timeout=_LOCK_TIMEOUT_SECONDS):
-            yield
-    except Timeout as exc:
-        raise CredentialBackendError(
-            f"另一个凭据写入操作正在进行（等待超过 {int(_LOCK_TIMEOUT_SECONDS)} 秒）；"
-            "请等它结束后重试"
-        ) from exc
-    except OSError as exc:
-        raise CredentialBackendError(
-            f"无法获取凭据写入锁 {lock_path}：{_short_error(exc)}"
-        ) from exc
-
-
-def _drop_compound_shadow(backend, service: str, username: str = SERVICE_USERNAME) -> None:
-    """清掉 Windows WinVault 覆盖同名凭据时留下的 ``username@service`` 副本。
-
-    ``WinVaultKeyring.set_password`` 在覆盖已有条目时，会先把旧值另存到复合
-    服务名，再写新值。这个副本不会被 ``get_password`` 优先读到，但属于明文
-    残留；成功覆盖、回滚恢复后都应尽量删除。其他后端没有这些私有接口，直接
-    跳过。清理失败不阻断主流程（删除凭据时 keyring 会一并清理复合条目）。
-    """
-    compound_name = getattr(backend, "_compound_name", None)
-    read_credential = getattr(backend, "_read_credential", None)
-    delete_credential = getattr(backend, "_delete_password", None)
-    if not (
-        callable(compound_name)
-        and callable(read_credential)
-        and callable(delete_credential)
-    ):
-        return
-    try:
-        target = compound_name(username, service)
-        if read_credential(target):
-            delete_credential(target)
-    except Exception:  # noqa: BLE001 —— 清理残留是尽力而为，不能拖挂主流程
-        return
-
-
-def _service(name: str) -> str:
-    return SERVICE_PREFIX + validate_name(name)
-
-
-_legacy_warned = False
-"""旧命名空间的搬迁提示是否已经打印过（同一进程只提示一次，避免刷屏）"""
-
-
-def _legacy_service(name: str) -> str:
-    return LEGACY_SERVICE_PREFIX + validate_name(name)
-
-
-def _warn_legacy_namespace_once() -> None:
-    """旧命名空间的密钥被自动搬走时提示一次（写到 stderr，不进结果文件）。"""
-    global _legacy_warned
-    if _legacy_warned:
-        return
-    _legacy_warned = True
-    print(
-        f"提示：检测到旧命名空间 {LEGACY_SERVICE_PREFIX}* 下的凭据，已自动搬到 "
-        f"{SERVICE_PREFIX}*；无需手动处理。",
-        file=sys.stderr,
-    )
 
 
 def read_stored(name: str) -> str | None:
@@ -444,7 +207,7 @@ def read_stored(name: str) -> str | None:
     backend = _current_backend()
     try:
         value = backend.get_password(_service(name), SERVICE_USERNAME)
-    except Exception as exc:  # noqa: BLE001 —— keyring.errors 的具体类型随后端而异
+    except Exception as exc:
         raise CredentialBackendError(
             f"读取凭据 {name!r} 失败：{_short_error(exc)}。{_backend_hint()}"
         ) from exc
@@ -452,30 +215,6 @@ def read_stored(name: str) -> str | None:
     if value:
         return value
     return _adopt_legacy(backend, name)
-
-
-def _adopt_legacy(backend, name: str) -> str | None:
-    """把旧命名空间里的同名凭据搬到新命名空间；读不到返回 None。"""
-    try:
-        legacy = (backend.get_password(_legacy_service(name), SERVICE_USERNAME) or "").strip()
-    except Exception:  # noqa: BLE001 —— 兼容路径不能把正常读取一起拖挂
-        return None
-    if not legacy:
-        return None
-    with credential_lock():
-        _warn_legacy_namespace_once()
-        try:
-            backend.set_password(_service(name), SERVICE_USERNAME, legacy)
-        except Exception:  # noqa: BLE001 —— 写不进去也仍用旧值，下次启动再试
-            return legacy
-        _update_index(add=[name])
-        _update_legacy_index(remove=[name])
-        # 搬完删掉旧的，避免两处副本长期并存、轮换时只改一处。
-        try:
-            backend.delete_password(_legacy_service(name), SERVICE_USERNAME)
-        except Exception:  # noqa: BLE001 —— 部分后端不支持删除；留着也不影响正确性
-            pass
-        return legacy
 
 
 def peek_stored_layers(name: str) -> tuple[str | None, str | None]:
@@ -491,7 +230,7 @@ def peek_stored_layers(name: str) -> tuple[str | None, str | None]:
         legacy_value = (
             backend.get_password(_legacy_service(name), SERVICE_USERNAME) or ""
         ).strip()
-    except Exception as exc:  # noqa: BLE001 —— keyring.errors 的具体类型随后端而异
+    except Exception as exc:
         raise CredentialBackendError(
             f"读取凭据 {name!r} 失败：{_short_error(exc)}。{_backend_hint()}"
         ) from exc
@@ -527,11 +266,11 @@ def _set_credential_unlocked(name: str, text: str) -> None:
     remember(text)
     try:
         had_existing = bool((backend.get_password(_service(name), SERVICE_USERNAME) or "").strip())
-    except Exception:  # noqa: BLE001 —— 读不到就按不存在处理，宁可少清一次残留
+    except Exception:
         had_existing = False
     try:
         backend.set_password(_service(name), SERVICE_USERNAME, text)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise CredentialBackendError(
             f"写入凭据 {name!r} 失败：{_short_error(exc, text)}。{_backend_hint()}"
         ) from exc
@@ -539,7 +278,7 @@ def _set_credential_unlocked(name: str, text: str) -> None:
     # 不验证就报成功，会让用户以为密钥已经安全保存，等到跑批时才失败。
     try:
         stored = backend.get_password(_service(name), SERVICE_USERNAME)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _drop_compound_shadow(backend, _service(name))
         raise CredentialBackendError(
             f"凭据 {name!r} 写入后无法回读验证：{_short_error(exc, text)}。{_backend_hint()}"
@@ -575,7 +314,7 @@ def _delete_credential_unlocked(name: str) -> bool:
         removed = _delete_if_present(backend, _service(name)) or removed
     except CredentialError:
         raise
-    except Exception as exc:  # noqa: BLE001 —— 底层异常统一包装，避免带出原始参数
+    except Exception as exc:
         raise CredentialBackendError(
             f"删除凭据 {name!r} 失败：{_short_error(exc)}。{_backend_hint()}"
         ) from exc
@@ -587,151 +326,6 @@ def _delete_credential_unlocked(name: str) -> bool:
 def has_stored(name: str) -> bool:
     """Keyring 里是否已有该凭据（后端不可用时抛 CredentialBackendError）。"""
     return read_stored(name) is not None
-
-
-# --------------------------------------------------------------------------- #
-# 名字索引（Keyring 没有跨平台枚举接口）
-# --------------------------------------------------------------------------- #
-def _parse_index(raw) -> list[str]:
-    """把索引原文解析成名字表；形状不对就当「没有索引」。"""
-    try:
-        names = json.loads(raw or "[]")
-    except (TypeError, ValueError):
-        return []
-    if not isinstance(names, list):
-        # 索引被写过别的形状（null / 数字 / 对象）时按「没有索引」处理；
-        # 索引只是辅助信息，不能让它把 list/check 整个搞崩。
-        return []
-    return sorted({item for item in names if isinstance(item, str)})
-
-
-def _read_index() -> list[str]:
-    """读取索引；任何失败都当成「没有索引」，不影响按名读写。
-
-    同时并入旧命名空间的索引：改名前存下的凭据要能被 list/check 看到，
-    否则用户会以为密钥丢了。
-    """
-    try:
-        backend = _current_backend()
-    except Exception:  # noqa: BLE001 —— 索引只是辅助信息，失败不能挡住主流程
-        return []
-    names: set[str] = set()
-    for service in (INDEX_SERVICE, LEGACY_INDEX_SERVICE):
-        try:
-            raw = backend.get_password(service, INDEX_USERNAME)
-        except Exception:  # noqa: BLE001
-            continue
-        names.update(_parse_index(raw))
-    return sorted(names)
-
-
-def _write_index(names: list[str]) -> None:
-    """写回索引；失败静默（索引丢了只是 list 少显示几项）。"""
-    try:
-        backend = _current_backend()
-        backend.set_password(INDEX_SERVICE, INDEX_USERNAME, json.dumps(sorted(set(names))))
-    except Exception:  # noqa: BLE001
-        return
-
-
-def _update_index(*, add: list[str] | None = None, remove: list[str] | None = None) -> None:
-    names = set(_read_index())
-    if add:
-        names.update(add)
-    if remove:
-        names.difference_update(remove)
-    _write_index(sorted(names))
-
-
-def _update_legacy_index(*, remove: list[str]) -> None:
-    """从旧命名空间的索引里删掉已经搬走/已删除的名字（尽力而为）。
-
-    不删的话 ``list`` 会把两个索引并起来，显示出一个已经不存在于任何命名空间的
-    名字，用户看到「未配置」会以为是密钥丢了。
-    """
-    try:
-        backend = _current_backend()
-        raw = backend.get_password(LEGACY_INDEX_SERVICE, INDEX_USERNAME)
-    except Exception:  # noqa: BLE001
-        return
-    names = set(_parse_index(raw))
-    if not names:
-        return
-    names.difference_update(remove)
-    try:
-        backend.set_password(
-            LEGACY_INDEX_SERVICE, INDEX_USERNAME, json.dumps(sorted(names))
-        )
-    except Exception:  # noqa: BLE001
-        return
-
-
-def _delete_if_present(backend, service: str, username: str = SERVICE_USERNAME) -> bool:
-    """删除一个条目；本来就不存在时视为成功并返回 False。
-
-    部分后端对「删除不存在的条目」会抛错，而回滚时旧值为 None 的条目正是这种
-    情况，不能让「已经删掉了」反过来算成回滚失败。这里直接尝试删除，失败后再
-    回读确认：预检读取本身失败时也要继续删，否则回滚会静默留下新写入的条目。
-    删除返回成功也要回读，防止后端静默忽略删除。
-    """
-    try:
-        backend.delete_password(service, username)
-    except Exception as exc:  # noqa: BLE001 —— 不存在或后端差异都走回读确认
-        try:
-            remaining = backend.get_password(service, username)
-        except Exception:  # noqa: BLE001 —— 无法确认是否已经删掉，按回滚失败处理
-            raise exc
-        if remaining:
-            raise
-        return False
-    remaining = backend.get_password(service, username)
-    if remaining:
-        raise RuntimeError("backend reported success but credential is still present")
-    return True
-
-
-def _rollback_applied(
-    backend,
-    *,
-    names: list[str],
-    old_values: dict[str, str | None],
-    raw_index: str | None,
-    index_attempted: bool,
-) -> list[str]:
-    """尽力恢复已尝试写入的条目与索引，返回恢复失败的凭据名。"""
-    failed: set[str] = set()
-    for name in reversed(names):
-        old = old_values.get(name)
-        try:
-            if old is None:
-                _delete_if_present(backend, _service(name))
-                remaining = backend.get_password(_service(name), SERVICE_USERNAME)
-                if (remaining or "").strip():
-                    failed.add(name)
-            else:
-                backend.set_password(_service(name), SERVICE_USERNAME, old)
-                restored = backend.get_password(_service(name), SERVICE_USERNAME)
-                if restored != old:
-                    failed.add(name)
-                else:
-                    _drop_compound_shadow(backend, _service(name))
-        except (Exception, KeyboardInterrupt):  # noqa: BLE001 —— 中断也要继续恢复其余条目
-            failed.add(name)
-    if index_attempted:
-        try:
-            if raw_index is None:
-                _delete_if_present(backend, INDEX_SERVICE, INDEX_USERNAME)
-                remaining_index = backend.get_password(INDEX_SERVICE, INDEX_USERNAME)
-                if (remaining_index or "").strip():
-                    failed.update(names)
-            else:
-                backend.set_password(INDEX_SERVICE, INDEX_USERNAME, raw_index)
-                if backend.get_password(INDEX_SERVICE, INDEX_USERNAME) != raw_index:
-                    failed.update(names)
-        except (Exception, KeyboardInterrupt):  # noqa: BLE001
-            # 索引恢复失败会影响本次所有名字在 list/check 里的可见性。
-            failed.update(names)
-    return sorted(failed)
 
 
 def apply_credentials(
@@ -800,7 +394,7 @@ def _apply_credentials_unlocked(
             if expected is not None and name in expected:
                 checked_values[name] = (new_value, legacy_value)
         raw_index = backend.get_password(INDEX_SERVICE, INDEX_USERNAME)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise CredentialBackendError(
             f"导入凭据前读取现有状态失败：{_short_error(exc, *prepared.values())}。"
             f"{_backend_hint()}"
@@ -835,14 +429,14 @@ def _apply_credentials_unlocked(
             attempted.append(name)
             try:
                 backend.set_password(_service(name), SERVICE_USERNAME, text)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 raise CredentialBackendError(
                     f"写入凭据 {name!r} 失败：{_short_error(exc, *secrets_to_hide)}。"
                     f"{_backend_hint()}"
                 ) from exc
             try:
                 stored = backend.get_password(_service(name), SERVICE_USERNAME)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 raise CredentialBackendError(
                     f"凭据 {name!r} 写入后无法回读验证："
                     f"{_short_error(exc, *secrets_to_hide)}。{_backend_hint()}"
@@ -858,7 +452,7 @@ def _apply_credentials_unlocked(
         try:
             backend.set_password(INDEX_SERVICE, INDEX_USERNAME, json.dumps(expected_index))
             stored_index = backend.get_password(INDEX_SERVICE, INDEX_USERNAME)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise CredentialBackendError(
                 f"更新凭据索引失败：{_short_error(exc, *secrets_to_hide)}。{_backend_hint()}"
             ) from exc
@@ -867,7 +461,7 @@ def _apply_credentials_unlocked(
                 "凭据索引写入后回读结果不一致，系统凭据后端可能拒绝或未真正保存。"
                 f"{_backend_hint()}"
             )
-    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 —— 包括 Ctrl-C，必须回滚
+    except (Exception, KeyboardInterrupt) as exc:
         failed = _rollback_applied(
             backend,
             names=attempted,
@@ -889,84 +483,6 @@ def stored_names() -> list[str]:
     return _read_index()
 
 
-# --------------------------------------------------------------------------- #
-# 状态与后端信息
-# --------------------------------------------------------------------------- #
-class CredentialStatus:
-    """一个凭据的公开状态（**不含密钥**）。"""
-
-    __slots__ = ("name", "env_set", "stored", "source", "models", "backend_error")
-
-    def __init__(
-        self,
-        name: str,
-        *,
-        env_set: bool,
-        stored: bool | None,
-        source: str,
-        models: tuple[str, ...] = (),
-        backend_error: str = "",
-    ) -> None:
-        self.name = name
-        self.env_set = env_set
-        self.stored = stored
-        self.source = source
-        self.models = models
-        self.backend_error = backend_error
-
-    def as_dict(self) -> dict:
-        return {
-            "name": self.name,
-            "env_set": self.env_set,
-            "stored": self.stored,
-            "source": self.source,
-            "models": list(self.models),
-            "backend_error": self.backend_error,
-        }
-
-    def __repr__(self) -> str:  # pragma: no cover —— 仅调试用
-        return f"CredentialStatus({self.as_dict()!r})"
-
-
-class BackendInfo:
-    """当前系统凭据后端的能力描述（**不含密钥**）。"""
-
-    __slots__ = ("platform", "backend", "module", "available", "secure", "error", "hint")
-
-    def __init__(
-        self,
-        *,
-        platform_name: str,
-        backend: str,
-        module: str,
-        available: bool,
-        secure: bool,
-        error: str = "",
-        hint: str = "",
-    ) -> None:
-        self.platform = platform_name
-        self.backend = backend
-        self.module = module
-        self.available = available
-        self.secure = secure
-        self.error = error
-        self.hint = hint
-
-    def as_dict(self) -> dict:
-        return {
-            "platform": self.platform,
-            "backend": self.backend,
-            "module": self.module,
-            "available": self.available,
-            "secure": self.secure,
-            "error": self.error,
-            "hint": self.hint,
-        }
-
-    def __repr__(self) -> str:  # pragma: no cover —— 仅调试用
-        return f"BackendInfo({self.as_dict()!r})"
-
-
 def backend_info() -> BackendInfo:
     """探测当前平台可用的凭据后端（只读，不改任何东西）。"""
     platform_name = platform.system()
@@ -983,7 +499,7 @@ def backend_info() -> BackendInfo:
             error=_short_error(exc),
             hint=_backend_hint(),
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return BackendInfo(
             platform_name=platform_name,
             backend="",
@@ -1003,34 +519,6 @@ def backend_info() -> BackendInfo:
         secure=secure,
         error="" if secure else "当前后端不是安全的系统凭据库",
         hint=_backend_hint(),
-    )
-
-
-def backend_available() -> bool:
-    """系统凭据后端是否可用且安全。"""
-    return backend_info().available
-
-
-def status(name: str, *, models: tuple[str, ...] = ()) -> CredentialStatus:
-    """查询单个凭据的状态：环境变量是否已设置、Keyring 里是否已保存。"""
-    name = validate_name(name)
-    env_set = read_env(name) is not None
-    try:
-        stored = has_stored(name)
-        error = ""
-    except CredentialBackendError as exc:
-        stored = None
-        error = str(exc)
-    if env_set:
-        source = "env"
-    elif stored:
-        source = "keyring"
-    elif stored is None:
-        source = "unavailable"
-    else:
-        source = "none"
-    return CredentialStatus(
-        name, env_set=env_set, stored=stored, source=source, models=models, backend_error=error
     )
 
 
@@ -1097,7 +585,7 @@ def resolve_for_config(cfg: dict, *, batch: bool = False, model_key: str = "") -
     legacy = _legacy_key(cfg, batch=batch)
     if legacy is not None:
         if ref is model_config.UNSET:
-            model_config._warn_once(  # noqa: SLF001 —— 同一套提示口径
+            model_config._warn_once(
                 f"legacy-key:{model_key}",
                 f"{where}仍在使用明文 api_key；建议运行 "
                 "`python credentials_manage migrate --apply` 改由 Keyring 管理",
@@ -1117,49 +605,3 @@ def resolve_for_config(cfg: dict, *, batch: bool = False, model_key: str = "") -
         f"{where}没有可用的凭据配置；请在 model_config/models.json 里写 "
         f"\"credential\": \"<凭据名>\"，并用 `python credentials_manage set <凭据名>` 保存密钥"
     )
-
-
-# --------------------------------------------------------------------------- #
-# 运行期已知密钥（供脱敏兜底）
-# --------------------------------------------------------------------------- #
-_secrets: set[str] = set()
-_secrets_lock = threading.Lock()
-
-
-def remember(*values: str | None) -> None:
-    """记住运行期解析过的密钥，供日志/结果脱敏兜底。只在内存里，不落盘。"""
-    with _secrets_lock:
-        for value in values:
-            text = str(value or "")
-            if len(text) >= 4:
-                _secrets.add(text)
-
-
-def known_secrets() -> tuple[str, ...]:
-    """本进程内解析过的密钥（给 sync_cache.redact_text 兜底用）。"""
-    with _secrets_lock:
-        return tuple(_secrets)
-
-
-def forget_secrets() -> None:
-    """清空运行期记忆的密钥（测试用；正常业务流程不需要调用）。"""
-    with _secrets_lock:
-        _secrets.clear()
-
-
-# --------------------------------------------------------------------------- #
-# 配置引用视图
-# --------------------------------------------------------------------------- #
-def config_references(models: dict[str, dict]) -> dict[str, list[str]]:
-    """配置里每个凭据名被哪些模型引用（给 list/check 用，不含密钥）。"""
-    refs: dict[str, list[str]] = {}
-    for model_key, cfg in (models or {}).items():
-        if not isinstance(cfg, dict):
-            continue
-        ref = model_config.credential_ref(cfg)
-        if isinstance(ref, str):
-            refs.setdefault(ref, []).append(model_key)
-        batch_ref = model_config.credential_ref(cfg, batch=True)
-        if isinstance(batch_ref, str) and batch_ref != ref:
-            refs.setdefault(batch_ref, []).append(f"{model_key}(batch)")
-    return refs

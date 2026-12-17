@@ -9,8 +9,8 @@
 ## 依赖、设备与模型
 
 - **Python 依赖**：`stanza==1.14.x`、`matplotlib==3.11.x`（已写入 `pyproject.toml` / `uv.lock`）。
-- **推理设备固定 CPU**：脚本显式传 `device="cpu"`、`use_gpu=False`，与 `config.py` 的 `LTP_DEVICE = "cpu"` 同一口径；有 GPU 也不会自动上卡。
-- **模型不在仓库里**：默认下载/加载目录由 `config.py` 的 `STANZA_MODEL_DIR` 决定，即项目根目录下的 `stanza_models/`（已加入 `.gitignore`）。`--model-dir` 默认直接取该配置；配置会优先读 `STANZA_MODEL_DIR` 环境变量，未设置时用 `<仓库根目录>/stanza_models/`。
+- **推理设备固定 CPU**：脚本显式传 `device="cpu"`、`use_gpu=False`；有 GPU 也不会自动上卡。
+- **模型不在仓库里**：默认下载/加载目录由 `utils/settings/config.py` 的 `STANZA_MODEL_DIR` 决定，即项目根目录下的 `stanza_models/`（已加入 `.gitignore`）。`--model-dir` 默认直接取该配置；配置会优先读 `STANZA_MODEL_DIR` 环境变量，未设置时用 `<仓库根目录>/stanza_models/`。
 - **语言**：默认简体中文 `zh-hans`，可用 `--lang` 指定或用 `STANZA_LANG` 环境变量覆盖。
 
 首次使用先下载模型（默认 CPU、默认 `zh-hans`）：

@@ -25,27 +25,27 @@ config_files/direction/extract/dependency_rules.json5      # 趋向动词
 
 加载时 `kind` 由**规则文件所在目录名**推导（`_derive_kind`，目录名取自 `corpus_type_dir_name`）：
 
-- 目录名是 `localization` / `direction`（或 `loc`、`dir` 等别名，经 `normalize_corpus_type` 归一）时，`kind` 就是该配置目录名；现行布局 `config_files/<类型>/extract/` 会跳过固定的 `extract` 层再取类型目录名；
-- 认不出的目录名会原样成为 `kind`，`load_rule_set` 本身不报错，但执行入口 `_validate_rule_kinds` 会拒绝，并提示把规则放到 `localization/` 或 `direction/` 下。
+- 目录名是 `localization` / `direction`（或 `loc`、`dir` 等旧别名，经 `normalize_corpus_type` 归一）时，`kind` 就是该配置目录名；现行布局 `config_files/<配置目录>/extract/` 会跳过固定的 `extract` 层再取配置目录名；
+- 其他合法配置目录名（如自定义的 `english_loc`）也会原样成为 `kind`，执行入口同样接受；非法目录名（路径字符、保留名、旧别名冲突等）会被 `normalize_corpus_type` / 执行入口拒绝。
 
 因此：
 
 - **不要在文件里写 `kind`**。当前实现既不读取它，也不会因它报错，但写了没有任何效果，容易误导后来者。
 - 文件移动目录会改变 `kind`，进而改变 `role_lexeme.json5` 的语义检查策略，复制规则时务必确认目标目录。
 
-### 1.2 同目录必须恰好一个 `*_vocab.json5`
+### 1.2 同目录必须恰好一份可用词表（新布局为 `vocab.json5`）
 
-锚点词表**不能**在规则文件里指定路径，而是自动从规则文件所在目录发现（现行布局即 `config_files/<语料类型>/extract/`，规则与词表必须同在该目录）：
+锚点词表**不能**在规则文件里指定路径，而是自动从规则文件所在目录发现（现行布局即 `config_files/<配置目录>/extract/`，规则与词表必须同在该目录）：
 
 - 只扫描规则文件的**直接父目录**，不递归、不回退项目根或当前工作目录；
-- 必须恰好一个文件名匹配 `*_vocab.json5`：
-  - 0 个 → 报错「规则 … 所在目录没有 `*_vocab.json5` 词表」；
-  - 多于 1 个 → 报错「… 有多个 `*_vocab.json5` 词表 …；必须恰好一个」。
+- 新布局统一使用 `vocab.json5`；为兼容尚未迁移的自定义配置，若没有 `vocab.json5` 而同目录只有唯一一份旧版 `*_vocab.json5`，仍会读取；
+- `vocab.json5` 与任何 `*_vocab.json5` 并存、或旧版词表多于一份时直接报错，绝不静默择一；
+- 没有任何可用词表 → 报错「规则 … 所在目录没有 `vocab.json5` 词表」；
 - 词表内容必须是 **JSON5 字符串数组**，每项为非空字符串；重复项按首次出现去重；空数组会报错「锚点词表为空」。
-- 词表里的词是**分词后精确匹配的 token 文本**（`token.text`），不是子串、不是前缀。多字词（如 `上面`）必须能被分词器切成一个 token；若实际会被切成多个 token，应在词表里收录切分后的形式，或用该类型目录下的分词修正表（`split_rules.json5`；默认表不存在时按空配置运行，不自动生成）调整切分。
+- 词表里的词是**分词后精确匹配的 token 文本**（`token.text`），不是子串、不是前缀。多字词（如 `上面`）必须能被分词器切成一个 token；若实际会被切成多个 token，应在词表里收录切分后的形式，或用该配置目录下的分词修正表（`split_rules.json5`；默认表不存在时按空配置运行，不自动生成）调整切分。
 
 ```json5
-// config_files/direction/extract/direction_vocab.json5
+// config_files/direction/extract/vocab.json5
 [
     "上", "下", "进", "出", "过", "回", "来", "去",
 ]
@@ -56,7 +56,7 @@ config_files/direction/extract/dependency_rules.json5      # 趋向动词
 1. 锚点发现：句子里 `token.text ∈ 词表` 且通过 `anchors.upos` / `anchors.xpos` 过滤的 token 才是锚点；
 2. 匹配：编译时会把 `anchor` 节点的 `RIGHT_ATTRS.ORTH` **强制覆盖**为 `{"IN": [词表全部词]}`，所以规则作者不需要（也不应该）在 anchor 上另写 `ORTH`。
 
-> 这是本规则文件自己的发现机制，与 `*_expressions.json5` 里的 `_vocab_file` 无关。`dependency_rules.json5` 没有 `vocab_file` 字段；`anchors` 下写 `vocab_file` 不会生效，词表只能靠「同目录唯一文件」确定。
+> 旧 LTP 链路与 `*_expressions.json5` 规则已经移除。`dependency_rules.json5` 没有 `vocab_file` 字段；`anchors` 下写 `vocab_file` 不会生效，词表只能靠「同目录 `vocab.json5`（兼容唯一旧版 `*_vocab.json5`）」确定。
 
 ### 1.3 加载、校验与编译时机
 
@@ -147,7 +147,7 @@ config_files/direction/extract/dependency_rules.json5      # 趋向动词
 
 - `find_anchors` 用 `token.pos_` 对 `upos`、用 `token.tag_` 对 `xpos` 做过滤。对 Stanza 和 spaCy 两个后端，项目构造的 `Doc` 都把后端 `upos` 写进 `POS`、`xpos` 写进 `TAG`（`syntax_backend/spacy_bridge.py`），所以 `TAG`/`xpos` 在两个后端都表示「细粒度词性」，不是 UPOS。
 - `anchors.upos` / `xpos` 只在**锚点发现**阶段生效；匹配阶段不会再用它们过滤。若还想在匹配阶段约束锚点，可在 `anchor` 节点的 `RIGHT_ATTRS` 里写 `POS` / `TAG`（`ORTH` 除外，它会被词表覆盖）。
-- 锚点词表里的词可能有多重词性。例如 `上` 既可能是方位词也可能是动词；如果 `upos` 为空，动词用法的 `上` 也会成为锚点，需要靠结构规则与词网过滤。`direction_vocab.json5` 配 `"upos": ["VERB"]`，正是为了排除方位词用法的 `上` / `下`。
+- 锚点词表里的词可能有多重词性。例如 `上` 既可能是方位词也可能是动词；如果 `upos` 为空，动词用法的 `上` 也会成为锚点，需要靠结构规则与词网过滤。direction 配置的 `extract/dependency_rules.json5` 在 `anchors` 中设置 `"upos": ["VERB"]`，正是为了排除方位词用法的 `上` / `下`。
 
 ---
 
@@ -751,7 +751,7 @@ UD 官方把下列子类型列为**半强制**（语言存在该现象就应使�
 
 ## 12. 最小可编译模板
 
-下面这份模板包含 `anchors`、两个 `backends`、`rules`、`variants`、`pattern`、`roles` 全套字段。它只用于说明格式，不是推荐规则；验证时请把内容保存到**临时目录**下的 `localization/dependency_rules.json5`，并在同目录放一个唯一的 `*_vocab.json5`，**不要直接覆盖**正式的 `config_files/localization/extract/dependency_rules.json5`。
+下面这份模板包含 `anchors`、两个 `backends`、`rules`、`variants`、`pattern`、`roles` 全套字段。它只用于说明格式，不是推荐规则；验证时请把内容和一份 `vocab.json5` 保存到**临时目录**下的 `localization/extract/`（或直接使用配置编辑器新建临时配置），**不要直接覆盖**正式的 `config_files/localization/extract/dependency_rules.json5`。
 
 ```json5
 {
@@ -899,10 +899,10 @@ UD 官方把下列子类型列为**半强制**（语言存在该现象就应使�
    原因：例如 figure 与 ground 共用 `node: "x"`，一个 true 一个 false。
    处理：改用不同节点，或统一 required。
 
-5. **词表缺失 / 多个 / 格式不对**
-   现象：加载报错「没有 `*_vocab.json5`」「有多个 … 必须恰好一个」「词表必须是 JSON5 数组」「锚点词表为空」。
-   原因：词表放错目录、同目录放了备份文件（如 `backup_localization_vocab.json5` 也匹配 glob）、写成对象、空数组。
-   处理：同目录只保留一个 `*_vocab.json5`，内容为非空字符串数组。
+5. **词表缺失 / 新旧并存 / 格式不对**
+   现象：加载报错「没有 `vocab.json5` 词表」「新旧词表并存」「有多个 `*_vocab.json5`」「词表必须是 JSON5 数组」「锚点词表为空」。
+   原因：词表放错目录、同目录留了旧版备份（如 `localization_vocab.json5` 或 `backup_vocab.json5`）、写成对象、空数组。
+   处理：同目录只保留唯一的 `vocab.json5`（旧配置迁移时删除旧版 `*_vocab.json5`），内容为非空字符串数组。
 
 6. **配了 `stanza` 却用 `spacy` 跑（或反之）**
    现象：运行时报「规则 … 没有为后端 'spacy' 配置规则」。

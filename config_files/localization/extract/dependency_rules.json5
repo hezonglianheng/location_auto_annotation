@@ -2,7 +2,7 @@
     "anchors": {
         // Stanza 中文模型与 spaCy 中文模型的 POS 层不同，这里只约束锚点词表；
         // 具体 POS 由各变体的 RIGHT_ATTRS 分别表达。
-        // 锚点词表自动读取本文件同目录下唯一的 *_vocab.json5。
+        // 锚点词表自动读取本文件同目录下唯一的 vocab.json5（兼容唯一的旧 *_vocab.json5）。
         "upos": []
     },
     "backends": {

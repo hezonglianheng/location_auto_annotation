@@ -9,8 +9,8 @@
 ## 依赖、设备与模型
 
 - **Python 依赖**：`spacy>=3.8,<3.9`、`spacy-pkuseg`、`matplotlib==3.11.x`（已写入 `pyproject.toml` / `uv.lock`）。
-- **推理设备固定 CPU**：加载模型前显式调用 `spacy.require_cpu()`；有 GPU 也不会上卡，也不读取 `LTP_DEVICE` 环境变量。
-- **模型不在仓库里**，默认名称与目录由 `config.py` 决定：
+- **推理设备固定 CPU**：加载模型前显式调用 `spacy.require_cpu()`；有 GPU 也不会上卡。
+- **模型不在仓库里**，默认名称与目录由 `utils/settings/config.py` 决定：
   - `SPACY_MODEL`：默认 `zh_core_web_sm`；
   - `SPACY_MODEL_DIR`：默认项目根目录下的 `spacy_models/`（已加入 `.gitignore`），也可用 `SPACY_MODEL_DIR` 环境变量覆盖。
 

@@ -1,0 +1,1487 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>依存规则说明</title>
+<link rel="stylesheet" href="../css/theme.css">
+<link rel="stylesheet" href="../css/editor_instruction.css">
+<script src="../js/theme.js"></script>
+</head>
+<body>
+<header class="ce-doc-topbar">
+  <div class="ce-doc-topbar-inner">
+    <div class="ce-doc-topbar-left">
+      <a class="ce-doc-back" href="/">← 返回配置编辑器</a>
+      <span class="ce-doc-divider" aria-hidden="true"></span>
+      <span class="ce-doc-badge">说明文档</span>
+      <span class="ce-doc-title">依存规则说明</span>
+    </div>
+    <button type="button" class="ce-theme-toggle" data-ce-theme-toggle disabled aria-label="主题切换不可用">主题切换不可用</button>
+  </div>
+</header>
+<div class="ce-doc-shell">
+<nav class="ce-doc-toc"><ul>
+<li><a href="#依存规则文件编写说明dependency_rules.json5">依存规则文件编写说明（<code>dependency_rules.json5</code>）</a>
+<ul>
+<li><a href="#文件位置语料类型与词表">1. 文件位置、语料类型与词表</a>
+<ul>
+<li><a href="#目录决定语料类型文件里不写-kind">1.1 目录决定语料类型，文件里不写 <code>kind</code></a></li>
+<li><a href="#同目录必须恰好一个-_vocab.json5">1.2 同目录必须恰好一个 <code>*_vocab.json5</code></a></li>
+<li><a href="#加载校验与编译时机">1.3 加载、校验与编译时机</a></li>
+</ul></li>
+<li><a href="#顶层结构">2. 顶层结构</a></li>
+<li><a href="#anchors锚点">3. <code>anchors</code>：锚点</a></li>
+<li><a href="#backends按后端分支没有自动回退">4. <code>backends</code>：按后端分支，<strong>没有自动回退</strong></a></li>
+<li><a href="#rules-与-variants数组顺序就是优先级">5. <code>rules</code> 与 <code>variants</code>：数组顺序就是优先级</a></li>
+<li><a href="#pattern依赖模式">6. <code>pattern</code>：依赖模式</a>
+<ul>
+<li><a href="#节点四键">6.1 节点四键</a></li>
+<li><a href="#right_attrs-常用键">6.2 <code>RIGHT_ATTRS</code> 常用键</a></li>
+<li><a href="#in-not_in-regex-写法">6.3 <code>IN</code> / <code>NOT_IN</code> / <code>REGEX</code> 写法</a></li>
+<li><a href="#rel_op-全表以-spacy-dependencymatcher-为准">6.4 <code>REL_OP</code> 全表（以 spaCy DependencyMatcher 为准）</a></li>
+</ul></li>
+<li><a href="#rolesfigure-ground-event">7. <code>roles</code>：figure / ground / event</a>
+<ul>
+<li><a href="#角色字段">7.1 角色字段</a></li>
+<li><a href="#span_mode">7.2 <code>span_mode</code></a></li>
+<li><a href="#可选节点requiredfalse">7.3 可选节点（<code>required=false</code>）</a></li>
+</ul></li>
+<li><a href="#校验约束清单加载阶段">8. 校验约束清单（加载阶段）</a></li>
+<li><a href="#匹配去重与选择">9. 匹配、去重与选择</a>
+<ul>
+<li><a href="#编译完整模式与省略展开">9.1 编译：完整模式与省略展开</a></li>
+<li><a href="#候选完整匹配优先">9.2 候选：完整匹配优先</a></li>
+<li><a href="#选择首次通过即停止">9.3 选择：首次通过即停止</a></li>
+</ul></li>
+<li><a href="#标签体系">10. 标签体系</a>
+<ul>
+<li><a href="#upos17-个right_attrs.pos">10.1 UPOS（17 个，<code>RIGHT_ATTRS.POS</code>）</a></li>
+<li><a href="#xposright_attrs.tag不是-upos">10.2 XPOS（<code>RIGHT_ATTRS.TAG</code>）不是 UPOS</a></li>
+<li><a href="#deprel37-个基础关系right_attrs.dep">10.3 DEPREL（37 个基础关系，<code>RIGHT_ATTRS.DEP</code>）</a></li>
+<li><a href="#常见半强制子类型">10.4 常见/半强制子类型</a></li>
+<li><a href="#dep-与-rel_op-的区别重点">10.5 <code>DEP</code> 与 <code>REL_OP</code> 的区别（重点）</a></li>
+</ul></li>
+<li><a href="#真实规则逐行讲解">11. 真实规则逐行讲解</a>
+<ul>
+<li><a href="#locality_nominal_modifier-..._single桌子上的书">11.1 <code>locality_nominal_modifier</code> / <code>..._single</code>（桌子上的书）</a></li>
+<li><a href="#double桌子上面的书">11.2 <code>..._double</code>（桌子上面的书）</a></li>
+<li><a href="#direction_verb_as_center他进教室">11.3 <code>direction_verb_as_center</code>（他进教室）</a></li>
+</ul></li>
+<li><a href="#最小可编译模板">12. 最小可编译模板</a></li>
+<li><a href="#与离线工具-analyze_tools-的编号差异">13. 与离线工具 <code>analyze_tools</code> 的编号差异</a></li>
+<li><a href="#常见错误排查">14. 常见错误排查</a></li>
+<li><a href="#参考资料">15. 参考资料</a></li>
+</ul></li>
+</ul></nav>
+<main class="ce-doc-content">
+<h1 id="依存规则文件编写说明dependency_rules.json5">依存规则文件编写说明（<code>dependency_rules.json5</code>）</h1>
+<p><span class="ce-repo-path" title="仓库路径：../../README.md">项目说明</span> · <span class="ce-repo-path" title="仓库路径：../../README.md#文档导航">文档导航</span> · <span class="ce-repo-path" title="仓库路径：README.md">配置体系总览</span> · <a href="role_lexeme.html">语义角色词网配置编写说明</a></p>
+<p>本文面向<strong>规则编写者</strong>，说明 <code>config_files/&lt;语料类型&gt;/extract/dependency_rules.json5</code> 的字段、语义、校验约束与排错方法。内容以当前实现为准：</p>
+<ul>
+<li><code>extract/role_extract/rule_config.py</code>：JSON5 解析、字段校验、<code>kind</code> 推导、词表自动发现；</li>
+<li><code>extract/role_extract/dependency_rules.py</code>：规则编译成 spaCy <code>DependencyMatcher</code>、锚点 <code>ORTH</code> 覆盖、完整匹配优先；</li>
+<li><code>extract/role_extract/spatial_selection.py</code>：按规则/变体顺序回退与词网语义确认。</li>
+</ul>
+<p>如果实现与本文不一致，<strong>以代码为准</strong>，并请同步更新本文。</p>
+<hr />
+<h2 id="文件位置语料类型与词表">1. 文件位置、语料类型与词表</h2>
+<h3 id="目录决定语料类型文件里不写-kind">1.1 目录决定语料类型，文件里不写 <code>kind</code></h3>
+<p>规则文件固定命名为 <code>dependency_rules.json5</code>，放在：</p>
+<pre><code>config_files/localization/extract/dependency_rules.json5   # 方位词
+config_files/direction/extract/dependency_rules.json5      # 趋向动词</code></pre>
+<p>加载时 <code>kind</code> 由<strong>规则文件所在目录名</strong>推导（<code>_derive_kind</code>，目录名取自 <code>corpus_type_dir_name</code>）：</p>
+<ul>
+<li>目录名是 <code>localization</code> / <code>direction</code>（或 <code>loc</code>、<code>dir</code> 等别名，经 <code>normalize_corpus_type</code> 归一）时，<code>kind</code> 就是该配置目录名；现行布局 <code>config_files/&lt;类型&gt;/extract/</code> 会跳过固定的 <code>extract</code> 层再取类型目录名；</li>
+<li>认不出的目录名会原样成为 <code>kind</code>，<code>load_rule_set</code> 本身不报错，但执行入口 <code>_validate_rule_kinds</code> 会拒绝，并提示把规则放到 <code>localization/</code> 或 <code>direction/</code> 下。</li>
+</ul>
+<p>因此：</p>
+<ul>
+<li><strong>不要在文件里写 <code>kind</code></strong>。当前实现既不读取它，也不会因它报错，但写了没有任何效果，容易误导后来者。</li>
+<li>文件移动目录会改变 <code>kind</code>，进而改变 <code>role_lexeme.json5</code> 的语义检查策略，复制规则时务必确认目标目录。</li>
+</ul>
+<h3 id="同目录必须恰好一个-_vocab.json5">1.2 同目录必须恰好一个 <code>*_vocab.json5</code></h3>
+<p>锚点词表<strong>不能</strong>在规则文件里指定路径，而是自动从规则文件所在目录发现（现行布局即 <code>config_files/&lt;语料类型&gt;/extract/</code>，规则与词表必须同在该目录）：</p>
+<ul>
+<li>只扫描规则文件的<strong>直接父目录</strong>，不递归、不回退项目根或当前工作目录；</li>
+<li>必须恰好一个文件名匹配 <code>*_vocab.json5</code>：
+<ul>
+<li>0 个 → 报错「规则 … 所在目录没有 <code>*_vocab.json5</code> 词表」；</li>
+<li>多于 1 个 → 报错「… 有多个 <code>*_vocab.json5</code> 词表 …；必须恰好一个」。</li>
+</ul></li>
+<li>词表内容必须是 <strong>JSON5 字符串数组</strong>，每项为非空字符串；重复项按首次出现去重；空数组会报错「锚点词表为空」。</li>
+<li>词表里的词是<strong>分词后精确匹配的 token 文本</strong>（<code>token.text</code>），不是子串、不是前缀。多字词（如 <code>上面</code>）必须能被分词器切成一个 token；若实际会被切成多个 token，应在词表里收录切分后的形式，或用该类型目录下的分词修正表（<code>split_rules.json5</code>；默认表不存在时按空配置运行，不自动生成）调整切分。</li>
+</ul>
+<pre class="json5"><code>// config_files/direction/extract/direction_vocab.json5
+[
+    &quot;上&quot;, &quot;下&quot;, &quot;进&quot;, &quot;出&quot;, &quot;过&quot;, &quot;回&quot;, &quot;来&quot;, &quot;去&quot;,
+]</code></pre>
+<p>词表同时决定两件事：</p>
+<ol type="1">
+<li>锚点发现：句子里 <code>token.text ∈ 词表</code> 且通过 <code>anchors.upos</code> / <code>anchors.xpos</code> 过滤的 token 才是锚点；</li>
+<li>匹配：编译时会把 <code>anchor</code> 节点的 <code>RIGHT_ATTRS.ORTH</code> <strong>强制覆盖</strong>为 <code>{"IN": [词表全部词]}</code>，所以规则作者不需要（也不应该）在 anchor 上另写 <code>ORTH</code>。</li>
+</ol>
+<blockquote>
+<p>这是本规则文件自己的发现机制，与 <code>*_expressions.json5</code> 里的 <code>_vocab_file</code> 无关。<code>dependency_rules.json5</code> 没有 <code>vocab_file</code> 字段；<code>anchors</code> 下写 <code>vocab_file</code> 不会生效，词表只能靠「同目录唯一文件」确定。</p>
+</blockquote>
+<h3 id="加载校验与编译时机">1.3 加载、校验与编译时机</h3>
+<ul>
+<li><code>load_rule_set(path)</code>：读 JSON5、做结构校验、发现词表、计算 <code>rule_hash</code>。<strong>不加载任何 NLP 模型</strong>。</li>
+<li><code>DependencyRuleEngine(rule_set, backend, vocab)</code> 构造时才把规则编译进 <code>DependencyMatcher(validate=True)</code>。因此有些错误（如 <code>LEFT_ID</code> 引用了尚未定义的节点、节点里拼错键名、非法 <code>REL_OP</code>）会在编译阶段才暴露，而不是 <code>load_rule_set</code> 阶段。</li>
+<li><code>rule_hash</code> 覆盖规则内容与词表文件哈希，写入提取输出的 manifest（<code>rules[].hash</code>）用于追溯「这批结果用的是哪份规则/词表」；它不是句法分析缓存的键（分析缓存按文本与后端设置复用，改规则不需要重跑句法分析）。</li>
+</ul>
+<hr />
+<h2 id="顶层结构">2. 顶层结构</h2>
+<p>顶层只能是对象，当前读取的键只有 <code>anchors</code> 与 <code>backends</code>：</p>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>路径</th>
+<th>必填</th>
+<th>类型</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>anchors</code></td>
+<td>是</td>
+<td>对象</td>
+<td>锚点约束；见 §3</td>
+</tr>
+<tr class="even">
+<td><code>backends</code></td>
+<td>是</td>
+<td>对象</td>
+<td>至少一个后端；键只能是 <code>stanza</code> / <code>spacy</code>；见 §4</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>约束与注意：</p>
+<ul>
+<li>顶层出现 <code>roles</code> 会被明确拒绝（旧格式遗留）：「不再支持顶层 roles；请把 required 写回各 variant.roles 的角色对象」。</li>
+<li>其他未知顶层键目前被忽略。不要因此依赖它们；尤其不要写 <code>kind</code>、<code>anchors.vocab_file</code>，也不要期待任何「自动回退」字段。</li>
+<li>JSON5 允许 <code>//</code> 注释、尾逗号；但<strong>不允许重复键</strong>（<code>allow_duplicate_keys=False</code>），也不允许 <code>NaN</code> / <code>Infinity</code>。</li>
+</ul>
+<p>最小骨架（只有必备字段）：</p>
+<pre class="json5"><code>{
+    &quot;anchors&quot;: {},
+    &quot;backends&quot;: {
+        &quot;stanza&quot;: {
+            &quot;rules&quot;: [
+                {
+                    &quot;id&quot;: &quot;my_rule&quot;,
+                    &quot;variants&quot;: [
+                        {
+                            &quot;id&quot;: &quot;my_variant&quot;,
+                            &quot;pattern&quot;: [
+                                {&quot;RIGHT_ID&quot;: &quot;anchor&quot;, &quot;RIGHT_ATTRS&quot;: {}},
+                                {
+                                    &quot;LEFT_ID&quot;: &quot;anchor&quot;,
+                                    &quot;REL_OP&quot;: &quot;&gt;&quot;,
+                                    &quot;RIGHT_ID&quot;: &quot;figure&quot;,
+                                    &quot;RIGHT_ATTRS&quot;: {&quot;DEP&quot;: &quot;nsubj&quot;},
+                                },
+                            ],
+                            &quot;roles&quot;: {
+                                &quot;figure&quot;: {&quot;node&quot;: &quot;figure&quot;, &quot;required&quot;: true},
+                                &quot;ground&quot;: {&quot;node&quot;: null, &quot;required&quot;: false},
+                                &quot;event&quot;: {&quot;node&quot;: null, &quot;required&quot;: false},
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
+    },
+}</code></pre>
+<p>（只配了一个后端，因此只能在该后端上运行；见 §4。）</p>
+<hr />
+<h2 id="anchors锚点">3. <code>anchors</code>：锚点</h2>
+<pre class="json5"><code>&quot;anchors&quot;: {
+    &quot;upos&quot;: [&quot;VERB&quot;],   // 可省略、可空数组、也可写成单个字符串
+    &quot;xpos&quot;: [],         // 同上
+}</code></pre>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>作用</th>
+<th>取值</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>upos</code></td>
+<td>锚点 token 的 <strong>UPOS</strong>（粗粒度词性）必须命中其中之一</td>
+<td>字符串或字符串数组；空数组/省略 = 不限</td>
+</tr>
+<tr class="even">
+<td><code>xpos</code></td>
+<td>锚点 token 的 <strong>XPOS</strong>（语言/树库特有细粒度词性）必须命中其中之一</td>
+<td>字符串或字符串数组；空数组/省略 = 不限</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>语义：</p>
+<ul>
+<li>同一字段内是 <strong>OR</strong>（<code>["NOUN","PROPN"]</code> 表示二者之一）；</li>
+<li>两个字段之间是 <strong>AND</strong>（都非空时必须同时满足）；</li>
+<li><strong>空数组或省略</strong>表示该维度不限；写成 <code>null</code> 也等价于省略；</li>
+<li>写成单个字符串时按一个元素的集合处理（如 <code>"upos": "VERB"</code>），此时必须是有效标签；写空字符串 <code>""</code> <strong>不会</strong>被当作不限，而是一个永远无法命中的标签，会把所有锚点过滤掉——宁可不写也不要写空串；数组元素必须是非空字符串（<code>[""]</code> 会直接报错）；</li>
+<li>词表命中是前提，<code>upos</code> / <code>xpos</code> 是附加过滤。</li>
+</ul>
+<p>实现细节（写规则时容易踩）：</p>
+<ul>
+<li><code>find_anchors</code> 用 <code>token.pos_</code> 对 <code>upos</code>、用 <code>token.tag_</code> 对 <code>xpos</code> 做过滤。对 Stanza 和 spaCy 两个后端，项目构造的 <code>Doc</code> 都把后端 <code>upos</code> 写进 <code>POS</code>、<code>xpos</code> 写进 <code>TAG</code>（<code>syntax_backend/spacy_bridge.py</code>），所以 <code>TAG</code>/<code>xpos</code> 在两个后端都表示「细粒度词性」，不是 UPOS。</li>
+<li><code>anchors.upos</code> / <code>xpos</code> 只在<strong>锚点发现</strong>阶段生效；匹配阶段不会再用它们过滤。若还想在匹配阶段约束锚点，可在 <code>anchor</code> 节点的 <code>RIGHT_ATTRS</code> 里写 <code>POS</code> / <code>TAG</code>（<code>ORTH</code> 除外，它会被词表覆盖）。</li>
+<li>锚点词表里的词可能有多重词性。例如 <code>上</code> 既可能是方位词也可能是动词；如果 <code>upos</code> 为空，动词用法的 <code>上</code> 也会成为锚点，需要靠结构规则与词网过滤。<code>direction_vocab.json5</code> 配 <code>"upos": ["VERB"]</code>，正是为了排除方位词用法的 <code>上</code> / <code>下</code>。</li>
+</ul>
+<hr />
+<h2 id="backends按后端分支没有自动回退">4. <code>backends</code>：按后端分支，<strong>没有自动回退</strong></h2>
+<pre class="json5"><code>&quot;backends&quot;: {
+    &quot;stanza&quot;: { &quot;rules&quot;: [ ... ] },
+    &quot;spacy&quot;:  { &quot;rules&quot;: [ ... ] },
+}</code></pre>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>路径</th>
+<th>必填</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>backends</code></td>
+<td>是</td>
+<td>至少配置一个后端</td>
+</tr>
+<tr class="even">
+<td><code>backends.&lt;name&gt;</code></td>
+<td>—</td>
+<td>键只允许 <code>stanza</code>、<code>spacy</code>（<code>SUPPORTED_BACKENDS</code>）；其他名字直接报错</td>
+</tr>
+<tr class="odd">
+<td><code>backends.&lt;name&gt;.rules</code></td>
+<td>是</td>
+<td>非空数组</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>要点：</p>
+<ul>
+<li>运行时<strong>只使用当前后端</strong>对应的分支（<code>RuleSet.rules_for(backend)</code>）。当前后端是 <code>spacy</code> 时，即使只配了 <code>stanza</code> 规则，也<strong>不会</strong>回退去用 Stanza 规则，而是报错「规则 … 没有为后端 ‘spacy’ 配置规则；已配置：[‘stanza’]」。</li>
+<li>想同时支持两个后端，就必须写两份 <code>rules</code>。两个分支的规则 id 可以相同（<code>localization</code> 里两边都有 <code>locality_nominal_modifier</code>），也可以完全不同。</li>
+<li>两个后端的标签体系可能不同，<strong>不能简单复制</strong>：
+<ul>
+<li>Stanza 中文模型输出 UD v2 风格依存标签（<code>obj</code>、<code>root</code>、<code>nmod</code>、<code>acl:relcl</code> 等）；</li>
+<li>项目当前使用的 spaCy 中文模型输出 OntoNotes 风格标签（<code>dobj</code>、<code>ROOT</code>、<code>nsubjpass</code>、<code>auxpass</code>、<code>name</code>、<code>neg</code> 等）。 同一份规则直接复制到另一分支，常见结果是「结构明明对，却完全不命中」。</li>
+</ul></li>
+<li>规则 id 的唯一性范围是<strong>同一个后端内部</strong>；不同后端可以重名。variant id 的唯一性范围是<strong>同一条 rule 内部</strong>。</li>
+</ul>
+<p>现有例子（<code>config_files/direction/extract/dependency_rules.json5</code>）就体现了差异：Stanza 分支的 <code>ground</code> 写 <code>{"IN": ["obj", "iobj", "obl"]}</code>，spaCy 分支写成 <code>{"IN": ["obj", "dobj", "iobj", "obl"]}</code>，把 spaCy 的 <code>dobj</code> 也纳入。</p>
+<hr />
+<h2 id="rules-与-variants数组顺序就是优先级">5. <code>rules</code> 与 <code>variants</code>：数组顺序就是优先级</h2>
+<pre class="json5"><code>&quot;rules&quot;: [
+    {
+        &quot;id&quot;: &quot;locality_nominal_modifier&quot;,
+        &quot;variants&quot;: [
+            {&quot;id&quot;: &quot;..._single&quot;, &quot;pattern&quot;: [ ... ], &quot;roles&quot;: { ... }},
+            {&quot;id&quot;: &quot;..._double&quot;, &quot;pattern&quot;: [ ... ], &quot;roles&quot;: { ... }},
+        ],
+    },
+    { &quot;id&quot;: &quot;locality_in_small_clause&quot;, &quot;variants&quot;: [ ... ] },
+]</code></pre>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>必填</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>rules[].id</code></td>
+<td>是</td>
+<td>非空字符串；同一后端内唯一</td>
+</tr>
+<tr class="even">
+<td><code>rules[].variants</code></td>
+<td>是</td>
+<td>非空数组</td>
+</tr>
+<tr class="odd">
+<td><code>variants[].id</code></td>
+<td>是</td>
+<td>非空字符串；同一 rule 内唯一</td>
+</tr>
+<tr class="even">
+<td><code>variants[].pattern</code></td>
+<td>是</td>
+<td>非空数组；见 §6</td>
+</tr>
+<tr class="odd">
+<td><code>variants[].roles</code></td>
+<td>是</td>
+<td>对象；必须声明 <code>figure</code>；见 §7</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>顺序语义（务必理解）：</p>
+<ul>
+<li>数组下标就是 <code>rule_order</code> / <code>variant_order</code>，<strong>没有单独的 priority 字段</strong>。</li>
+<li>选择时按下标从小到大尝试：先规则 0 的所有变体，再规则 1……；同一规则内先变体 0，再变体 1……</li>
+<li>某个锚点一旦有候选通过语义检查即停止，后面的规则/变体不再尝试。因此「更具体、更可靠」的规则应放在前面，「兜底/宽松」的规则放在后面。</li>
+<li>变体顺序也影响「完整匹配优先」之外的取舍：同一锚点下，靠前的变体先被检查。</li>
+</ul>
+<hr />
+<h2 id="pattern依赖模式">6. <code>pattern</code>：依赖模式</h2>
+<h3 id="节点四键">6.1 节点四键</h3>
+<p><code>pattern</code> 是节点对象数组，每个节点描述一个 token 及其与已定义节点的关系：</p>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>键</th>
+<th>必填</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>RIGHT_ID</code></td>
+<td>是</td>
+<td>本节点的唯一名字（非空字符串）</td>
+</tr>
+<tr class="even">
+<td><code>RIGHT_ATTRS</code></td>
+<td>否</td>
+<td>本节点要匹配的 token 属性；省略或 <code>null</code> 等价 <code>{}</code>（匹配任意 token）</td>
+</tr>
+<tr class="odd">
+<td><code>LEFT_ID</code></td>
+<td>除首节点外必填</td>
+<td>已在前文定义过的节点名；引用未定义名字会在编译期报错</td>
+</tr>
+<tr class="even">
+<td><code>REL_OP</code></td>
+<td>除首节点外必填</td>
+<td>左右节点的依存/位置关系；见 §6.4</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>硬性规则：</p>
+<ul>
+<li><strong>恰好一个</strong>节点的 <code>RIGHT_ID</code> 为 <code>"anchor"</code>（加载器检查数量；0 个或多个都报错）。</li>
+<li>节点名不能重复。</li>
+<li>一个节点必须先作为 <code>RIGHT_ID</code> 出现，之后才能作为 <code>LEFT_ID</code> 被引用。加载器不检查这一点，但 spaCy 编译时会失败，所以按「anchor 在最前，其余节点从已定义节点向外扩展」书写。</li>
+<li><code>anchor</code> 节点建议写在数组第一位，且只写 <code>RIGHT_ID</code> + <code>RIGHT_ATTRS</code>。spaCy 要求<strong>首节点</strong>只含这两键（首节点带 <code>LEFT_ID</code>/<code>REL_OP</code> 会编译失败），但不要求首节点必须叫 <code>anchor</code>；把 anchor 放第一位是项目约定，便于阅读，也避免「首节点被当成锚点」的误解。</li>
+<li><code>REL_OP</code>、<code>LEFT_ID</code> 拼错或缺失，通常也在编译期报错，而不是加载期。</li>
+</ul>
+<h3 id="right_attrs-常用键">6.2 <code>RIGHT_ATTRS</code> 常用键</h3>
+<p><code>RIGHT_ATTRS</code> 的值就是 spaCy token pattern，常用键：</p>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>键</th>
+<th>对应 token 属性</th>
+<th>在本项目中的含义</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>ORTH</code></td>
+<td><code>token.orth_</code>（精确文本）</td>
+<td>精确词形；<strong>anchor 上会被词表覆盖</strong>，其他节点可用</td>
+</tr>
+<tr class="even">
+<td><code>POS</code></td>
+<td><code>token.pos_</code></td>
+<td><strong>UPOS</strong>（UD 粗粒度词性），如 <code>NOUN</code>、<code>VERB</code></td>
+</tr>
+<tr class="odd">
+<td><code>TAG</code></td>
+<td><code>token.tag_</code></td>
+<td><strong>XPOS</strong>（语言/树库特有细粒度词性），如 <code>NN</code>、<code>VV</code>、<code>PN</code></td>
+</tr>
+<tr class="even">
+<td><code>DEP</code></td>
+<td><code>token.dep_</code></td>
+<td><strong>DEPREL</strong>（该节点到它自己 head 的依存关系），如 <code>nsubj</code>、<code>nmod:poss</code></td>
+</tr>
+<tr class="odd">
+<td><code>LEMMA</code></td>
+<td><code>token.lemma_</code></td>
+<td>词元</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>语义区分（最常混的三项）：</p>
+<ul>
+<li><code>POS</code> 是 <strong>UPOS</strong>，跨语言、粗粒度，取值见 §10.1；</li>
+<li><code>TAG</code> 是 <strong>XPOS</strong>，由具体模型/树库决定，<strong>不是 UPOS</strong>。写 <code>"TAG": "NOUN"</code> 基本不会命中；用 <code>POS</code> 表达 UPOS。</li>
+<li><code>DEP</code> 是<strong>依存关系标签</strong>，精确字符串匹配，包括子类型（<code>nmod</code> 与 <code>nmod:poss</code> 是两个不同字符串）。</li>
+</ul>
+<p>补充：</p>
+<ul>
+<li>属性值区分大小写；<code>POS</code>/<code>DEP</code> 用模型实际输出的字符串。</li>
+<li>matcher 支持的其他 token 属性（<code>LOWER</code>、<code>IS_PUNCT</code> 等）也能写，但本项目规则以 <code>ORTH</code>/<code>POS</code>/<code>TAG</code>/<code>DEP</code>/<code>LEMMA</code> 为主，避免引入与中文分词无关的假设。</li>
+<li>标签值<strong>不会</strong>在加载阶段对照 UD 清单校验。写错（例如在 spaCy 分支把 <code>nsubjpass</code> 写成 UD 的 <code>nsubj:pass</code>，或反过来）不会报错，只会永远匹配不到。</li>
+</ul>
+<h3 id="in-not_in-regex-写法">6.3 <code>IN</code> / <code>NOT_IN</code> / <code>REGEX</code> 写法</h3>
+<p>单值：</p>
+<pre class="json5"><code>{&quot;POS&quot;: &quot;VERB&quot;}
+{&quot;DEP&quot;: &quot;nsubj&quot;}</code></pre>
+<p>集合（字段内 OR）：</p>
+<pre class="json5"><code>{&quot;POS&quot;: {&quot;IN&quot;: [&quot;NOUN&quot;, &quot;PROPN&quot;, &quot;PRON&quot;]}}
+{&quot;DEP&quot;: {&quot;IN&quot;: [&quot;obj&quot;, &quot;iobj&quot;, &quot;obl&quot;]}}
+{&quot;DEP&quot;: {&quot;NOT_IN&quot;: [&quot;punct&quot;, &quot;dep&quot;]}}</code></pre>
+<p>正则（作用于<strong>单个 token</strong> 的该属性字符串）：</p>
+<pre class="json5"><code>{&quot;TAG&quot;: {&quot;REGEX&quot;: &quot;^(NN|VV)&quot;}}
+{&quot;LEMMA&quot;: {&quot;REGEX&quot;: &quot;^[一二三四五六七八九十]+$&quot;}}</code></pre>
+<p>注意：</p>
+<ul>
+<li><code>REGEX</code> 匹配的是单个 token 的属性值，不是整句文本；</li>
+<li>集合与正则都是精确字符串层面的操作，<code>"IN": ["nmod"]</code> <strong>不会</strong>匹配 <code>nmod:poss</code>；</li>
+<li>同一条边上的多个条件（如 <code>POS</code> 与 <code>DEP</code> 同时写）是 AND。</li>
+</ul>
+<h3 id="rel_op-全表以-spacy-dependencymatcher-为准">6.4 <code>REL_OP</code> 全表（以 spaCy DependencyMatcher 为准）</h3>
+<p>记 <code>LEFT_ID = A</code>、<code>RIGHT_ID = B</code>。表中「左/右」指节点在 <code>LEFT_ID</code> / <code>RIGHT_ID</code> 中的位置，不是语序。</p>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>REL_OP</th>
+<th>语义（A 与 B 的关系）</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>&gt;</code></td>
+<td>A 是 B 的直接 head（B 是 A 的直接依存子节点）</td>
+</tr>
+<tr class="even">
+<td><code>&lt;</code></td>
+<td>A 是 B 的直接 dependent（B 是 A 的直接 head）</td>
+</tr>
+<tr class="odd">
+<td><code>&gt;&gt;</code></td>
+<td>A 是 B 的祖先：沿 head→dep 方向从 A 可到达 B（任意层级）</td>
+</tr>
+<tr class="even">
+<td><code>&lt;&lt;</code></td>
+<td>A 是 B 的后代：沿 dep→head 方向从 A 可到达 B（任意层级）</td>
+</tr>
+<tr class="odd">
+<td><code>.</code></td>
+<td>A 紧邻在 B 之前（<code>A.i == B.i - 1</code>），且在同一依存树内</td>
+</tr>
+<tr class="even">
+<td><code>.*</code></td>
+<td>A 在 B 之前（<code>A.i &lt; B.i</code>），且在同一依存树内</td>
+</tr>
+<tr class="odd">
+<td><code>;</code></td>
+<td>A 紧邻在 B 之后（<code>A.i == B.i + 1</code>），且在同一依存树内</td>
+</tr>
+<tr class="even">
+<td><code>;*</code></td>
+<td>A 在 B 之后（<code>A.i &gt; B.i</code>），且在同一依存树内</td>
+</tr>
+<tr class="odd">
+<td><code>$+</code></td>
+<td>B 是 A 的右紧邻兄弟（同一 head，<code>A.i == B.i - 1</code>）</td>
+</tr>
+<tr class="even">
+<td><code>$-</code></td>
+<td>B 是 A 的左紧邻兄弟（同一 head，<code>A.i == B.i + 1</code>）</td>
+</tr>
+<tr class="odd">
+<td><code>$++</code></td>
+<td>B 是 A 的右侧兄弟（同一 head，<code>A.i &lt; B.i</code>）</td>
+</tr>
+<tr class="even">
+<td><code>$--</code></td>
+<td>B 是 A 的左侧兄弟（同一 head，<code>A.i &gt; B.i</code>）</td>
+</tr>
+<tr class="odd">
+<td><code>&gt;+</code></td>
+<td>B 是 A 的右紧邻孩子（A 是 B 的 head，<code>A.i == B.i - 1</code>）</td>
+</tr>
+<tr class="even">
+<td><code>&gt;-</code></td>
+<td>B 是 A 的左紧邻孩子（A 是 B 的 head，<code>A.i == B.i + 1</code>）</td>
+</tr>
+<tr class="odd">
+<td><code>&gt;++</code></td>
+<td>B 是 A 的右侧孩子（A 是 B 的 head，<code>A.i &lt; B.i</code>）</td>
+</tr>
+<tr class="even">
+<td><code>&gt;--</code></td>
+<td>B 是 A 的左侧孩子（A 是 B 的 head，<code>A.i &gt; B.i</code>）</td>
+</tr>
+<tr class="odd">
+<td><code>&lt;+</code></td>
+<td>B 是 A 的右紧邻父节点（A 是 B 的 child，<code>A.i == B.i - 1</code>）</td>
+</tr>
+<tr class="even">
+<td><code>&lt;-</code></td>
+<td>B 是 A 的左紧邻父节点（A 是 B 的 child，<code>A.i == B.i + 1</code>）</td>
+</tr>
+<tr class="odd">
+<td><code>&lt;++</code></td>
+<td>B 是 A 的右侧父节点（A 是 B 的 child，<code>A.i &lt; B.i</code>）</td>
+</tr>
+<tr class="even">
+<td><code>&lt;--</code></td>
+<td>B 是 A 的左侧父节点（A 是 B 的 child，<code>A.i &gt; B.i</code>）</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>使用建议与限制：</p>
+<ul>
+<li>位置类算子（<code>.</code>、<code>.*</code>、<code>;</code>、<code>;*</code>、<code>$+</code>、<code>$++</code>、<code>&gt;+</code>、<code>&gt;++</code>、<code>&lt;+</code>、<code>&lt;++</code> 等）要求两节点在<strong>同一依存树</strong>内；本项目每个 <code>Doc</code> 是一句，因此等价于「同一句内」。</li>
+<li><code>&gt;</code> / <code>&lt;</code> 只检查直接弧，最省时也最稳定；链式/位置算子更容易造成大量候选，拖慢匹配。能写 <code>&gt;</code> 就不要写 <code>&gt;&gt;</code>。</li>
+<li><code>$+</code>/<code>$-</code>/<code>$++</code>/<code>$--</code> 描述的是兄弟关系，<strong>不要求</strong>两节点之间有直接弧。</li>
+<li><code>anchor &gt; figure</code> 的含义：<code>anchor</code> 是 <code>figure</code> 的<strong>直接 head</strong>（<code>figure</code> 是 <code>anchor</code> 的直接依存子节点）。反过来，<code>anchor &lt; ground</code> 表示 <code>anchor</code> 是 <code>ground</code> 的 dependent，即 <strong><code>ground</code> 是 <code>anchor</code> 的 head</strong>。</li>
+<li>每个算子只约束「这一条边/位置关系」；<code>RIGHT_ATTRS.DEP</code> 是右节点到它自己 head 的标签，不一定等于这条边的标签（<code>&gt;</code> 时两者恰好是同一条弧，<code>&lt;</code> 或链式/位置算子时不是），详见 §10.5。</li>
+</ul>
+<hr />
+<h2 id="rolesfigure-ground-event">7. <code>roles</code>：figure / ground / event</h2>
+<pre class="json5"><code>&quot;roles&quot;: {
+    &quot;figure&quot;: {&quot;node&quot;: &quot;figure&quot;, &quot;required&quot;: true},
+    &quot;ground&quot;: {&quot;node&quot;: &quot;ground&quot;, &quot;required&quot;: true, &quot;span_mode&quot;: &quot;head&quot;},
+    &quot;event&quot;:  {&quot;node&quot;: null, &quot;required&quot;: false},
+}</code></pre>
+<h3 id="角色字段">7.1 角色字段</h3>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>键</th>
+<th>必填</th>
+<th>默认</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>node</code></td>
+<td>是</td>
+<td>—</td>
+<td>该角色取哪个 pattern 节点（必须是已定义的 <code>RIGHT_ID</code>），或 <code>null</code> 表示本变体没有这个角色</td>
+</tr>
+<tr class="even">
+<td><code>required</code></td>
+<td>否</td>
+<td><code>true</code></td>
+<td>该角色是否必须出现；<code>false</code> 表示节点可在匹配中省略</td>
+</tr>
+<tr class="odd">
+<td><code>span_mode</code></td>
+<td>否</td>
+<td><code>"head"</code></td>
+<td>角色取词范围：<code>head</code> / <code>subtree</code> / <code>filtered_subtree</code></td>
+</tr>
+<tr class="even">
+<td><code>allow_deps</code></td>
+<td>否</td>
+<td>空</td>
+<td>仅 <code>filtered_subtree</code> 可用；允许递归穿过的 dep 标签</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>硬性约束：</p>
+<ul>
+<li>角色名只允许 <code>figure</code>、<code>ground</code>、<code>event</code>；其他名字报错。</li>
+<li>角色对象只允许上述四个键；未知键报错。</li>
+<li><code>roles</code> 必须声明 <code>figure</code>，且 <code>figure</code> 必须 <code>required=true</code> 并指向真实节点（两种语料都强制，因为语义必检政策）。<code>figure</code> 不能是 <code>null</code>。</li>
+<li><code>node</code> 为 <code>null</code> 时：<code>required</code> 必须是 <code>false</code>，且不允许写 <code>span_mode</code> / <code>allow_deps</code>。</li>
+<li><code>node</code> 非 <code>null</code> 时必须能在该 variant 的 <code>pattern</code> 中找到。</li>
+<li>建议三个角色都显式写出；省略某个角色名不会被当作错误（内部按「可选且缺失」处理），但可读性差，且容易掩盖「忘了写 figure 以外角色」的意图。</li>
+</ul>
+<h3 id="span_mode">7.2 <code>span_mode</code></h3>
+<div class="ce-table-wrap">
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>值</th>
+<th>取值方式</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>head</code>（默认）</td>
+<td>只取角色 head 这一个 token</td>
+</tr>
+<tr class="even">
+<td><code>subtree</code></td>
+<td>取 head 的整棵子树（<code>token.subtree</code>，含 head 自身）</td>
+</tr>
+<tr class="odd">
+<td><code>filtered_subtree</code></td>
+<td>从 head 出发，只沿 <code>allow_deps</code> 中列出的 dep 递归向下，含 head 自身；遇到不在列表中的边就停止，不穿透</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p><code>filtered_subtree</code> 的 <code>allow_deps</code>：</p>
+<ul>
+<li>必须是字符串或字符串数组；空值报错；</li>
+<li>只有 <code>filtered_subtree</code> 允许写 <code>allow_deps</code>，其他模式写了报错；</li>
+<li>匹配是<strong>精确字符串</strong>：<code>nmod</code> 不会匹配 <code>nmod:poss</code>，需要的话把子类型也列进去；</li>
+<li>递归是逐层的：head → 允许 dep 的孩子 → 该孩子再按允许 dep 继续，未列出的边不会继续向下。</li>
+</ul>
+<p>例如取「书」及其定语成分（不跨越「的」）：</p>
+<pre class="json5"><code>&quot;figure&quot;: {
+    &quot;node&quot;: &quot;figure&quot;,
+    &quot;required&quot;: true,
+    &quot;span_mode&quot;: &quot;filtered_subtree&quot;,
+    &quot;allow_deps&quot;: [&quot;amod&quot;, &quot;det&quot;, &quot;nummod&quot;, &quot;compound&quot;],
+}</code></pre>
+<p>角色值最终会记录 head token、token 下标、字符区间、<code>phrase</code> 与 <code>lemma</code>/<code>upos</code>；语义闸门使用 head token 的 <code>lemma</code> 查词网（<code>word</code> 仅用于显示与对齐）。<strong><code>span_mode</code> 主要影响导出/短语，不改变语义闸门的检查对象</strong>。</p>
+<h3 id="可选节点requiredfalse">7.3 可选节点（<code>required=false</code>）</h3>
+<ul>
+<li>可选性只由 <code>roles.*.required</code> 推导，不来自 pattern 里的其他标记。</li>
+<li>可选节点必须是<strong>拓扑叶节点</strong>：pattern 中不能有任何节点把它作为 <code>LEFT_ID</code>（包括被另一个可选节点引用）。否则删掉它会切断其他节点，直接报错（错误信息带 <code>[optional_node_not_leaf]</code>）。</li>
+<li><code>anchor</code> 不能是可选节点（任何引用 anchor 的角色写 <code>required=false</code> 都会报错）。</li>
+<li>同一节点被多个角色引用时，这些角色的 <code>required</code> 必须一致。</li>
+<li>每个 variant 的可选节点数 <code>n</code> 会展开成 <code>2^n</code> 个匹配模式；加载器限制 <code>2^n &lt;= 8</code>，即<strong>最多 3 个可选节点</strong>。超过会报「可选节点组合数 … 超过上限 8」。</li>
+<li>可选节点缺失时，对应角色为 <code>None</code>，不算失败；但<strong>存在时</strong>，凡是被该语料类型实际启用的词网检查，都与 required 角色一样有否决权（见 §9.3）。</li>
+</ul>
+<p>例：<code>locality_nominal_modifier_double</code> 中 <code>ground</code> 是可选叶节点，规则可同时覆盖「桌子上面的书」和「上面的书」两种结构；而 <code>_single</code> 中 <code>ground</code> 被 <code>figure</code> 作为 <code>LEFT_ID</code> 引用，因此只能 required。</p>
+<hr />
+<h2 id="校验约束清单加载阶段">8. 校验约束清单（加载阶段）</h2>
+<p>按 <code>load_rule_set</code> 的实际检查顺序归纳：</p>
+<ol type="1">
+<li>顶层是对象；出现顶层 <code>roles</code> → 报错。</li>
+<li><code>anchors</code> 是对象；<code>upos</code>/<code>xpos</code> 是字符串或字符串数组。</li>
+<li>同目录词表恰好一个；非空字符串数组；非空。</li>
+<li><code>backends</code> 是非空对象；键只能是 <code>stanza</code> / <code>spacy</code>；每个后端 <code>rules</code> 非空。</li>
+<li>每条 rule 有非空 <code>id</code>，同后端内不重复；至少一个 variant。</li>
+<li>每个 variant 有非空 <code>id</code>，同 rule 内不重复；<code>pattern</code> 非空；<code>roles</code> 是对象。</li>
+<li>每个 pattern 节点有非空 <code>RIGHT_ID</code> 且不重复；<code>RIGHT_ATTRS</code> 可省略/<code>null</code>/对象；恰好一个 <code>"anchor"</code>。</li>
+<li>每个角色名合法、对象字段合法；<code>figure</code> 必须存在且 required；<code>node</code> 必须存在或为 <code>null</code>；<code>null</code> 必须配 <code>required=false</code> 且不带 span 配置。</li>
+<li>同一节点不能被 required 值不同的角色引用。</li>
+<li>可选节点不能是 anchor；必须是叶节点；可选节点数不超过 3（<code>2^n &lt;= 8</code>）。</li>
+</ol>
+<p>编译阶段（<code>DependencyRuleEngine</code>）还会检查：<code>LEFT_ID</code> 必须已定义、<code>REL_OP</code> 合法、<code>RIGHT_ATTRS</code> 的键/值符合 spaCy pattern schema。<strong>标签拼写是否正确不在校验范围内</strong>。</p>
+<hr />
+<h2 id="匹配去重与选择">9. 匹配、去重与选择</h2>
+<h3 id="编译完整模式与省略展开">9.1 编译：完整模式与省略展开</h3>
+<ul>
+<li>每个 variant 先编译<strong>完整模式</strong>，再按省略 1 个、2 个……可选节点的顺序展开（<code>_omission_combinations</code>）。</li>
+<li>展开后的模式只保留实际参与的节点，并与 <code>node_ids</code> 一一对齐，用于候选抽取。</li>
+<li>编译时 <code>anchor</code> 节点的 <code>RIGHT_ATTRS.ORTH</code> 被覆盖为词表集合；其他属性保留。</li>
+</ul>
+<h3 id="候选完整匹配优先">9.2 候选：完整匹配优先</h3>
+<ul>
+<li>对同一原始 variant 的所有匹配，先做「完整优先」淘汰：若候选 X 的节点集合是候选 Y 的<strong>严格超集</strong>，且在所有公共节点上绑定到相同 token，则 Y 被丢弃（<code>_prefer_complete_matches</code>）。</li>
+<li>该淘汰<strong>只在同一 variant 内</strong>进行；跨 variant、跨 rule 不做包含淘汰，而是靠顺序决定优先级。</li>
+<li>候选排序键（<code>_sort_key</code>）依次为：
+<ol type="1">
+<li><code>rule_order</code>（规则数组下标）</li>
+<li><code>variant_order</code>（变体数组下标）</li>
+<li><code>figure</code> 的 head token 下标</li>
+<li><code>ground</code> 的 head token 下标</li>
+<li><code>event</code> 的 head token 下标（缺失排最后）</li>
+<li><code>anchor</code> 的 token 下标与 token 下标元组</li>
+</ol></li>
+<li>required 角色缺失的候选直接丢弃；可选角色缺失则保留为 <code>None</code>。</li>
+</ul>
+<h3 id="选择首次通过即停止">9.3 选择：首次通过即停止</h3>
+<p><code>select_for_anchor</code> 对每个锚点：</p>
+<ol type="1">
+<li>按规则数组顺序取规则；</li>
+<li>无结构匹配 → 记录 <code>no_structural_match</code>，试下一条规则；</li>
+<li>有候选 → 按上面的排序逐个做语义确认；</li>
+<li>第一个通过全部适用语义检查的候选被选中，<strong>该锚点后续规则/候选不再尝试</strong>；</li>
+<li>全部失败 → 该锚点 <code>rejected</code>。</li>
+</ol>
+<p>语义检查的实际范围由各语料类型目录下的 <code>role_lexeme.json5</code> 控制（下表是仓库默认值）：</p>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>语料类型</th>
+<th><code>figure</code></th>
+<th><code>ground</code></th>
+<th><code>event</code></th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>localization</code></td>
+<td>检查</td>
+<td>检查</td>
+<td>不检查</td>
+</tr>
+<tr class="even">
+<td><code>direction</code></td>
+<td>检查</td>
+<td>不检查</td>
+<td>不检查</td>
+</tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li>查询使用角色 head token 的 <strong>lemma</strong> 与 <code>upos</code>；<code>PROPN</code>/<code>PRON</code> 按配置跳过（<code>upos_exempt</code>）；</li>
+<li>词网查不到词条时记为 <code>uncertain</code>（疑惑）并放行；查到义项但未命中根概念才否决；</li>
+<li>可选角色<strong>存在</strong>时，若其检查结果为 <code>ok=false</code>，候选同样被否决；</li>
+<li>可选角色<strong>缺失</strong>时记为 <code>optional_absent</code>，不算失败；</li>
+<li>未启用角色记为 <code>not_checked</code>，不算失败；</li>
+<li>语义资源不可用等工程异常会原样抛出，<strong>不会</strong>被当作语义不通过继续回退。</li>
+</ul>
+<hr />
+<h2 id="标签体系">10. 标签体系</h2>
+<p>规则里的 <code>POS</code>、<code>TAG</code>、<code>DEP</code> 都是与模型输出做<strong>精确字符串</strong>比较。下面清单用于查阅，不是加载器强制的白名单。</p>
+<h3 id="upos17-个right_attrs.pos">10.1 UPOS（17 个，<code>RIGHT_ATTRS.POS</code>）</h3>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>标签</th>
+<th>中文</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>ADJ</code></td>
+<td>形容词</td>
+<td>修饰名词或作谓语（汉语形容词可直接作谓语）</td>
+</tr>
+<tr class="even">
+<td><code>ADP</code></td>
+<td>介词/附置词</td>
+<td>adposition；汉语中多为前置介词，方位后置词常按 <code>case</code> 处理</td>
+</tr>
+<tr class="odd">
+<td><code>ADV</code></td>
+<td>副词</td>
+<td>修饰动词、形容词或句子</td>
+</tr>
+<tr class="even">
+<td><code>AUX</code></td>
+<td>助动词/系词</td>
+<td>时体、情态等语法功能词（如「了/着/会/是」的具体归类看树库）</td>
+</tr>
+<tr class="odd">
+<td><code>CCONJ</code></td>
+<td>并列连词</td>
+<td>和、或、但</td>
+</tr>
+<tr class="even">
+<td><code>DET</code></td>
+<td>限定词</td>
+<td>这、那、每、各等</td>
+</tr>
+<tr class="odd">
+<td><code>INTJ</code></td>
+<td>感叹词</td>
+<td>啊、哎</td>
+</tr>
+<tr class="even">
+<td><code>NOUN</code></td>
+<td>普通名词</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>NUM</code></td>
+<td>数词</td>
+<td></td>
+</tr>
+<tr class="even">
+<td><code>PART</code></td>
+<td>小品词</td>
+<td>不归入其他词类的语法成分（具体到「的/地/得」看树库规范）</td>
+</tr>
+<tr class="odd">
+<td><code>PRON</code></td>
+<td>代词</td>
+<td></td>
+</tr>
+<tr class="even">
+<td><code>PROPN</code></td>
+<td>专有名词</td>
+<td>人名、地名、机构名等</td>
+</tr>
+<tr class="odd">
+<td><code>PUNCT</code></td>
+<td>标点</td>
+<td></td>
+</tr>
+<tr class="even">
+<td><code>SCONJ</code></td>
+<td>从属连词</td>
+<td>因为、如果、虽然等</td>
+</tr>
+<tr class="odd">
+<td><code>SYM</code></td>
+<td>符号</td>
+<td>数学符号、货币符号等</td>
+</tr>
+<tr class="even">
+<td><code>VERB</code></td>
+<td>动词</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>X</code></td>
+<td>其他</td>
+<td>无法归类的成分（外文、乱码等）</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>注意：具体模型不一定输出全部 17 类。例如当前 Stanza 中文模型的 UPOS 词表里没有 <code>INTJ</code>，规则里写 <code>POS: "INTJ"</code> 在该模型上永远不会命中。</p>
+<h3 id="xposright_attrs.tag不是-upos">10.2 XPOS（<code>RIGHT_ATTRS.TAG</code>）不是 UPOS</h3>
+<p>XPOS 是<strong>语言/树库特有</strong>的细粒度词性：</p>
+<ul>
+<li>中文常见 CTB 体系标签如 <code>NN</code>（名词）、<code>VV</code>（动词）、<code>LC</code>（方位词）、<code>PN</code>（代词）、<code>PU</code>（标点）等；</li>
+<li>本项目当前 spaCy 中文模型的 <code>tag_</code> 是一套 37 个左右的 CTB 风格标签（<code>AD</code>、<code>AS</code>、<code>BA</code>、<code>CC</code>、<code>CD</code>、<code>DEC</code>、<code>DEG</code>、<code>DER</code>、<code>DEV</code>、<code>DT</code>、<code>JJ</code>、<code>LC</code>、<code>M</code>、<code>NN</code>、<code>NR</code>、<code>NT</code>、<code>OD</code>、<code>ON</code>、<code>P</code>、<code>PN</code>、<code>PU</code>、<code>SB</code>、<code>SP</code>、<code>VA</code>、<code>VC</code>、<code>VE</code>、<code>VV</code>、<code>X</code> 等）；</li>
+<li>当前 Stanza 中文模型的 <code>xpos</code> 是另一套 CTB 派生标签（<code>NN</code>、<code>VV</code>、<code>NNP</code>、<code>CD</code>、<code>RB</code>、<code>DEC</code>、<code>JJ</code>、<code>VC</code>、<code>CC</code>、<code>PRP</code>、<code>DT</code>、<code>AS</code>、<code>MD</code>、<code>PFA</code>、<code>SFN</code>、<code>SFV</code> 等），与 spaCy 的集合<strong>不完全一致</strong>；</li>
+<li>两套 XPOS 都不能当作 UPOS 使用，也不能假定「同名的 XPOS 含义完全相同」。</li>
+</ul>
+<p>实践建议：</p>
+<ul>
+<li>表达「名词/动词/代词」等粗类，用 <code>POS</code>；</li>
+<li>只有确实需要区分 <code>NN</code> 与 <code>NR</code>、<code>VV</code> 与 <code>VA</code> 时才用 <code>TAG</code>；</li>
+<li>写 <code>TAG</code> 前，先用离线工具或实际提取输出确认该后端到底输出什么字符串。</li>
+</ul>
+<h3 id="deprel37-个基础关系right_attrs.dep">10.3 DEPREL（37 个基础关系，<code>RIGHT_ATTRS.DEP</code>）</h3>
+<p>UD v2 的 37 个基础依存关系：</p>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>标签</th>
+<th>中文</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>acl</code></td>
+<td>名词的从句修饰</td>
+<td>adnominal clause，修饰名词的小句</td>
+</tr>
+<tr class="even">
+<td><code>advcl</code></td>
+<td>状语从句修饰</td>
+<td>修饰谓语/句子的从属小句</td>
+</tr>
+<tr class="odd">
+<td><code>advmod</code></td>
+<td>副词性修饰</td>
+<td>状语性修饰语</td>
+</tr>
+<tr class="even">
+<td><code>amod</code></td>
+<td>形容词性修饰</td>
+<td>定语</td>
+</tr>
+<tr class="odd">
+<td><code>appos</code></td>
+<td>同位语</td>
+<td></td>
+</tr>
+<tr class="even">
+<td><code>aux</code></td>
+<td>助动词</td>
+<td>时体、情态等</td>
+</tr>
+<tr class="odd">
+<td><code>case</code></td>
+<td>格标记</td>
+<td>汉语中方位后置词常作 <code>case</code> / <code>case:loc</code>（以模型为准）</td>
+</tr>
+<tr class="even">
+<td><code>cc</code></td>
+<td>并列连词</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>ccomp</code></td>
+<td>从句补足语</td>
+<td>宾语从句、命题补足语</td>
+</tr>
+<tr class="even">
+<td><code>clf</code></td>
+<td>量词</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>compound</code></td>
+<td>复合</td>
+<td>名名/动动等复合，细看子类型</td>
+</tr>
+<tr class="even">
+<td><code>conj</code></td>
+<td>并列项</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>cop</code></td>
+<td>系词</td>
+<td>「是」一类</td>
+</tr>
+<tr class="even">
+<td><code>csubj</code></td>
+<td>从句主语</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>dep</code></td>
+<td>未确定依存</td>
+<td>兜底标签</td>
+</tr>
+<tr class="even">
+<td><code>det</code></td>
+<td>限定词</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>discourse</code></td>
+<td>话语成分</td>
+<td>句首连接语、语气词等</td>
+</tr>
+<tr class="even">
+<td><code>dislocated</code></td>
+<td>易位/外置成分</td>
+<td>话题化、追补说明</td>
+</tr>
+<tr class="odd">
+<td><code>expl</code></td>
+<td>虚位/形式成分</td>
+<td>如英语 <code>there</code>；汉语少见</td>
+</tr>
+<tr class="even">
+<td><code>fixed</code></td>
+<td>固定多词表达</td>
+<td>固定表达内部的组成部分</td>
+</tr>
+<tr class="odd">
+<td><code>flat</code></td>
+<td>平行结构</td>
+<td>人名、数字串等无中心并列</td>
+</tr>
+<tr class="even">
+<td><code>goeswith</code></td>
+<td>拼写断裂</td>
+<td>原文误空格导致的断裂 token</td>
+</tr>
+<tr class="odd">
+<td><code>iobj</code></td>
+<td>间接宾语</td>
+<td></td>
+</tr>
+<tr class="even">
+<td><code>list</code></td>
+<td>列举项</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>mark</code></td>
+<td>从属标记</td>
+<td>引导从句的标记词</td>
+</tr>
+<tr class="even">
+<td><code>nmod</code></td>
+<td>名词性修饰</td>
+<td>名词/方位短语修饰名词</td>
+</tr>
+<tr class="odd">
+<td><code>nsubj</code></td>
+<td>名词性主语</td>
+<td></td>
+</tr>
+<tr class="even">
+<td><code>nummod</code></td>
+<td>数词修饰</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>obj</code></td>
+<td>宾语</td>
+<td></td>
+</tr>
+<tr class="even">
+<td><code>obl</code></td>
+<td>非核心名词性成分</td>
+<td>处所、时间、工具等 oblique</td>
+</tr>
+<tr class="odd">
+<td><code>orphan</code></td>
+<td>省略结构中的孤儿依存</td>
+<td></td>
+</tr>
+<tr class="even">
+<td><code>parataxis</code></td>
+<td>并置从句/插入语</td>
+<td>无显式连接</td>
+</tr>
+<tr class="odd">
+<td><code>punct</code></td>
+<td>标点</td>
+<td></td>
+</tr>
+<tr class="even">
+<td><code>reparandum</code></td>
+<td>被修正覆盖的口误/重复</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>root</code></td>
+<td>句子根</td>
+<td></td>
+</tr>
+<tr class="even">
+<td><code>vocative</code></td>
+<td>呼语</td>
+<td></td>
+</tr>
+<tr class="odd">
+<td><code>xcomp</code></td>
+<td>开放补足语</td>
+<td>受控空主语的补足语</td>
+</tr>
+</tbody>
+</table>
+</div>
+<h3 id="常见半强制子类型">10.4 常见/半强制子类型</h3>
+<p>UD 官方把下列子类型列为<strong>半强制</strong>（语言存在该现象就应使用）：<code>acl:relcl</code>、<code>advcl:relcl</code>、<code>aux:pass</code>、<code>csubj:outer</code>、<code>csubj:pass</code>、<code>expl:impers</code>、<code>expl:pass</code>、<code>expl:pv</code>、<code>nsubj:outer</code>、<code>nsubj:pass</code>、<code>obl:agent</code>。其余多为语言/树库特有。</p>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>子类型</th>
+<th>含义</th>
+<th>性质</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>acl:relcl</code></td>
+<td>关系小句（修饰名词）</td>
+<td>UD 半强制</td>
+</tr>
+<tr class="even">
+<td><code>advcl:relcl</code></td>
+<td>先行语为从句的关系小句</td>
+<td>UD 半强制</td>
+</tr>
+<tr class="odd">
+<td><code>aux:pass</code></td>
+<td>被动助动词</td>
+<td>UD 半强制</td>
+</tr>
+<tr class="even">
+<td><code>nsubj:pass</code></td>
+<td>被动句名词主语</td>
+<td>UD 半强制</td>
+</tr>
+<tr class="odd">
+<td><code>obl:agent</code></td>
+<td>被动句施事</td>
+<td>UD 半强制</td>
+</tr>
+<tr class="even">
+<td><code>csubj:pass</code> / <code>csubj:outer</code> / <code>nsubj:outer</code></td>
+<td>从句被动主语 / 外层从句主语</td>
+<td>UD 半强制</td>
+</tr>
+<tr class="odd">
+<td><code>expl:impers</code> / <code>expl:pass</code> / <code>expl:pv</code></td>
+<td>附代词类</td>
+<td>UD 半强制（汉语少见）</td>
+</tr>
+<tr class="even">
+<td><code>obl:patient</code></td>
+<td>受事/把字句宾语</td>
+<td>汉语树库常用，非 UD 通用半强制</td>
+</tr>
+<tr class="odd">
+<td><code>nmod:poss</code></td>
+<td>领属修饰</td>
+<td>语言特定</td>
+</tr>
+<tr class="even">
+<td><code>flat:name</code></td>
+<td>专名内部</td>
+<td>语言特定</td>
+</tr>
+<tr class="odd">
+<td><code>compound:dir</code></td>
+<td>趋向动词复合（如「走进」的「进」）</td>
+<td>汉语树库</td>
+</tr>
+<tr class="even">
+<td><code>compound:lvc</code></td>
+<td>轻动词复合（如「进行/加以 + V」）</td>
+<td>汉语树库/语言特定</td>
+</tr>
+<tr class="odd">
+<td><code>compound:redup</code></td>
+<td>重叠式复合</td>
+<td>语言特定</td>
+</tr>
+<tr class="even">
+<td><code>case:loc</code></td>
+<td>方位后置词（如「上/里」）</td>
+<td>汉语树库</td>
+</tr>
+<tr class="odd">
+<td><code>compound:ext</code> / <code>compound:vv</code> / <code>compound:vo</code></td>
+<td>动补 / 动动 / 动宾复合</td>
+<td>汉语树库</td>
+</tr>
+<tr class="even">
+<td><code>advmod:df</code></td>
+<td>时量/动量状语</td>
+<td>汉语树库</td>
+</tr>
+<tr class="odd">
+<td><code>discourse:sp</code></td>
+<td>句末语气词</td>
+<td>汉语树库</td>
+</tr>
+<tr class="even">
+<td><code>nmod:tmod</code> / <code>obl:tmod</code></td>
+<td>时间修饰</td>
+<td>语言特定</td>
+</tr>
+<tr class="odd">
+<td><code>mark:rel</code></td>
+<td>关系化标记</td>
+<td>汉语树库</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>关键提醒：</p>
+<ul>
+<li><strong>子类型以模型实际输出为准</strong>。UD 文档里有的子类型，预训练模型未必输出；反之模型也可能输出文档未列的组合。写规则前先看该后端的真实输出。</li>
+<li>项目当前 Stanza 模型实际会输出 <code>acl:relcl</code>、<code>obl:patient</code>、<code>compound:ext</code>、<code>nsubj:pass</code>、<code>aux:pass</code> 等，但<strong>不输出</strong> <code>compound:dir</code>；spaCy 模型则使用 <code>ROOT</code>、<code>dobj</code>、<code>nsubjpass</code>、<code>auxpass</code>、<code>name</code>、<code>neg</code> 等另一套标签，且不含 UD 的 <code>obj</code> / <code>root</code>。</li>
+<li>因此<strong>不要机械替换</strong>：看到项目里写 <code>dobj</code> 就改成 <code>obj</code>、看到 <code>ROOT</code> 就改成 <code>root</code>，很可能让 spaCy 分支整段失效。正确做法是按目标后端的实际输出校准；需要兼容两套时用 <code>IN</code> 同时列出（如 direction 规则里的 <code>["obj", "dobj", "iobj", "obl"]</code>）。</li>
+</ul>
+<h3 id="dep-与-rel_op-的区别重点">10.5 <code>DEP</code> 与 <code>REL_OP</code> 的区别（重点）</h3>
+<ul>
+<li><code>REL_OP</code> 描述<strong>两个节点之间</strong>的边/位置关系（谁是谁的 head、谁在谁左边、是否兄弟等）。</li>
+<li><code>RIGHT_ATTRS.DEP</code> 描述<strong>写它的那个节点到它自己的 head</strong> 的依存标签。它不一定等于「当前 <code>REL_OP</code> 这条边」的标签：只有 <code>A &gt; B</code> 时，右节点 B 的 <code>DEP</code> 才恰好是这条边；<code>A &lt; B</code> 时右节点是 head，边标签在左节点 A 上；链式/位置算子时两者更不是同一条弧。</li>
+</ul>
+<p>几个例子：</p>
+<ol type="1">
+<li><p><code>anchor &gt; figure</code> 且 <code>figure</code> 的 <code>RIGHT_ATTRS.DEP = "nsubj"</code>： <code>&gt;</code> 说 anchor 是 figure 的直接 head；<code>DEP</code> 说 figure 对它的 head 的关系是 <code>nsubj</code>。因为这条边的 head 正好是 anchor，两者描述同一条弧，所以这里一致。</p></li>
+<li><p><code>locality_nominal_modifier_single</code> 中 <code>ground</code> 的 <code>DEP = "nmod"</code>： <code>ground</code> 是通过 <code>anchor &lt; ground</code> 引入的，这条边是「anchor（上）→ ground（桌子）」，即 <code>上</code> 是 <code>桌子</code> 的 dependent；而 <code>ground</code> 的 <code>DEP=nmod</code> 描述的是<strong>另一条弧</strong>「ground（桌子）→ figure（书）」。它约束的是 ground 到它自己 head（书）的关系，不是「上→桌子」这条边。</p></li>
+<li><p><code>A &lt; B</code> 且 <code>B</code> 的 <code>DEP = "nmod"</code>： <code>&lt;</code> 说 A 是 B 的 dependent；而 <code>B</code> 的 <code>DEP</code> 描述 B 到它自己 head 的弧，与 A→B 这条边无关。要约束 A→B 的标签，应看 <strong>A</strong> 的 <code>DEP</code>（dependent 端点才携带这条边的标签）。</p></li>
+</ol>
+<p>再看位置算子：若写 <code>{"LEFT_ID": "anchor", "REL_OP": ".*", "RIGHT_ID": "x", "RIGHT_ATTRS": {"DEP": "nsubj"}}</code>，含义只是「x 在 anchor 右边，且 x 到它自己的 head 是 nsubj」，anchor 与 x 之间可以没有任何依存弧。</p>
+<p>结论：</p>
+<ul>
+<li><strong>边的标签由 dependent 端点携带</strong>，而 <code>DEP</code> 永远只描述「写它的那个节点 → 它自己的 head」。</li>
+<li>因此：<code>A &gt; B</code>（B 是 dependent）要在右节点 B 上写 <code>DEP</code>；<code>A &lt; B</code>（A 是 dependent）要在左节点 A 上写 <code>DEP</code>，此时右节点 B 的 <code>DEP</code> 是另一条弧的标签。对 anchor 来说，就写在 <code>anchor</code> 节点的 <code>RIGHT_ATTRS</code> 里（<code>ORTH</code> 会被词表覆盖，<code>DEP</code>/<code>POS</code>/<code>TAG</code> 保留）。</li>
+<li>不要以为 <code>REL_OP</code> 能携带标签，也不要把「当前边的标签」和「右节点的 DEP」混为一谈。</li>
+</ul>
+<hr />
+<h2 id="真实规则逐行讲解">11. 真实规则逐行讲解</h2>
+<h3 id="locality_nominal_modifier-..._single桌子上的书">11.1 <code>locality_nominal_modifier</code> / <code>..._single</code>（桌子上的书）</h3>
+<p>摘自 <code>config_files/localization/extract/dependency_rules.json5</code>（Stanza 分支）：</p>
+<pre class="json5"><code>{
+    &quot;id&quot;: &quot;locality_nominal_modifier_single&quot;,
+    // 桌子上的书（依存方向）：上 &lt; 桌子 &lt; 书
+    &quot;pattern&quot;: [
+        {&quot;RIGHT_ID&quot;: &quot;anchor&quot;, &quot;RIGHT_ATTRS&quot;: {}},
+        {
+            &quot;LEFT_ID&quot;: &quot;anchor&quot;,
+            &quot;REL_OP&quot;: &quot;&lt;&quot;,
+            &quot;RIGHT_ID&quot;: &quot;ground&quot;,
+            &quot;RIGHT_ATTRS&quot;: {
+                &quot;POS&quot;: {&quot;IN&quot;: [&quot;NOUN&quot;, &quot;PROPN&quot;, &quot;PRON&quot;]},
+                &quot;DEP&quot;: &quot;nmod&quot;,
+            },
+        },
+        {
+            &quot;LEFT_ID&quot;: &quot;ground&quot;,
+            &quot;REL_OP&quot;: &quot;&lt;&quot;,
+            &quot;RIGHT_ID&quot;: &quot;figure&quot;,
+            &quot;RIGHT_ATTRS&quot;: {&quot;POS&quot;: {&quot;IN&quot;: [&quot;NOUN&quot;, &quot;PROPN&quot;, &quot;PRON&quot;]}},
+        },
+    ],
+    &quot;roles&quot;: {
+        &quot;figure&quot;: {&quot;node&quot;: &quot;figure&quot;, &quot;required&quot;: true},
+        &quot;ground&quot;: {&quot;node&quot;: &quot;ground&quot;, &quot;required&quot;: true},
+        &quot;event&quot;: {&quot;node&quot;: null, &quot;required&quot;: false},
+    },
+}</code></pre>
+<p>逐行：</p>
+<ol type="1">
+<li><code>anchor</code>：只写 <code>RIGHT_ATTRS: {}</code>。实际匹配时 <code>ORTH</code> 被替换成方位词表（<code>上</code>、<code>上面</code>……），锚点是 <code>上</code>。</li>
+<li><code>LEFT_ID: anchor, REL_OP: "&lt;"</code>：anchor 是 ground 的 dependent → <strong>ground 是 anchor 的 head</strong>。在「桌子上的书」中，<code>上</code> 依存于 <code>桌子</code>，所以 <code>ground = 桌子</code>。</li>
+<li><code>ground.RIGHT_ATTRS</code>：要求 ground 是名词/代词（桌子），且 <strong>ground 到它自己的 head 的 DEP 是 <code>nmod</code></strong>。这里 ground 的 head 是 <code>书</code>，即「桌子→书」是 <code>nmod</code>。注意这条弧不是第 2 步那条「上→桌子」的边（见 §10.5）。</li>
+<li><code>LEFT_ID: ground, REL_OP: "&lt;"</code>：ground 是 figure 的 dependent → <strong>figure 是 ground 的 head</strong>，即 <code>figure = 书</code>。</li>
+<li>figure 只约束 POS，不约束 DEP：<code>书</code> 到它自己 head（句子的 ROOT）的关系不参与匹配。</li>
+<li>roles：<code>figure=书</code>、<code>ground=桌子</code>、<code>event=null</code>。figure 必填且 required；ground 被 figure 作为 <code>LEFT_ID</code> 引用，是内部节点，因此也不能设为可选（§7.3）。</li>
+</ol>
+<p>如果模型把「桌子→书」标成 <code>obj</code> 而不是 <code>nmod</code>，这个 variant 就不命中，会选择后面的规则或判为 rejected。这正是 <code>DEP</code> 必须按实际模型输出写的原因。</p>
+<h3 id="double桌子上面的书">11.2 <code>..._double</code>（桌子上面的书）</h3>
+<p>同一 rule 的下一个 variant：</p>
+<pre class="json5"><code>{
+    &quot;id&quot;: &quot;locality_nominal_modifier_double&quot;,
+    // 桌子上面的书（依存方向）：桌子 &lt; 上面 &lt; 书
+    &quot;pattern&quot;: [
+        {&quot;RIGHT_ID&quot;: &quot;anchor&quot;, &quot;RIGHT_ATTRS&quot;: {}},
+        {
+            &quot;LEFT_ID&quot;: &quot;anchor&quot;,
+            &quot;REL_OP&quot;: &quot;&gt;&quot;,
+            &quot;RIGHT_ID&quot;: &quot;ground&quot;,
+            &quot;RIGHT_ATTRS&quot;: {
+                &quot;POS&quot;: {&quot;IN&quot;: [&quot;NOUN&quot;, &quot;PROPN&quot;, &quot;PRON&quot;]},
+                &quot;DEP&quot;: &quot;nmod&quot;,
+            },
+        },
+        {
+            &quot;LEFT_ID&quot;: &quot;anchor&quot;,
+            &quot;REL_OP&quot;: &quot;&lt;&quot;,
+            &quot;RIGHT_ID&quot;: &quot;figure&quot;,
+            &quot;RIGHT_ATTRS&quot;: {&quot;POS&quot;: {&quot;IN&quot;: [&quot;NOUN&quot;, &quot;PROPN&quot;, &quot;PRON&quot;]}},
+        },
+    ],
+    &quot;roles&quot;: {
+        &quot;figure&quot;: {&quot;node&quot;: &quot;figure&quot;, &quot;required&quot;: true},
+        &quot;ground&quot;: {&quot;node&quot;: &quot;ground&quot;, &quot;required&quot;: false},
+        &quot;event&quot;: {&quot;node&quot;: null, &quot;required&quot;: false},
+    },
+}</code></pre>
+<p>逐行：</p>
+<ol type="1">
+<li><code>anchor = 上面</code>。</li>
+<li><code>anchor &gt; ground</code>：anchor 是 ground 的 head → <strong>ground 是 anchor 的 dependent</strong>，即 <code>ground = 桌子</code>（「桌子→上面」）。ground 的 <code>DEP=nmod</code> 描述它到自己的 head 的关系；这里它的 head 正好是 anchor（<code>上面</code>），所以这条 <code>DEP</code> 与当前 <code>anchor &gt; ground</code> 边是同一条弧。注意这与 <code>_single</code> 不同：<code>_single</code> 里 ground 的 <code>DEP</code> 描述的是另一条弧（见 §10.5）。</li>
+<li><code>anchor &lt; figure</code>：anchor 是 figure 的 dependent → <strong>figure 是 anchor 的 head</strong>，即 <code>figure = 书</code>。</li>
+<li><code>ground</code> 是叶节点（没有任何节点把它作为 <code>LEFT_ID</code>），因此可以 <code>required: false</code>。省略 ground 后，这个 variant 仍能匹配「上面的书」，这就是可选的用途。</li>
+<li>变体顺序：<code>_single</code> 在前。对「桌子上的书」，<code>_single</code> 先命中；对「桌子上面的书」，<code>_single</code> 结构不成立（<code>上面</code> 不是 <code>桌子</code> 的 dependent），才会落到 <code>_double</code>。这是「顺序即优先级」的典型用法。</li>
+</ol>
+<h3 id="direction_verb_as_center他进教室">11.3 <code>direction_verb_as_center</code>（他进教室）</h3>
+<p>摘自 <code>config_files/direction/extract/dependency_rules.json5</code>（Stanza 分支）：</p>
+<pre class="json5"><code>{
+    &quot;id&quot;: &quot;direction_verb_as_center&quot;,
+    // 他进教室：进 -&gt; 他（nsubj）；进 -&gt; 教室（obj）
+    &quot;variants&quot;: [
+        {
+            &quot;id&quot;: &quot;object_goal&quot;,
+            &quot;pattern&quot;: [
+                {&quot;RIGHT_ID&quot;: &quot;anchor&quot;, &quot;RIGHT_ATTRS&quot;: {}},
+                {
+                    &quot;LEFT_ID&quot;: &quot;anchor&quot;,
+                    &quot;REL_OP&quot;: &quot;&gt;&quot;,
+                    &quot;RIGHT_ID&quot;: &quot;figure&quot;,
+                    &quot;RIGHT_ATTRS&quot;: {&quot;DEP&quot;: &quot;nsubj&quot;},
+                },
+                {
+                    &quot;LEFT_ID&quot;: &quot;anchor&quot;,
+                    &quot;REL_OP&quot;: &quot;&gt;&quot;,
+                    &quot;RIGHT_ID&quot;: &quot;ground&quot;,
+                    &quot;RIGHT_ATTRS&quot;: {&quot;DEP&quot;: {&quot;IN&quot;: [&quot;obj&quot;, &quot;iobj&quot;, &quot;obl&quot;]}},
+                },
+            ],
+            &quot;roles&quot;: {
+                &quot;figure&quot;: {&quot;node&quot;: &quot;figure&quot;, &quot;required&quot;: true},
+                &quot;ground&quot;: {&quot;node&quot;: &quot;ground&quot;, &quot;required&quot;: true},
+                &quot;event&quot;: {&quot;node&quot;: null, &quot;required&quot;: false},
+            },
+        },
+    ],
+}</code></pre>
+<p>逐行：</p>
+<ol type="1">
+<li><code>anchor = 进</code>：词表命中 <code>进</code>，<code>anchors.upos = ["VERB"]</code> 保证它是动词用法。</li>
+<li><code>anchor &gt; figure</code> + <code>DEP=nsubj</code>：<code>进</code> 是 <code>他</code> 的直接 head，且 <code>他→进</code> 是 <code>nsubj</code> → <code>figure = 他</code>。</li>
+<li><code>anchor &gt; ground</code> + <code>DEP ∈ {obj, iobj, obl}</code>：<code>进</code> 是 <code>教室</code> 的直接 head，<code>教室→进</code> 是 <code>obj</code> → <code>ground = 教室</code>。</li>
+<li><code>event</code> 为 <code>null</code>：本变体没有独立的事件动词，<code>event</code> 角色缺失不算失败；direction 默认只检查 <code>figure</code>（§9.3），因此 <code>ground=教室</code> 默认不参与词网检查。</li>
+<li>spaCy 分支几乎相同，只是 <code>ground.DEP</code> 写成 <code>{"IN": ["obj", "dobj", "iobj", "obl"]}</code>：spaCy 中文模型把宾语标成 <code>dobj</code>，<strong>不能</strong>照抄 Stanza 的 <code>obj</code> 而不加 <code>dobj</code>。</li>
+</ol>
+<p>同一文件的 <code>direction_verb_as_complement</code> 展示了另一种结构（<code>跑 + 进 + 教室</code>，前提是外部切词把「跑进」拆成两个 token）：</p>
+<pre class="json5"><code>{&quot;LEFT_ID&quot;: &quot;anchor&quot;, &quot;REL_OP&quot;: &quot;&lt;&quot;, &quot;RIGHT_ID&quot;: &quot;event&quot;, &quot;RIGHT_ATTRS&quot;: {&quot;POS&quot;: {&quot;IN&quot;: [&quot;VERB&quot;]}}},
+{&quot;LEFT_ID&quot;: &quot;event&quot;, &quot;REL_OP&quot;: &quot;&gt;&quot;, &quot;RIGHT_ID&quot;: &quot;figure&quot;, &quot;RIGHT_ATTRS&quot;: {&quot;DEP&quot;: &quot;nsubj&quot;}},
+{&quot;LEFT_ID&quot;: &quot;anchor&quot;, &quot;REL_OP&quot;: &quot;&gt;&quot;, &quot;RIGHT_ID&quot;: &quot;ground&quot;, &quot;RIGHT_ATTRS&quot;: {&quot;DEP&quot;: {&quot;IN&quot;: [&quot;obj&quot;, &quot;iobj&quot;, &quot;obl&quot;]}}},</code></pre>
+<p>含义：<code>进</code> 依存于 <code>跑</code>（<code>event</code> 是 <code>进</code> 的 head），<code>跑</code> 的 <code>nsubj</code> 是 <code>figure</code>，<code>进</code> 的宾语是 <code>ground</code>。它排在 <code>direction_verb_as_center</code> 前面，因此「跑进教室」会优先按连动结构解释；<code>他进教室</code> 在该变体无结构匹配，才回退到中心动词规则。</p>
+<hr />
+<h2 id="最小可编译模板">12. 最小可编译模板</h2>
+<p>下面这份模板包含 <code>anchors</code>、两个 <code>backends</code>、<code>rules</code>、<code>variants</code>、<code>pattern</code>、<code>roles</code> 全套字段。它只用于说明格式，不是推荐规则；验证时请把内容保存到<strong>临时目录</strong>下的 <code>localization/dependency_rules.json5</code>，并在同目录放一个唯一的 <code>*_vocab.json5</code>，<strong>不要直接覆盖</strong>正式的 <code>config_files/localization/extract/dependency_rules.json5</code>。</p>
+<pre class="json5"><code>{
+    &quot;anchors&quot;: {
+        // 空数组 = 不限词性；锚点只由同目录词表决定
+        &quot;upos&quot;: [],
+        &quot;xpos&quot;: [],
+    },
+    &quot;backends&quot;: {
+        &quot;stanza&quot;: {
+            &quot;rules&quot;: [
+                {
+                    &quot;id&quot;: &quot;demo_nominal_modifier&quot;,
+                    &quot;variants&quot;: [
+                        {
+                            &quot;id&quot;: &quot;demo_single&quot;,
+                            &quot;pattern&quot;: [
+                                {&quot;RIGHT_ID&quot;: &quot;anchor&quot;, &quot;RIGHT_ATTRS&quot;: {}},
+                                {
+                                    &quot;LEFT_ID&quot;: &quot;anchor&quot;,
+                                    &quot;REL_OP&quot;: &quot;&lt;&quot;,
+                                    &quot;RIGHT_ID&quot;: &quot;ground&quot;,
+                                    &quot;RIGHT_ATTRS&quot;: {
+                                        &quot;POS&quot;: {&quot;IN&quot;: [&quot;NOUN&quot;, &quot;PROPN&quot;, &quot;PRON&quot;]},
+                                        &quot;DEP&quot;: &quot;nmod&quot;,
+                                    },
+                                },
+                                {
+                                    &quot;LEFT_ID&quot;: &quot;ground&quot;,
+                                    &quot;REL_OP&quot;: &quot;&lt;&quot;,
+                                    &quot;RIGHT_ID&quot;: &quot;figure&quot;,
+                                    &quot;RIGHT_ATTRS&quot;: {&quot;POS&quot;: &quot;NOUN&quot;},
+                                },
+                            ],
+                            &quot;roles&quot;: {
+                                &quot;figure&quot;: {&quot;node&quot;: &quot;figure&quot;, &quot;required&quot;: true},
+                                &quot;ground&quot;: {&quot;node&quot;: &quot;ground&quot;, &quot;required&quot;: true},
+                                &quot;event&quot;: {&quot;node&quot;: null, &quot;required&quot;: false},
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
+        &quot;spacy&quot;: {
+            &quot;rules&quot;: [
+                {
+                    &quot;id&quot;: &quot;demo_nominal_modifier&quot;,
+                    &quot;variants&quot;: [
+                        {
+                            &quot;id&quot;: &quot;demo_single&quot;,
+                            &quot;pattern&quot;: [
+                                {&quot;RIGHT_ID&quot;: &quot;anchor&quot;, &quot;RIGHT_ATTRS&quot;: {}},
+                                {
+                                    &quot;LEFT_ID&quot;: &quot;anchor&quot;,
+                                    &quot;REL_OP&quot;: &quot;&lt;&quot;,
+                                    &quot;RIGHT_ID&quot;: &quot;ground&quot;,
+                                    &quot;RIGHT_ATTRS&quot;: {
+                                        &quot;POS&quot;: {&quot;IN&quot;: [&quot;NOUN&quot;, &quot;PROPN&quot;, &quot;PRON&quot;]},
+                                        &quot;DEP&quot;: &quot;nmod&quot;,
+                                    },
+                                },
+                                {
+                                    &quot;LEFT_ID&quot;: &quot;ground&quot;,
+                                    &quot;REL_OP&quot;: &quot;&lt;&quot;,
+                                    &quot;RIGHT_ID&quot;: &quot;figure&quot;,
+                                    &quot;RIGHT_ATTRS&quot;: {&quot;POS&quot;: &quot;NOUN&quot;},
+                                },
+                            ],
+                            &quot;roles&quot;: {
+                                &quot;figure&quot;: {&quot;node&quot;: &quot;figure&quot;, &quot;required&quot;: true},
+                                &quot;ground&quot;: {&quot;node&quot;: &quot;ground&quot;, &quot;required&quot;: true},
+                                &quot;event&quot;: {&quot;node&quot;: null, &quot;required&quot;: false},
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
+    },
+}</code></pre>
+<p>验证自己的规则（在项目根目录，PowerShell）：</p>
+<div class="sourceCode" id="cb17"><pre class="sourceCode powershell"><code class="sourceCode powershell"><span id="cb17-1"><a href="#cb17-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1) 只做加载/结构校验，并打印语料类型、后端、词表</span></span>
+<span id="cb17-2"><a href="#cb17-2" aria-hidden="true" tabindex="-1"></a><span class="op">.</span>\<span class="op">.</span><span class="fu">venv</span>\Scripts\python<span class="op">.</span><span class="fu">exe</span> <span class="op">-</span>c <span class="st">&quot;from extract.role_extract.rule_config import load_rule_set; r=load_rule_set(&#39;config_files/localization/extract/dependency_rules.json5&#39;); print(r.kind, sorted(r.backends), r.anchors.vocab_file, len(r.anchors.words))&quot;</span></span>
+<span id="cb17-3"><a href="#cb17-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb17-4"><a href="#cb17-4" aria-hidden="true" tabindex="-1"></a><span class="co"># 2) 再把每个后端的 pattern 真正编译进 DependencyMatcher（不需要下载模型）</span></span>
+<span id="cb17-5"><a href="#cb17-5" aria-hidden="true" tabindex="-1"></a><span class="op">.</span>\<span class="op">.</span><span class="fu">venv</span>\Scripts\python<span class="op">.</span><span class="fu">exe</span> <span class="op">-</span>c <span class="st">&quot;import spacy; from extract.role_extract.rule_config import load_rule_set; from extract.role_extract.dependency_rules import DependencyRuleEngine; r=load_rule_set(&#39;config_files/localization/extract/dependency_rules.json5&#39;); v=spacy.blank(&#39;zh&#39;).vocab; [DependencyRuleEngine(r, b, v) for b in r.backends]; print(&#39;compiled OK&#39;)&quot;</span></span></code></pre></div>
+<p>编译只验证 pattern 结构/schema，不验证标签是否会被真实模型输出，也不验证语义。</p>
+<hr />
+<h2 id="与离线工具-analyze_tools-的编号差异">13. 与离线工具 <code>analyze_tools</code> 的编号差异</h2>
+<p>写规则时常对照 <code>analyze_tools/stanza_analysis</code>、<code>analyze_tools/spacy_analysis</code> 输出的依存表。注意两套编号<strong>不同</strong>：</p>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>位置</th>
+<th>编号基准</th>
+<th>ROOT 表示</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>analyze_tools</code> 的 <code>ID</code> / <code>HEAD</code></td>
+<td><strong>句内 1 基</strong></td>
+<td><code>HEAD = 0</code></td>
+</tr>
+<tr class="even">
+<td>提取内部 canonical（<code>ParsedSentence.tokens</code>）</td>
+<td><strong>0 基</strong></td>
+<td>ROOT 的 <code>head</code> <strong>指向自身</strong>（<code>head == i</code>）</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>换算与使用：</p>
+<ul>
+<li>离线表里某词 <code>HEAD = h</code>（<code>h &gt; 0</code>）表示它的 head 是句内第 <code>h</code> 个词；对应 canonical 下标是 <code>h - 1</code>。</li>
+<li>离线表里 <code>HEAD = 0</code> 表示 ROOT；canonical 里该 token 的 <code>head</code> 等于它自己的下标。</li>
+<li>旧接口需要 1 基 / <code>0=ROOT</code> 视图时，项目用 <code>syntax_backend.alignment.legacy_dep_view</code> 从 canonical 转换。规则匹配本身使用 canonical 的 spaCy <code>Doc</code>（0 基）。</li>
+<li><code>Candidate.evidence</code> 里两者的含义不同：<code>tokens</code> 是与当前展开模式对应的 <strong>0 基 token 下标</strong>；<code>pattern_nodes</code> 是<strong>字符串节点名</strong>（如 <code>anchor</code>、<code>figure</code>），不是下标。二者按位置一一对应，可用 <code>zip(pattern_nodes, tokens)</code> 还原「节点名 → token 下标」绑定；都只包含该展开模式实际保留的节点（省略的可选节点不在其中）。</li>
+<li>离线工具对非法/跨句 head 会按 ROOT 处理并在 stderr 提示；不要据此推断模型真的输出了 ROOT。</li>
+<li>即使没有分词修正，离线工具与提取后端的<strong>句界</strong>也可能不同：<code>spacy_analysis</code> 直接使用完整 pipeline 的 <code>doc.sents</code>；提取后端先单独运行分词/分句，再对分句结果做词性与依存分析。对照时应以同一句界为准，不要跨句比较 head。</li>
+</ul>
+<p><strong>更重要的差异：分词修正会重跑词性与依存。</strong></p>
+<p>提取链路在初次 <code>tag</code> 之后，会按 <code>split_rules.json5</code> 修正分词；被改动的句子会重新 <code>tag</code>，然后统一 <code>parse</code>（<code>syntax_backend/cache.py</code>）。因此：</p>
+<ul>
+<li>离线工具分析的是<strong>原始分词</strong>；提取最终输出可能来自<strong>修正后的分词</strong>，同一个字的 POS/DEP 可能不同；</li>
+<li>对「跑进」这类被拆开的词，离线原始分析里根本不存在「跑 + 进」两个 token 的结构，规则却可能命中拆分后的结果；</li>
+<li>排查「离线看着能对上、提取却不命中」时，先确认该句是否被分词修正，再看提取记录里的最终 <code>tokens</code>（token 下标）、<code>pattern_nodes</code>（节点名）与 <code>role_checks</code>，不要只信离线报告。</li>
+</ul>
+<hr />
+<h2 id="常见错误排查">14. 常见错误排查</h2>
+<ol type="1">
+<li><p><strong><code>[optional_node_not_leaf]</code>：可选节点不是叶节点</strong> 现象：加载报错，提示某可选节点仍被其他节点作为 <code>LEFT_ID</code> 引用。 原因：把 <code>required=false</code> 给了内部节点（如被 figure 引用的 ground）。 处理：把该角色改回 <code>required=true</code>，或为可选结构单独建一个「可选节点位于末端」的 variant。</p></li>
+<li><p><strong>anchor 被设为可选</strong> 现象：加载报错「anchor 不能作为可选节点」。 原因：引用 anchor 的角色写了 <code>required=false</code>。 处理：该角色改 <code>true</code>；需要「可选的锚点」本身在语义上不成立。</p></li>
+<li><p><strong>缺 <code>figure</code> 或 <code>figure</code> 不可选</strong> 现象：加载报错「roles 必须声明 figure」或「与语义必检政策冲突」。 原因：漏写 figure，或把 figure 写成 <code>null</code> / <code>required=false</code>。 处理：figure 必须指向真实节点且 <code>required=true</code>。</p></li>
+<li><p><strong>同一节点被 required 值不同的角色引用</strong> 现象：加载报错「节点 … 被不同 required 值的角色同时引用」。 原因：例如 figure 与 ground 共用 <code>node: "x"</code>，一个 true 一个 false。 处理：改用不同节点，或统一 required。</p></li>
+<li><p><strong>词表缺失 / 多个 / 格式不对</strong> 现象：加载报错「没有 <code>*_vocab.json5</code>」「有多个 … 必须恰好一个」「词表必须是 JSON5 数组」「锚点词表为空」。 原因：词表放错目录、同目录放了备份文件（如 <code>backup_localization_vocab.json5</code> 也匹配 glob）、写成对象、空数组。 处理：同目录只保留一个 <code>*_vocab.json5</code>，内容为非空字符串数组。</p></li>
+<li><p><strong>配了 <code>stanza</code> 却用 <code>spacy</code> 跑（或反之）</strong> 现象：运行时报「规则 … 没有为后端 ‘spacy’ 配置规则」。 原因：<code>backends</code> 只有另一后端；本项目<strong>没有自动回退</strong>。 处理：补上目标后端分支，或切换后端。不要指望复制/回退。</p></li>
+<li><p><strong>把 <code>DEP</code> 当成 <code>REL_OP</code> 用</strong> 现象：结构明明对，规则不命中；或以为写了 <code>&gt;</code> 就等于约束了标签。 原因：<code>REL_OP</code> 只描述节点间关系，<code>RIGHT_ATTRS.DEP</code> 描述写它的节点到它自己 head 的标签；链式/位置算子下二者不是同一条弧，用 <code>&lt;</code> 引入右节点时右节点的 <code>DEP</code> 也不是这条边的标签。 处理：按 §10.5 区分；边标签写在 dependent 端点上（<code>A &gt; B</code> 写 B，<code>A &lt; B</code> 写 A）。</p></li>
+<li><p><strong>把 XPOS 当 UPOS</strong> 现象：<code>TAG: "NOUN"</code> / <code>TAG: "VERB"</code> 永不命中。 原因：<code>TAG</code> 是 <code>tag_</code>（CTB 风格，<code>NN</code>/<code>VV</code>/<code>PN</code>/<code>PU</code> 等），不是 UPOS。 处理：粗类用 <code>POS</code>；确需细类时按目标后端实际 <code>tag_</code> 写。</p></li>
+<li><p><strong>标签拼写/体系混用</strong> 现象：加载和编译都通过，但整条规则不命中。 原因：<code>ROOT</code> vs <code>root</code>、<code>dobj</code> vs <code>obj</code>、<code>nsubjpass</code> vs <code>nsubj:pass</code>、<code>nmod</code> vs <code>nmod:poss</code>。 处理：按目标后端真实输出写；需要兼容两套时用 <code>IN</code> 同时列出；不要机械做全局替换。</p></li>
+<li><p><strong>可选节点过多导致组合爆炸</strong> 现象：加载报错「可选节点组合数 … 超过上限 8」。 原因：一个 variant 里超过 3 个 <code>required=false</code> 的节点。 处理：拆成多个 variant，或减少可选节点；每多一个可选节点，编译/匹配模式翻倍。</p></li>
+<li><p><strong><code>LEFT_ID</code> 未定义 / 首节点带了 <code>LEFT_ID</code></strong> 现象：<code>load_rule_set</code> 通过，但 <code>DependencyRuleEngine</code> 编译报错（如 <code>[E101]</code> 或 <code>[E099]</code>）。 原因：节点引用了后面才定义的节点；或把 <code>LEFT_ID</code>/<code>REL_OP</code> 写在了 pattern 的第一个节点上。 处理：anchor 建议放第一位；首节点只写 <code>RIGHT_ID</code>/<code>RIGHT_ATTRS</code>；其余节点只引用前面已定义的节点。</p></li>
+<li><p><strong>词表词永远不是单独 token</strong> 现象：锚点数量为 0，规则从不触发。 原因：多字词被分词器合并/切开，<code>token.text</code> 与词表项不完全相等。 处理：用离线工具看实际分词；必要时在 <code>split_rules.json5</code> 中拆词，或调整词表收录形式。</p></li>
+<li><p><strong>写了 <code>kind</code> / <code>anchors.vocab_file</code> / 期待自动回退</strong> 现象：配置看起来「更明确」，实际无效。 原因：这些字段不在当前 schema 中；<code>kind</code> 只由目录推导，词表只由同目录唯一文件发现，后端只按当前后端取规则。 处理：删除这些字段，按 §1、§4 的方式组织文件。</p></li>
+</ol>
+<hr />
+<h2 id="参考资料">15. 参考资料</h2>
+<ul>
+<li>UD 词性（17 个 UPOS）：<a href="https://universaldependencies.org/u/pos/" class="uri" target="_blank" rel="noopener noreferrer">https://universaldependencies.org/u/pos/</a></li>
+<li>UD 依存关系（37 个基础 DEPREL 及子类型）：<a href="https://universaldependencies.org/u/dep/" class="uri" target="_blank" rel="noopener noreferrer">https://universaldependencies.org/u/dep/</a></li>
+<li>CoNLL-U 格式（<code>ID</code> / <code>HEAD</code> 的 1 基与 0=ROOT 约定）：<a href="https://universaldependencies.org/format.html" class="uri" target="_blank" rel="noopener noreferrer">https://universaldependencies.org/format.html</a></li>
+<li>spaCy DependencyMatcher（<code>REL_OP</code> 全表与 pattern 结构）：<a href="https://spacy.io/usage/rule-based-matching#dependencymatcher" class="uri" target="_blank" rel="noopener noreferrer">https://spacy.io/usage/rule-based-matching#dependencymatcher</a></li>
+</ul>
+</main>
+</div>
+</body>
+</html>

@@ -22,7 +22,6 @@ SCHEMA_VERSION = "3.0"
 """主文件与 manifest 共用的语料结构版本。"""
 
 ROLES = ("figure", "ground", "event")
-KINDS = frozenset({"direction", "localization"})
 STAGE_STATUSES = frozenset({"pass", "fail", "skip"})
 SCREENING_STATUSES = frozenset({"pass", "fail", "skip", "no_llm", "limit", "error"})
 SUMMARY_PRIORITY = ("error", "limit", "pass", "no_llm", "fail", "skip")
@@ -394,8 +393,9 @@ def validate_record(record: dict) -> None:
         raise ValueError("version 必须是非空字符串")
     if record.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"schema_version 必须是 {SCHEMA_VERSION!r}，收到 {record.get('schema_version')!r}")
-    if record.get("kind") not in KINDS:
-        raise ValueError(f"kind 必须是 {sorted(KINDS)} 之一，收到 {record.get('kind')!r}")
+    kind = record.get("kind")
+    if not isinstance(kind, str) or not kind.strip():
+        raise ValueError(f"kind 必须是非空字符串（去掉空白后仍有内容），收到 {kind!r}")
     sentence = record.get("sentence")
     tokens = record.get("tokens")
     if not isinstance(sentence, str) or not sentence:

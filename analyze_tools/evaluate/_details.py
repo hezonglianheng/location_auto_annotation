@@ -321,11 +321,23 @@ def detail_row(
             f"prediction 非空时 status 应为 ok，实际是 {status!r}",
         )
 
+    # 与 evaluate.data / evaluate.rerun 同一取句优先级：raw 字段优先，旧明细
+    # 没有 raw 时才回退 sentence_a / sentence_b；只用于判空时 strip。
+    sentence_a_field = (
+        "raw_sentence"
+        if isinstance(record.get("raw_sentence"), str)
+        else "sentence_a"
+    )
+    sentence_b_field = (
+        "replacement_raw_sentence"
+        if isinstance(record.get("replacement_raw_sentence"), str)
+        else "sentence_b"
+    )
     sentence_a = _text(
-        record, "sentence_a", source, line_no, required=True, allow_empty=False
+        record, sentence_a_field, source, line_no, required=True, allow_empty=False
     )
     sentence_b = _text(
-        record, "sentence_b", source, line_no, required=True, allow_empty=False
+        record, sentence_b_field, source, line_no, required=True, allow_empty=False
     )
     input_file = _text(
         record, "input_file", source, line_no, required=True, allow_empty=False
@@ -348,8 +360,8 @@ def detail_row(
         line_no=record_line_no,
         key=key,
         inner_key=identity,
-        sentence_a=sentence_a.strip(),
-        sentence_b=sentence_b.strip(),
+        sentence_a=sentence_a,
+        sentence_b=sentence_b,
         focus_a=_words(record.get("focus_word")),
         focus_b=_words(record.get("focus_word_b")),
         reference=reference,
@@ -795,8 +807,8 @@ def load_annotate(
                 input_line=line_no,
                 candidate_key=projected.key or "",
                 inner_key=identity,
-                sentence_a=projected.sentence_a.strip(),
-                sentence_b=projected.sentence_b.strip(),
+                sentence_a=projected.sentence_a,
+                sentence_b=projected.sentence_b,
                 focus_a=projected.focus_a,
                 focus_b=projected.focus_b,
                 total_label=projected.label,
@@ -860,11 +872,11 @@ def load_annotate(
 
 def _same_context(left: common.SideView, right: common.SideView) -> bool:
     return (
-        left.sentence_a.strip(),
-        left.sentence_b.strip(),
+        left.sentence_a,
+        left.sentence_b,
     ) == (
-        right.sentence_a.strip(),
-        right.sentence_b.strip(),
+        right.sentence_a,
+        right.sentence_b,
     )
 
 

@@ -22,8 +22,10 @@
     // 原始文章 JSONL 文件或目录（extract 被选中时必填）。
     src_path: "../data/raw.jsonl",
 
-    // 提取规则；只支持单个文件。省略/null 时按 --corpus-type 使用 config_files/<词类>/<词类>_expressions.json5。
-    filter_config_path: "../config_files/localization/localization_expressions.json5",
+    // 提取规则；只支持单个文件。省略/null 时按 --corpus-type 使用 config_files/<词类>/extract/dependency_rules.json5。
+    // 旧 *_expressions.json5 规则只有配合 --nlp-backend ltp 才能加载；配置模式没有 nlp_backend 字段，
+    // 确实要用旧规则时请改用独立入口（或设置 EXTRACT_NLP_BACKEND=ltp），默认链路请用 dependency_rules.json5。
+    filter_config_path: "../config_files/localization/extract/dependency_rules.json5",
 
     // 初筛词表；可写一个字符串，也可写字符串数组（等价于重复传 -v）。null = 从规则自动推导。
     vocab_config_path: null,
@@ -35,7 +37,7 @@
 
     // 规则命中后的 LLM 筛选。true = 关闭筛选；默认 false。
     no_llm_screen: false,
-    // 筛选模型配置名（model_config/api_keys.json 的键）；null = config.SCREEN_MODEL。
+    // 筛选模型配置名（model_config/models.json 的键）；null = config.SCREEN_MODEL。
     screen_model: null,
     screen_workers: 8,
     // 每次 LLM 筛选请求最多放入多少条判定项；null = 模型配置或全局默认。

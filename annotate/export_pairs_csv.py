@@ -34,10 +34,13 @@ stage 值，用来区分有没有判断——semantic_ok 即有判断，其余�
 """
 
 import argparse
+import sys
 from pathlib import Path
 
-from annotate import spatial_tools as st
-from file_paths import atomic_output_path, validate_output_paths
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.pipeline.file_paths import atomic_output_path, validate_output_paths
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -53,6 +56,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # 解析成功后才导入业务模块：--help 与参数错误不会加载 langchain/LTP。
+    from annotate import spatial_tools as st
+
     in_path = Path(args.input)
     if not in_path.exists():
         raise SystemExit(f"找不到输入文件：{in_path}")

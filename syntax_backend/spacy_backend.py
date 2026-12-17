@@ -12,7 +12,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-import language_check
+from utils.corpus import language_check
 from syntax_backend.alignment import canonicalize_tokens
 from syntax_backend.model_downloads import ensure_spacy_model
 from syntax_backend.types import (
@@ -62,7 +62,7 @@ class SpacyBackend:
             except Exception as exc:  # noqa: BLE001
                 raise RuntimeError(
                     f"加载 spaCy 模型 {model!r} 失败；可先运行 "
-                    f"`python download_spacy_models.py --model {model}` 准备模型：{exc}"
+                    f"`python -m utils.download.download_spacy_models --model {model}` 准备模型：{exc}"
                 ) from exc
         return self._nlp
 
@@ -105,16 +105,26 @@ class SpacyBackend:
                     raise RuntimeError(f"spaCy 分句失败（模型缺少 senter）：{exc}") from exc
             if not doc.has_annotation("SENT_START"):
                 raise RuntimeError("spaCy 未产生句界")
+            prepared = []
             for sentence_no, sent in enumerate(doc.sents):
                 raw_tokens = [
                     token
                     for token in sent
                     if not token.is_space and len(token.text) > 0
                 ]
-                if not raw_tokens:
-                    continue
-                sentence_start = raw_tokens[0].idx
-                sentence_end = raw_tokens[-1].idx + len(raw_tokens[-1].text)
+                if raw_tokens:
+                    prepared.append((sentence_no, raw_tokens))
+            previous_end = 0
+            for prepared_index, (sentence_no, raw_tokens) in enumerate(prepared):
+                # 首句保留块前导空白，末句保留块尾部空白；中间空白归后一句，
+                # 保证句文本拼接回 block.text，且 token 坐标相对本句原文。
+                sentence_start = 0 if prepared_index == 0 else previous_end
+                last_token = raw_tokens[-1]
+                token_end = last_token.idx + len(last_token.text)
+                sentence_end = (
+                    len(block.text) if prepared_index == len(prepared) - 1 else token_end
+                )
+                previous_end = sentence_end
                 tokens = tuple(
                     LexicalToken(
                         text=token.text,

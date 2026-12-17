@@ -3,21 +3,34 @@
 import argparse
 import json
 import math
+import os
 import re
 import shlex
 import subprocess
 import sys
 from pathlib import Path
 
-from file_paths import collect_jsonl_inputs, validate_output_paths, resolve_cache_path, same_file_path, sidecar_paths
-import sync_cache
+from utils.pipeline.file_paths import collect_jsonl_inputs, validate_output_paths, resolve_cache_path, same_file_path, sidecar_paths
+from utils.agent import sync_cache
 from annotate.cli_args import ConsistentSelection, resolve_graph_selection
 from annotate.cli_constants import FORMAL_GRAPHS
 from annotate.material_paths import annotation_material_paths
 from annotate.voting import model_output_paths, safe_model_stem
-from corpus_metadata import CORPUS_TYPE_DIRS, DEFAULT_CORPUS_TYPE, normalize_corpus_type
-from extract.vocab_paths import VocabDiscoveryError, discover_rule_vocab, resolve_vocab_path
-from filter_funcs import LIMIT_MODES
+from utils.corpus.corpus_metadata import (
+    DEFAULT_CORPUS_TYPE,
+    CorpusTypeValue,
+    ProfileError,
+    corpus_output_prefix,
+    default_annotated_filename,
+    default_corpus_filename,
+    default_pairs_filename,
+    normalize_corpus_type,
+    raw_corpus_type,
+    resolve_profile,
+    resolve_profile_file,
+)
+from extract.role_extract.vocab_paths import VocabDiscoveryError, discover_rule_vocab, resolve_vocab_path
+from utils.corpus.filter_funcs import LIMIT_MODES
 
 
 ROOT = Path(__file__).resolve().parent
@@ -53,7 +66,7 @@ EXTRACT_FIELDS = {
     "screen_model": {"kind": "pipeline", "dest": "extract_model", "type": "model"},
     "screen_workers": {"kind": "extra_value", "type": "int"},
     "screen_batch_size": {"kind": "extra_value", "type": "int"},
-    "screen_kind": {"kind": "extra_value", "type": "choice", "choices": ("方位词", "趋向动词")},
+    "screen_kind": {"kind": "extra_value", "type": "corpus_type"},
     "extract_workers": {"kind": "extra_value", "type": "int"},
     "filter_workers": {"kind": "extra_value", "type": "int"},
     "sentence_dedup_window": {"kind": "extra_value", "type": "int"},
@@ -120,12 +133,58 @@ ANNOTATE_FIELDS = {
 CONFIG_FIELDS = {"extract": EXTRACT_FIELDS, "replace": REPLACE_FIELDS, "annotate": ANNOTATE_FIELDS}
 
 
-def _corpus_type_arg(value: str) -> str:
-    """把中文类型名或英文别名规范化；未知值走 argparse 的参数错误（退出码 2）。"""
+def _corpus_type_arg(value: str) -> CorpusTypeValue:
+    """规范化配置目录名，同时保留原始输入供别名冲突检查。"""
     try:
-        return normalize_corpus_type(value)
+        return CorpusTypeValue(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _rule_profile_name_for_path(root: Path, rule_path: Path) -> str | None:
+    """项目 config_files/<profile>/ 内的规则返回规范目录名；项目外返回 None。"""
+    root_path = Path(root).resolve()
+    config_root = root_path / "config_files"
+    absolute = Path(os.path.abspath(rule_path))
+    try:
+        relative = absolute.relative_to(config_root)
+    except ValueError:
+        return None
+    if not relative.parts:
+        raise ValueError(f"规则文件不能放在 config_files 根目录：{rule_path}")
+    if relative.parts[0].casefold() == "extract":
+        raise ValueError(
+            f"不支持旧布局 config_files/extract/<配置目录>/：{rule_path}；"
+            "请迁移到 config_files/<配置目录>/extract/"
+        )
+    profile_name = relative.parts[0]
+    try:
+        resolve_profile_file(root_path, profile_name, rule_path)
+    except ProfileError as exc:
+        raise ValueError(str(exc)) from exc
+    return normalize_corpus_type(profile_name)
+
+
+def _validate_screen_kind(
+    raw: str, *, canonical: str, rule_profile: str | None
+) -> str:
+    try:
+        normalized = normalize_corpus_type(raw)
+    except ValueError as exc:
+        raise ValueError(f"非法的 --screen-kind {raw!r}：{exc}") from exc
+    try:
+        resolve_profile(Path(ROOT), str(raw).strip())
+    except ProfileError as exc:
+        raise ValueError(f"--screen-kind {raw!r} 不可用：{exc}") from exc
+    if normalized != canonical:
+        raise ValueError(
+            f"--screen-kind {raw!r}（{normalized}）与本次配置目录 {canonical!r} 不一致"
+        )
+    if rule_profile is not None and normalized != rule_profile:
+        raise ValueError(
+            f"--screen-kind {raw!r}（{normalized}）与提取规则所属配置目录 {rule_profile!r} 不一致"
+        )
+    return normalized
 
 
 def parse_args(argv=None):
@@ -137,8 +196,8 @@ def parse_args(argv=None):
     parser.add_argument("--to-stage", choices=STAGES, default="annotate")
     parser.add_argument(
         "--corpus-type", type=_corpus_type_arg, default=DEFAULT_CORPUS_TYPE,
-        help="语料类型：方位词（别名 localization/location/loc）或 趋向动词"
-             "（别名 direction/dir/direction_verb）；英文别名不区分大小写",
+        help="配置目录名（config_files/<目录名>）：内置 localization、direction，"
+             "也支持自定义合法目录；旧别名 方位词/趋向动词/location/loc/dir 等仍可用",
     )
     parser.add_argument("--source", help="原始文章 JSONL 文件或目录；从 extract 开始时必填")
     parser.add_argument("--extracted", help="提取阶段输出/替换阶段输入 JSONL")
@@ -159,7 +218,10 @@ def parse_args(argv=None):
                                  "与 --config 不能同时使用")
     parser.add_argument("--overwrite", action="store_true", help="允许覆盖各阶段产物（绝不允许覆盖输入）")
     parser.add_argument("--dry-run", action="store_true", help="预检并打印命令，不执行/建目录/调用模型")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not isinstance(args.corpus_type, CorpusTypeValue):
+        args.corpus_type = _corpus_type_arg(str(args.corpus_type))
+    return args
 
 
 def _extra_args(value: str, stage: str) -> list[str]:
@@ -375,6 +437,13 @@ def _coerce_config_value(config_path: Path, stage: str, key: str, value, spec: d
                 f"配置文件 {config_path} 的 {stage}.{key} 必须是 {'/'.join(choices)} 之一，得到：{value!r}"
             )
         return value
+    if kind == "corpus_type":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"配置文件 {config_path} 的 {stage}.{key} 必须是非空配置目录名")
+        try:
+            return CorpusTypeValue(value)
+        except ValueError as exc:
+            raise ValueError(f"配置文件 {config_path} 的 {stage}.{key} 非法：{exc}") from exc
     if kind == "paths":
         values = [value] if isinstance(value, str) else value
         if not isinstance(values, list) or not all(isinstance(item, str) and item.strip() for item in values):
@@ -568,8 +637,14 @@ def _apply_config(args) -> argparse.Namespace:
     if start > end:
         raise ValueError("起点不能晚于终点：extract → replace → annotate")
     selected = STAGES[start:end + 1]
-    suffix = CORPUS_TYPE_DIRS[args.corpus_type]
-    prefix = "location" if suffix == "localization" else "direction"
+    raw_type = raw_corpus_type(args.corpus_type)
+    canonical = normalize_corpus_type(raw_type)
+    try:
+        resolve_profile(Path(ROOT), raw_type)
+    except ProfileError as exc:
+        raise ValueError(str(exc)) from exc
+    suffix = canonical
+    prefix = corpus_output_prefix(canonical)
     base = config_path.parent
 
     # 诊断图不属于接力链路；先于任何输入存在性检查拒绝，避免被上游缺失文件掩盖。
@@ -608,17 +683,28 @@ def _apply_config(args) -> argparse.Namespace:
         if source is None:
             raise ValueError(f"配置文件 {config_path} 的 extract.src_path 必填（从 extract 开始时）")
         tgt_path = values.get("tgt_path") or (ROOT / "results")
-        out_name = values.get("out_name") or f"{prefix}_corpus.jsonl"
+        out_name = values.get("out_name") or default_corpus_filename(canonical)
         extracted = (tgt_path / out_name).resolve()
         filter_config = values.get("filter_config")
         extract_model = values.get("extract_model")
+        raw_filter_value = data.get("extract", {}).get("filter_config_path")
+        if isinstance(raw_filter_value, str) and raw_filter_value.strip():
+            lexical_filter = Path(raw_filter_value).expanduser()
+            if not lexical_filter.is_absolute():
+                lexical_filter = base / lexical_filter
+            configured_profile = _rule_profile_name_for_path(ROOT, lexical_filter)
+            if configured_profile is not None and configured_profile != canonical:
+                raise ValueError(
+                    f"配置文件 {config_path} 的 extract.filter_config_path 属于配置目录 "
+                    f"{configured_profile!r}，与 --corpus-type {raw_type!r} 不一致"
+                )
 
     pairs = None
     extracted_arg = extracted
     replace_model = None
     if "replace" in selected:
         values = stage_values["replace"]
-        pairs = values.get("out_file") or (ROOT / "results" / f"{prefix}_pairs.jsonl").resolve()
+        pairs = values.get("out_file") or (ROOT / "results" / default_pairs_filename(canonical)).resolve()
         corpus = values.get("corpus")
         if corpus is not None:
             if "extract" in selected:
@@ -641,9 +727,9 @@ def _apply_config(args) -> argparse.Namespace:
         if out_file is not None:
             output = out_file
         elif out_dir is not None:
-            output = (out_dir / f"{prefix}_annotated.jsonl").resolve()
+            output = (out_dir / default_annotated_filename(canonical)).resolve()
         else:
-            output = (ROOT / "results" / f"{prefix}_annotated.jsonl").resolve()
+            output = (ROOT / "results" / default_annotated_filename(canonical)).resolve()
         corpus = values.get("corpus")
         if corpus is not None:
             if "replace" in selected:
@@ -672,6 +758,10 @@ def _apply_config(args) -> argparse.Namespace:
         config_path,
         *[path for stage in selected for path in stage_inputs.get(stage, [])],
     ]
+    raw_screen_kind = None
+    if "extract" in selected and isinstance(data.get("extract"), dict):
+        raw_screen_kind = data["extract"].get("screen_kind")
+    new_args._screen_kind_raw = raw_screen_kind if isinstance(raw_screen_kind, str) else None
     new_args.config = None
     return new_args
 
@@ -683,11 +773,17 @@ def build_commands(args) -> list[tuple[str, list[str]]]:
     if start > end:
         raise ValueError("起点不能晚于终点：extract → replace → annotate")
     selected = STAGES[start:end + 1]
-    suffix = CORPUS_TYPE_DIRS[args.corpus_type]
-    prefix = "location" if suffix == "localization" else "direction"
-    extracted = Path(args.extracted or ROOT / "results" / f"{prefix}_corpus.jsonl").resolve()
-    pairs = Path(args.pairs or ROOT / "results" / f"{prefix}_pairs.jsonl").resolve()
-    output = Path(args.output or ROOT / "results" / f"{prefix}_annotated.jsonl").resolve()
+    raw_type = raw_corpus_type(args.corpus_type)
+    canonical = normalize_corpus_type(raw_type)
+    try:
+        resolve_profile(Path(ROOT), raw_type)
+    except ProfileError as exc:
+        raise ValueError(str(exc)) from exc
+    suffix = canonical
+    prefix = corpus_output_prefix(canonical)
+    extracted = Path(args.extracted or ROOT / "results" / default_corpus_filename(canonical)).resolve()
+    pairs = Path(args.pairs or ROOT / "results" / default_pairs_filename(canonical)).resolve()
+    output = Path(args.output or ROOT / "results" / default_annotated_filename(canonical)).resolve()
     paths = {"extract": extracted, "replace": pairs, "annotate": output}
     extras = {}
     for stage in selected:
@@ -715,6 +811,7 @@ def build_commands(args) -> list[tuple[str, list[str]]]:
             raise ValueError("annotate 的 --sync-resume 必须同时指定 --sync-cache")
         preview = bool(options.print_prompt)
     inputs = []
+    filter_profile: str | None = None
     if start == 0:
         if not args.source:
             raise ValueError("从 extract 开始必须提供 --source")
@@ -722,11 +819,18 @@ def build_commands(args) -> list[tuple[str, list[str]]]:
         inputs = collect_jsonl_inputs(source)
         if not inputs:
             raise ValueError(f"输入目录没有 JSONL 文件：{source}")
-        filter_config = Path(
-            args.filter_config or ROOT / "config_files" / suffix / "dependency_rules.json5"
-        ).resolve()
+        raw_filter_config = Path(
+            args.filter_config or ROOT / "config_files" / suffix / "extract" / "dependency_rules.json5"
+        )
+        filter_profile = _rule_profile_name_for_path(ROOT, raw_filter_config)
+        filter_config = raw_filter_config.resolve()
         if not filter_config.is_file():
             raise ValueError(f"找不到提取规则文件：{filter_config}")
+        if filter_profile is not None and filter_profile != canonical:
+            raise ValueError(
+                f"提取规则 {filter_config} 属于配置目录 {filter_profile!r}，"
+                f"与 --corpus-type {raw_type!r}（{canonical!r}）不一致"
+            )
         inputs.append(filter_config)
         try:
             rule_vocab = discover_rule_vocab(filter_config).resolve()
@@ -735,6 +839,12 @@ def build_commands(args) -> list[tuple[str, list[str]]]:
             pass
         else:
             inputs.append(rule_vocab)
+        # 透传/配置里的 --screen-kind 也必须与实际配置目录一致。
+        raw_screen_kind = getattr(args, "_screen_kind_raw", None)
+        if raw_screen_kind is None:
+            raw_screen_kind = _option_value(extras["extract"], "--screen-kind")
+        if raw_screen_kind is not None:
+            _validate_screen_kind(raw_screen_kind, canonical=canonical, rule_profile=filter_profile)
     else:
         first_input = extracted if start == 1 else pairs
         if not first_input.is_file():
@@ -742,10 +852,14 @@ def build_commands(args) -> list[tuple[str, list[str]]]:
         inputs = [first_input]
     # 配置文件本身，以及配置里显式声明的词表/替换规则，都是只读输入。
     inputs.extend(getattr(args, "_config_inputs", []))
+    # 当前配置目录的元数据（含语言）也是只读输入，避免缓存/输出指到它。
+    profile_metadata = Path(ROOT) / "config_files" / suffix / "config.json5"
+    if profile_metadata.is_file():
+        inputs.append(profile_metadata)
     if "annotate" in selected and not preview:
         # 标注实际读取的配置表、示例与提示语同样是只读输入；否则 --sync-cache
         # 指到这些文件时，预检会放行，真正运行再把它截断。
-        inputs.extend(annotation_material_paths(args.corpus_type))
+        inputs.extend(annotation_material_paths(canonical))
         alter_rules = _option_value(extras["annotate"], "--alter-rules")
         if alter_rules:
             inputs.append(Path(alter_rules).resolve())
@@ -826,11 +940,13 @@ def build_commands(args) -> list[tuple[str, list[str]]]:
         command = [sys.executable, str(ROOT / stage)]
         if stage == "extract":
             command += [str(source), "-f", str(filter_config), "-t", str(extracted.parent), "-o", extracted.name]
+            if filter_profile is not None:
+                command += ["--corpus-type", canonical]
         else:
             if stage == "annotate" and args.annotation_engine is not None:
                 command += ["--engine", args.annotation_engine]
             command += ["--corpus", str(extracted if stage == "replace" else pairs),
-                        "--corpus-type", args.corpus_type, "--out-file", str(paths[stage])]
+                        "--corpus-type", canonical, "--out-file", str(paths[stage])]
             if args.overwrite:
                 command.append("--overwrite")
         command += extras[stage]

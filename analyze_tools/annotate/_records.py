@@ -463,8 +463,17 @@ def record_row(
         reasons=reasons,
         sentence_id=_display(record.get("sentence_id")),
         source_file=_display(_dig(record, "source.source_file")),
-        sentence_a=_display(_dig(record, "pair.a.sentence")),
-        sentence_b=_display(_dig(record, "pair.b.sentence")),
+        sentence_a=_display(
+            record.get("raw_sentence")
+            or _dig(record, "pair.a.raw_sentence")
+            or _dig(record, "pair.a.sentence")
+        ),
+        sentence_b=_display(
+            record.get("replacement_raw_sentence")
+            or _dig(record, "pair.b.replacement_raw_sentence")
+            or _dig(record, "pair.b.raw_sentence")
+            or _dig(record, "pair.b.sentence")
+        ),
         focus_a=_display(_dig(record, "focus_word.word")),
         focus_b=_display(_dig(record, "focus_word_b.word")),
         line_no=_display(record.get("line_no")),

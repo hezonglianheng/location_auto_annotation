@@ -8,10 +8,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from config_editor.csv_document import (
+    CsvJudgeTableDocument,
+    SymmetryConflict,
+)
 from config_editor.json5_document import Json5Document, Json5DocumentError
 from config_editor.repository import ExternalChangeError, FileSnapshot, Workspace
 from config_editor.templates import template_text
-from config_editor.types import JSON5_KINDS, FileKey
+from config_editor.types import CSV_KINDS, JSON5_KINDS, FileKey
 from config_editor.validation import ValidationResult, validate_text
 
 
@@ -20,6 +24,7 @@ class SaveResult:
     ok: bool
     message: str
     validation: ValidationResult | None = None
+    needs_confirmation: bool = False
 
 
 class EditorSession:
@@ -36,6 +41,7 @@ class EditorSession:
         self.text = self.snapshot.text if self.exists else template_text(key.spec)
         self._saved_text = self.snapshot.text
         self.document: Json5Document | None = None
+        self.csv_document: CsvJudgeTableDocument | None = None
         self.data: Any = None
         self.parse_error: str | None = None
         self._last_data: Any = None
@@ -45,6 +51,10 @@ class EditorSession:
     @property
     def is_json5(self) -> bool:
         return self.key.kind in JSON5_KINDS
+
+    @property
+    def is_csv(self) -> bool:
+        return self.key.kind in CSV_KINDS
 
     @property
     def dirty(self) -> bool:
@@ -57,7 +67,14 @@ class EditorSession:
     def _load_document(self) -> None:
         self.parse_error = None
         self.document = None
+        self.csv_document = None
         self.data = None
+        if self.is_csv:
+            try:
+                self.csv_document = CsvJudgeTableDocument.from_text(self.text)
+            except Exception as exc:  # noqa: BLE001 —— CSV 诊断错误给出提示但不崩溃
+                self.parse_error = str(exc)
+            return
         if not self.is_json5:
             return
         try:
@@ -69,7 +86,16 @@ class EditorSession:
         self.data = document.data
 
     def set_text(self, text: str) -> ValidationResult:
-        """应用源码预览中的文本；只做 JSON5 解析，不做业务校验。"""
+        """应用源码预览中的文本；只做 JSON5/CSV 解析，不做业务校验。"""
+        if self.is_csv:
+            try:
+                document = CsvJudgeTableDocument.from_text(text)
+            except Exception as exc:  # noqa: BLE001
+                return ValidationResult.failure(str(exc))
+            self.text = text
+            self.csv_document = document
+            self.parse_error = None
+            return ValidationResult.success()
         if not self.is_json5:
             self.text = text
             return ValidationResult.success()
@@ -81,6 +107,38 @@ class EditorSession:
         self.document = document
         self.data = document.data
         self._last_data = copy.deepcopy(self.data)
+        self.parse_error = None
+        return ValidationResult.success()
+
+    # ------------------------------------------------------------------ CSV
+
+    def csv_document_or_raise(self) -> CsvJudgeTableDocument:
+        if not self.is_csv:
+            raise TypeError("当前文件不是判定表 CSV")
+        if self.csv_document is None:
+            self.csv_document = CsvJudgeTableDocument.from_text(self.text)
+        return self.csv_document
+
+    def csv_conflicts(self, text: str | None = None) -> list[SymmetryConflict]:
+        """指定文本（默认当前会话文本）的判定表对称格冲突列表；只读不改写对侧。"""
+        if not self.is_csv:
+            return []
+        if text is None:
+            return self.csv_document_or_raise().conflicts()
+        return CsvJudgeTableDocument.from_text(text).conflicts()
+
+    def set_csv_cell(self, row_label: str, col_label: str, value: str) -> ValidationResult:
+        """即时更新矩阵中的一个单元格；只替换原文对应片段并同步 ``text``。"""
+        if not self.is_csv:
+            raise TypeError("当前文件不是判定表 CSV")
+        try:
+            document = self.csv_document_or_raise().with_cell(
+                row_label, col_label, value
+            )
+        except ValueError as exc:
+            return ValidationResult.failure(str(exc))
+        self.csv_document = document
+        self.text = document.text
         self.parse_error = None
         return ValidationResult.success()
 
@@ -104,15 +162,40 @@ class EditorSession:
             target_path=self.workspace.path_for(self.key),
         )
 
-    def save(self, text: str | None = None) -> SaveResult:
+    def save(
+        self,
+        text: str | None = None,
+        *,
+        confirm_conflicts: bool = False,
+        snapshot_text: str | None = None,
+    ) -> SaveResult:
+        """保存当前（或 ``snapshot_text`` 指定的不可变快照）文本。
+
+        保存可能在后台线程执行；期间 UI 对 CSV 矩阵或表单的后续修改不得丢失，
+        因此写盘与校验使用同一份快照，且 ``_saved_text`` 只记录实际写入的文本，
+        若会话在保存期间继续变化则保持 dirty 状态。
+        """
         if text is not None:
             applied = self.set_text(text)
             if not applied.ok:
                 return SaveResult(False, applied.message, applied)
-        validation = self.validate_current()
+        text_to_save = self.text if snapshot_text is None else snapshot_text
+        path = self.workspace.path_for(self.key)
+        validation = validate_text(self.key, text_to_save, target_path=path)
         if not validation.ok:
             return SaveResult(False, validation.message, validation)
-        path = self.workspace.path_for(self.key)
+        if self.is_csv and not confirm_conflicts:
+            conflicts = self.csv_conflicts(text_to_save)
+            if conflicts:
+                detail = "；".join(conflict.describe() for conflict in conflicts[:5])
+                more = f"（另有 {len(conflicts) - 5} 处）" if len(conflicts) > 5 else ""
+                return SaveResult(
+                    False,
+                    "判定表存在对称冲突，未保存："
+                    f"{detail}{more}。请显式编辑对侧，或确认保留当前内容后再保存。",
+                    validation,
+                    needs_confirmation=True,
+                )
         if not self.exists and path.exists():
             return SaveResult(
                 False,
@@ -122,7 +205,7 @@ class EditorSession:
         try:
             snapshot = self.workspace.write(
                 self.key,
-                self.text,
+                text_to_save,
                 expected_sha256=self.original_sha256 if self.exists else None,
                 had_bom=self.had_bom,
                 newline=self.newline,
@@ -137,7 +220,8 @@ class EditorSession:
         self.had_bom = snapshot.had_bom
         self.newline = snapshot.newline
         self.original_sha256 = snapshot.sha256
-        self._saved_text = self.text
+        # 关键：只把实际写入的快照标记为已保存；保存期间的后续编辑继续保持 dirty。
+        self._saved_text = snapshot.text
         return SaveResult(True, "已保存。", validation)
 
     def reload(self) -> None:

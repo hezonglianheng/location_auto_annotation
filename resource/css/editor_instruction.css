@@ -1,0 +1,427 @@
+/* 说明文档（resource/editor_instruction/*.html）专用样式，与配置编辑器共用主题变量。 */
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--ce-bg);
+  color: var(--ce-text);
+  font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB",
+    system-ui, sans-serif;
+  line-height: 1.7;
+}
+
+a {
+  color: var(--ce-primary);
+  text-decoration: none;
+}
+
+a:hover,
+a:focus-visible {
+  color: var(--ce-primary-hover);
+  text-decoration: underline;
+}
+
+/* 顶部栏 */
+.ce-doc-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  padding: 12px 24px;
+  background: color-mix(in srgb, var(--ce-surface) 94%, transparent);
+  border-bottom: 1px solid var(--ce-border);
+  box-shadow: var(--ce-shadow-sm);
+  backdrop-filter: blur(10px);
+}
+
+.ce-doc-topbar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  max-width: 1440px;
+  margin: 0 auto;
+}
+
+.ce-doc-topbar-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ce-doc-back {
+  color: var(--ce-primary);
+  font-size: 0.9rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ce-doc-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--ce-border-strong);
+}
+
+.ce-doc-badge {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--ce-primary-soft);
+  color: var(--ce-primary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ce-doc-title {
+  color: var(--ce-text);
+  font-size: 1rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ce-theme-toggle {
+  flex: none;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--ce-border-strong);
+  border-radius: var(--ce-radius-sm);
+  background: var(--ce-surface);
+  color: var(--ce-primary);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.ce-theme-toggle:hover,
+.ce-theme-toggle:focus-visible {
+  background: var(--ce-primary-soft);
+  border-color: var(--ce-primary);
+  outline: none;
+}
+
+.ce-theme-toggle:disabled {
+  cursor: not-allowed;
+  opacity: 0.7;
+  background: var(--ce-surface-muted);
+  color: var(--ce-muted);
+}
+
+/* 页面布局：左侧目录 + 右侧正文 */
+.ce-doc-shell {
+  display: grid;
+  grid-template-columns: minmax(220px, 270px) minmax(0, 1fr);
+  align-items: start;
+  gap: 24px;
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 24px;
+}
+
+.ce-doc-toc {
+  position: sticky;
+  top: 86px;
+  max-height: calc(100vh - 110px);
+  overflow: auto;
+  padding: 16px 14px;
+  background: var(--ce-surface);
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius-lg);
+  box-shadow: var(--ce-shadow-sm);
+  font-size: 0.86rem;
+}
+
+.ce-doc-toc ul {
+  margin: 0;
+  padding-left: 1em;
+  list-style: none;
+}
+
+.ce-doc-toc > ul {
+  padding-left: 0;
+}
+
+.ce-doc-toc li {
+  margin: 4px 0;
+}
+
+.ce-doc-toc a {
+  display: block;
+  padding: 3px 6px;
+  border-radius: var(--ce-radius-sm);
+  color: var(--ce-muted);
+  line-height: 1.45;
+}
+
+.ce-doc-toc a:hover,
+.ce-doc-toc a:focus-visible {
+  background: var(--ce-surface-hover);
+  color: var(--ce-primary);
+  text-decoration: none;
+}
+
+.ce-doc-toc code {
+  font-size: 0.82em;
+}
+
+.ce-doc-content {
+  min-width: 0;
+  padding: 26px 32px 40px;
+  background: var(--ce-surface);
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius-lg);
+  box-shadow: var(--ce-shadow-sm);
+  overflow-wrap: anywhere;
+}
+
+.ce-doc-content > :first-child {
+  margin-top: 0;
+}
+
+.ce-doc-content h1,
+.ce-doc-content h2,
+.ce-doc-content h3,
+.ce-doc-content h4 {
+  color: var(--ce-text);
+  line-height: 1.35;
+  scroll-margin-top: 86px;
+}
+
+.ce-doc-content h1 {
+  margin: 0 0 14px;
+  padding-bottom: 12px;
+  border-bottom: 2px solid var(--ce-primary);
+  font-size: 1.65rem;
+}
+
+.ce-doc-content h2 {
+  margin: 34px 0 12px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--ce-border);
+  font-size: 1.3rem;
+}
+
+.ce-doc-content h3 {
+  margin: 24px 0 10px;
+  font-size: 1.08rem;
+}
+
+.ce-doc-content p,
+.ce-doc-content li {
+  line-height: 1.75;
+}
+
+.ce-doc-content ul,
+.ce-doc-content ol {
+  padding-left: 1.6em;
+}
+
+.ce-doc-content hr {
+  margin: 28px 0;
+  border: 0;
+  border-top: 1px solid var(--ce-border);
+}
+
+.ce-doc-content blockquote {
+  margin: 16px 0;
+  padding: 8px 14px;
+  border-left: 3px solid var(--ce-warning);
+  border-radius: var(--ce-radius-sm);
+  background: var(--ce-warning-bg);
+  color: var(--ce-text);
+}
+
+.ce-doc-content code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--ce-surface-hover);
+  color: var(--ce-text);
+  font-family: var(--ce-mono);
+  font-size: 0.88em;
+}
+
+.ce-doc-content pre {
+  margin: 14px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius);
+  background: var(--ce-code-bg);
+  color: var(--ce-code-token);
+  overflow: auto;
+  line-height: 1.55;
+}
+
+.ce-doc-content pre code {
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 0.86em;
+  white-space: pre;
+}
+
+.ce-doc-content .sourceCode {
+  margin: 14px 0;
+}
+
+.ce-doc-content .sourceCode pre {
+  margin: 0;
+}
+
+/* Pandoc 语法高亮：用低饱和颜色同时适配亮色与暗色背景。 */
+.ce-doc-content .sourceCode .kw,
+.ce-doc-content .sourceCode .cf {
+  color: #a855f7;
+}
+
+.ce-doc-content .sourceCode .st,
+.ce-doc-content .sourceCode .ch {
+  color: #15803d;
+}
+
+.ce-doc-content .sourceCode .co,
+.ce-doc-content .sourceCode .cm {
+  color: var(--ce-muted);
+}
+
+.ce-doc-content .sourceCode .dv,
+.ce-doc-content .sourceCode .bn,
+.ce-doc-content .sourceCode .fl {
+  color: #b45309;
+}
+
+.ce-doc-content .sourceCode .fu,
+.ce-doc-content .sourceCode .ex {
+  color: #0369a1;
+}
+
+body.body--dark .ce-doc-content .sourceCode .kw,
+body.body--dark .ce-doc-content .sourceCode .cf,
+html[data-ce-theme="dark"] .ce-doc-content .sourceCode .kw,
+html[data-ce-theme="dark"] .ce-doc-content .sourceCode .cf {
+  color: #d8b4fe;
+}
+
+body.body--dark .ce-doc-content .sourceCode .st,
+body.body--dark .ce-doc-content .sourceCode .ch,
+html[data-ce-theme="dark"] .ce-doc-content .sourceCode .st,
+html[data-ce-theme="dark"] .ce-doc-content .sourceCode .ch {
+  color: #86efac;
+}
+
+body.body--dark .ce-doc-content .sourceCode .dv,
+body.body--dark .ce-doc-content .sourceCode .bn,
+body.body--dark .ce-doc-content .sourceCode .fl,
+html[data-ce-theme="dark"] .ce-doc-content .sourceCode .dv,
+html[data-ce-theme="dark"] .ce-doc-content .sourceCode .bn,
+html[data-ce-theme="dark"] .ce-doc-content .sourceCode .fl {
+  color: #fbbf24;
+}
+
+body.body--dark .ce-doc-content .sourceCode .fu,
+body.body--dark .ce-doc-content .sourceCode .ex,
+html[data-ce-theme="dark"] .ce-doc-content .sourceCode .fu,
+html[data-ce-theme="dark"] .ce-doc-content .sourceCode .ex {
+  color: #7dd3fc;
+}
+
+/* 表格：宽表在自身容器内横向滚动，不撑破正文。 */
+.ce-table-wrap {
+  width: 100%;
+  margin: 14px 0;
+  overflow-x: auto;
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius);
+  background: var(--ce-surface);
+}
+
+.ce-table-wrap table {
+  width: 100%;
+  min-width: max-content;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.ce-table-wrap th,
+.ce-table-wrap td {
+  padding: 8px 12px;
+  border: 1px solid var(--ce-border);
+  text-align: left;
+  vertical-align: top;
+  line-height: 1.6;
+}
+
+.ce-table-wrap thead th {
+  background: var(--ce-surface-muted);
+  color: var(--ce-text);
+  font-weight: 600;
+}
+
+.ce-table-wrap tbody tr:nth-child(even) {
+  background: var(--ce-surface-muted);
+}
+
+/* 仓库内相对路径在离线文档中仅作为文字提示，不生成会 404 的链接。 */
+.ce-repo-path {
+  display: inline;
+  padding: 0 2px;
+  border-bottom: 1px dotted var(--ce-border-strong);
+  color: var(--ce-muted);
+  cursor: help;
+}
+
+/* 无 TOC 时让正文占满容器宽度。 */
+.ce-doc-shell > .ce-doc-content:first-child {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 900px) {
+  .ce-doc-topbar {
+    position: static;
+    padding: 12px 14px;
+  }
+
+  .ce-doc-title {
+    max-width: 55vw;
+  }
+
+  .ce-doc-shell {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    padding: 14px;
+  }
+
+  .ce-doc-toc {
+    position: static;
+    max-height: 34vh;
+  }
+
+  .ce-doc-content {
+    padding: 18px 16px 28px;
+  }
+
+  .ce-doc-content h1 {
+    font-size: 1.4rem;
+  }
+
+  .ce-doc-content h2 {
+    font-size: 1.18rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

@@ -18,9 +18,9 @@
 
 还有两条踩过的坑，取词与抽样时都避开了：
 
-1. match_tree 的同一个 token 会重复出现。sentenceFilters.OrAllJudgeMethod.explain 先按 index 合并
-   各规则的节点，再把子节点 extend 进去，所以同一子节点会重复多次（实测最多 4 次）、顺序还不稳定。
-   → 按 index 去重，不能按位置取「最后一个子节点」。
+1. 旧记录的 match_tree 同一个 token 会重复出现。旧筛选器的 OrAllJudgeMethod.explain 先按
+   index 合并各规则的节点，再把子节点 extend 进去，所以同一子节点会重复多次（实测最多 4 次）、
+   顺序还不稳定。→ 按 index 去重，不能按位置取「最后一个子节点」。
 2. 根节点未必是搭配动词。direction_verb_as_center 与 *_one_complement 同时命中的记录里，
    配置顺序让根节点是趋向动词、搭配动词退到 node[1]。→ 任何位置规则都会取错，只按词表判断才对。
 
@@ -28,11 +28,8 @@
 于是同一句的两份记录各自都会展开句内全部目标位置，相同句对被重复生成。现按 D1 统一口径：
 一句只落一份记录，抽中的词全部写进 `sampled_words`；下游据此只展开这些词的位置。
 
-内存：本模块自己的数据结构只占几十 MB（两遍流式扫，不把语料读进内存）。但进程整体常驻约 0.8GB ——
-`from extract.sentenceFilters import ...` 会连带 `sentenceTable` 里的 `from ltp import LTP` / `import torch`，
-在跑之前就吃掉了（实测裸解释器 11MB、import torch 后 639MB、import ltp 后 774MB）。这条依赖是为了
-复用 FilterGenerator 展开 `_vocab_file`（词表只有一处真源），不好省；只是别把这里的「O(1) 内存」
-当成整个进程的内存。启动也多花约 3.5 秒。
+词表真源是配置目录 `extract/vocab.json5`，经 `load_rule_set` 读取 anchors，不再导入旧
+`sentenceFilters`/LTP 模块。
 
 用法：
     .venv/bin/python -m extract.word_sampler                                  # 两份语料各抽 1%
@@ -47,11 +44,14 @@
 import argparse
 import json
 import random
+import sys
 from pathlib import Path
 
-import file_paths
-from extract.sentenceFilters import FilterGenerator, load_vocab_file
-from extract.sentence_screening import is_judgement_eligible
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.pipeline import file_paths
+from extract.llm_screen.sentence_screening import is_judgement_eligible
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -65,13 +65,9 @@ DEFAULT_SEED = 0
 """默认随机种子，固定住以便复现"""
 
 CORPUS_SPECS: dict[str, tuple[str, tuple[str, ...] | None]] = {
-    # 语料文件名 -> (规则配置, 只取哪些键的词表；None 表示取各顶层规则自己的词表)
-    #
-    # 方位词语料的三条规则各自用 _vocab_file 指向 localization_vocab.json5，取顶层规则自己的词表即可。
-    # 趋向动词语料则要挑出 direction_verb_ 前缀的那些键：accompany_/cause_/manner_ 三类顶层规则的
-    # 词表是搭配动词（搬/带/插/凑…），混进来就会把搭配动词当成目标词。
-    "direction_corpus.jsonl": ("config_files/direction/direction_expressions.json5", ("direction_verb_",)),
-    "location_corpus.jsonl": ("config_files/localization/localization_expressions.json5", None),
+    # 语料文件名 -> (规则配置, 兼容保留的取词表前缀；新 dependency_rules 取 anchors 词表)
+    "direction_corpus.jsonl": ("config_files/direction/extract/dependency_rules.json5", None),
+    "location_corpus.jsonl": ("config_files/localization/extract/dependency_rules.json5", None),
 }
 """已知语料与其目标词表的来源。命中不了时要在命令行显式给 --vocab，不做猜测。"""
 
@@ -81,60 +77,22 @@ CORPUS_SPECS: dict[str, tuple[str, tuple[str, ...] | None]] = {
 # --------------------------------------------------------------------------
 
 
-def _selects(key: str, depth: int, prefixes: tuple[str, ...] | None) -> bool:
-    """这个键下的词表算不算目标词表
+def derive_vocab(expressions: str | Path, prefixes: tuple[str, ...] | None = None) -> tuple[set[str], list[str]]:
+    """从 dependency_rules.json5 推导目标词表（即 ``extract/vocab.json5`` 的 anchors）。
 
-    prefixes 为 None 时只认顶层规则（depth == 1）自己的词表；否则认任意层级上键名带该前缀的节点。
-    后者是为了取 direction_verb_as_first/second/single_complement 这几个挂在 _link 底下的子条件词表。
+    旧 ``*_expressions.json5`` 提取规则和 LTP 链路已移除；这里只读规则文件同目录的
+    ``vocab.json5``。``prefixes`` 参数仅为旧调用签名兼容，不再改变 anchors 口径。
     """
-    return depth == 1 if prefixes is None else key.startswith(prefixes)
+    from extract.role_extract.rule_config import RuleConfigError, load_rule_set
 
-
-def _walk_vocab(node: object, key: str, depth: int, prefixes: tuple[str, ...] | None, found: dict[str, set[str]]) -> None:
-    """递归收集配置里符合 _selects 的节点的 _vocab
-
-    注意要一路走进 _link：子条件的词表就挂在它下面，不能因为它是下划线开头的保留字就跳过。
-    _vocab/_pos/_syntax/_semantic 是叶子（字符串或列表），不会匹配到 _selects 的键名判断。
-    """
-    if not isinstance(node, dict):
-        return
-    words = node.get("_vocab")
-    if isinstance(words, list) and _selects(key, depth, prefixes):
-        found.setdefault(key, set()).update(w for w in words if isinstance(w, str))
-    for child_key, child in node.items():
-        _walk_vocab(child, child_key, depth + 1, prefixes, found)
-
-
-def derive_vocab(expressions: str | Path, prefixes: tuple[str, ...] | None) -> tuple[set[str], list[str]]:
-    """从筛选配置推导目标词表
-
-    走 FilterGenerator.load_config() 而不是自己再读一遍配置：它会把 _vocab_file 就地展开成 _vocab，
-    这样词表只有一处真源（见 sentenceFilters.FilterGenerator._resolve_vocab_files）。
-
-    刻意不用 FilterGenerator.collect_screen_vocab()：那是**初筛**用的超集，会做子串最小化，
-    把 出来/上来/过去 这些按子串吞成 出/上/过，剩下 8 个单音节词，实测会漏掉约 1.3 万条双音节记录。
-
-    Returns:
-        tuple[set[str], list[str]]: (目标词表, 词表来自哪些键)。词表为空时抛错列出实际有哪些键，
-            因为多半是配置改名了，报错要足以让人当场改对 CORPUS_SPECS。
-    """
-    if str(expressions).endswith("dependency_rules.json5"):
-        from extract.rule_config import load_rule_set
-
+    try:
         rule_set = load_rule_set(expressions)
-        return set(rule_set.anchors.words), ["anchors"]
-    config_data = FilterGenerator(str(expressions)).load_config()
-    found: dict[str, set[str]] = {}
-    _walk_vocab(config_data, "root", 0, prefixes, found)
-
-    vocab = set().union(*found.values()) if found else set()
+    except RuleConfigError as exc:
+        raise ValueError(f"无法从 {expressions} 读取目标词表：{exc}") from exc
+    vocab = set(rule_set.anchors.words)
     if not vocab:
-        rule_keys = [k for k in config_data if not k.startswith("_")]
-        raise ValueError(
-            f"从 {expressions} 里推不出目标词表（取词表的前缀：{prefixes}）；"
-            f"该配置的顶层规则有：{'、'.join(rule_keys) or '（无）'}"
-        )
-    return vocab, sorted(found)
+        raise ValueError(f"从 {expressions} 读取到的 anchors 词表为空")
+    return vocab, ["anchors"]
 
 
 # --------------------------------------------------------------------------
@@ -174,8 +132,20 @@ def target_nodes(record: dict, vocab: set[str]) -> list[dict]:
     哪条筛选规则命中、待改写的词是哪个」，服务于改写环节；本模块要的是「哪个词是方位词/趋向动词」，
     两者在 *_complement 规则上不是同一个词（详见模块 docstring）。
     """
-    from spatial_records import consumer_view
+    from utils.corpus.spatial_records import consumer_view, is_v3_record, v3_focus_words
 
+    if is_v3_record(record):
+        nodes: list[dict] = []
+        for entry in v3_focus_words(record):
+            node = {"index": entry.get("index"), "word": entry.get("word")}
+            span = entry.get("span")
+            if isinstance(span, (list, tuple)) and len(span) == 2:
+                node["span"] = list(span)
+            candidate_index = entry.get("candidate_index")
+            if isinstance(candidate_index, int) and not isinstance(candidate_index, bool):
+                node["candidate_index"] = candidate_index
+            nodes.append(node)
+        return nodes
     record = consumer_view(record)
     by_index: dict[int, tuple[str, object, object]] = {}
     stack: list[tuple[object, object | None]] = [(node, None) for node in record.get("match_tree") or []]
@@ -257,6 +227,9 @@ def scan_by_word(corpus: Path, vocab: set[str]) -> tuple[dict[str, list[int]], d
     """
     lines_by_word: dict[str, list[int]] = {}
     counts = {"total": 0, "blank": 0, "ineligible": 0, "no_word": 0, "multi_word": 0}
+    from utils.corpus.spatial_records import is_v3_record
+
+    seen_v3: bool | None = None
     with open(corpus, "r", encoding="utf-8") as f:
         for line_no, line in enumerate(f, start=1):
             if not line.strip():
@@ -264,9 +237,14 @@ def scan_by_word(corpus: Path, vocab: set[str]) -> tuple[dict[str, list[int]], d
                 continue
             counts["total"] += 1
             record = json.loads(line)
-            from spatial_records import consumer_view
-
-            record = consumer_view(record)
+            current_v3 = isinstance(record, dict) and is_v3_record(record)
+            if seen_v3 is None:
+                seen_v3 = current_v3
+            elif seen_v3 != current_v3:
+                raise ValueError(
+                    f"{corpus} 第 {line_no} 行记录格式与前面不一致："
+                    "不能混合 v3 候选记录与旧 match_tree 记录"
+                )
             if not is_judgement_eligible(record):
                 counts["ineligible"] += 1
                 continue
@@ -338,20 +316,36 @@ def write_sample(corpus: Path, chosen: dict[int, list[str]], out_path: Path) -> 
     # 直接调用本函数（不经过 main）时也要先拒绝覆盖输入：原子写只保证失败不毁旧文件，
     # 不负责判断目标是不是输入语料本身。
     file_paths.validate_output_paths([corpus], [out_path])
+    from utils.corpus.spatial_records import is_v3_record
+
     written = 0
+    seen_v3: bool | None = None
     with open(corpus, "r", encoding="utf-8") as f, file_paths.atomic_write_text(out_path) as out:
         for line_no, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            current_v3 = isinstance(record, dict) and is_v3_record(record)
+            if seen_v3 is None:
+                seen_v3 = current_v3
+            elif seen_v3 != current_v3:
+                raise ValueError(
+                    f"{corpus} 第 {line_no} 行记录格式与前面不一致："
+                    "不能混合 v3 候选记录与旧 match_tree 记录"
+                )
             words = chosen.get(line_no)
             if not words:
                 continue
-            record = json.loads(line)
-            from spatial_records import consumer_view
-
-            view = consumer_view(record)
-            if not is_judgement_eligible(view):
+            if not is_judgement_eligible(record):
                 # 正常情况下扫描阶段已排除；这里兜住两遍读取之间文件被换掉的情形。
                 continue
-            source_line_no = view.get("source_line_no")
+            source_line_no = record.get("source_line_no")
+            if (
+                isinstance(source_line_no, bool)
+                or not isinstance(source_line_no, int)
+                or source_line_no < 1
+            ) and isinstance(record.get("sources"), dict):
+                source_line_no = record["sources"].get("source_line_no")
             if isinstance(source_line_no, bool) or not isinstance(source_line_no, int) or source_line_no < 1:
                 source_line_no = line_no
             out.write(
@@ -424,6 +418,22 @@ def _corpora(args: argparse.Namespace) -> list[Path]:
     return [Path(p) for p in (args.corpus or [DEFAULT_OUT_DIR / name for name in CORPUS_SPECS])]
 
 
+def _is_v3_corpus(corpus: Path) -> bool:
+    """文件首条非空记录是否为 v3 候选格式（决定是否需要推导旧词表）。"""
+    from utils.corpus.spatial_records import is_v3_record
+
+    with open(corpus, "r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                return False
+            return isinstance(record, dict) and is_v3_record(record)
+    return False
+
+
 def vocab_for(corpus: Path, override: str | None) -> tuple[set[str], str]:
     """这份语料的目标词表与它的来源说明
 
@@ -431,6 +441,8 @@ def vocab_for(corpus: Path, override: str | None) -> tuple[set[str], str]:
     否则按文件名查表，查不到就报错——宁可当场报，也不要静默抽出一份错口径的样本。
     """
     if override:
+        from extract.role_extract.vocab_paths import load_vocab_file
+
         return load_vocab_file(override), str(override)
     spec = CORPUS_SPECS.get(corpus.name)
     if spec is None:
@@ -451,14 +463,23 @@ def run_corpus(corpus: Path, args: argparse.Namespace) -> dict:
     # 在扫语料之前先拒绝「输出就是输入」：扫一遍大语料很贵，没必要等扫完才发现会覆盖它。
     file_paths.validate_output_paths([corpus], [out_file, summary_file])
 
-    vocab, vocab_source = vocab_for(corpus, args.vocab)
+    if _is_v3_corpus(corpus):
+        if args.vocab:
+            raise SystemExit("v3 候选语料直接消费有效候选，不需要 --vocab 覆盖旧词表")
+        vocab: set[str] = set()
+        vocab_source = "v3 candidates（不使用旧词表）"
+    else:
+        vocab, vocab_source = vocab_for(corpus, args.vocab)
     lines_by_word, counts = scan_by_word(corpus, vocab)
     chosen, sampled_by_word = sample_lines(lines_by_word, args.ratio, args.seed, args.min_per_word)
 
     expanded = sum(len(nos) for nos in lines_by_word.values())
     sampled = sum(sampled_by_word.values())
     print(f"\n输入语料：{corpus}（{counts['total']} 条）")
-    print(f"目标词表：{vocab_source}（{len(vocab)} 个词）")
+    if _is_v3_corpus(corpus):
+        print(f"目标词表：{vocab_source}")
+    else:
+        print(f"目标词表：{vocab_source}（{len(vocab)} 个词）")
     print(
         f"命中情况：{expanded} 条（展开后，含 {counts['multi_word']} 条含多个目标词）"
         f"，取不到目标词的 {counts['no_word']} 条"
@@ -476,7 +497,7 @@ def run_corpus(corpus: Path, args: argparse.Namespace) -> dict:
         # 而不是报错。这里必须喊出来：静默少抽一批记录，看起来和「本来就只有这么多」一模一样。
         print(
             f"警告：{counts['no_word']} 条记录在 match_tree 里找不到目标词（占 {counts['no_word'] / counts['total']:.2%}）。"
-            "多半是目标词表推得不全——请核对 CORPUS_SPECS 的取词表前缀，或用 --vocab 显式给词表。"
+            "多半是目标词表推得不全——请核对配置目录 extract/vocab.json5，或用 --vocab 显式给词表。"
         )
 
     summary = {

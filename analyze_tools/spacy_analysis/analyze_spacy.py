@@ -276,8 +276,7 @@ def _project_config():
         if str(ROOT_DIR) not in sys.path:
             # 直接执行脚本时 sys.path[0] 是板块目录，需要把仓库根目录加入。
             sys.path.insert(0, str(ROOT_DIR))
-        import config
-
+        from utils.settings import config
         PROJECT_CONFIG = config
     return PROJECT_CONFIG
 
@@ -313,7 +312,7 @@ def resolve_model_path(model: str, model_dir: str | Path) -> Path:
             f"模型目录：{candidate.parent}\n"
             f"缺少：{candidate}\n"
             "请先下载模型：\n"
-            f'  python download_spacy_models.py --model "{model}" '
+            f'  python -m utils.download.download_spacy_models --model "{model}" '
             f'--model-dir "{Path(model_dir).expanduser()}"'
         )
     return candidate
@@ -344,7 +343,7 @@ def build_pipeline(
             f"模型目录：{resolved}\n"
             f"原始错误：{type(exc).__name__}: {exc}\n"
             "请确认模型完整，或重新下载：\n"
-            f'  python download_spacy_models.py --model "{model}" '
+            f'  python -m utils.download.download_spacy_models --model "{model}" '
             f'--model-dir "{Path(model_dir).expanduser()}" --force'
         ) from exc
 

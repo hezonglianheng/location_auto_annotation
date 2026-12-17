@@ -24,7 +24,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m config_editor",
-        description="在浏览器中可视化编辑 config_files 下的配置与提示词文件",
+        description="在浏览器中可视化编辑 config_files 下的配置目录、规则、词表、标注材料与提示词文件",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例：\n"
@@ -34,7 +34,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  python -m config_editor --corpus-type my_profile\n"
             "\n"
             "--corpus-type 接受 config_files 下的配置目录名，旧别名（如 方位词、"
-            "趋向动词、location、dir）仍可使用；省略时展示所有已发现的有效配置目录。\n"
+            "趋向动词、location、dir）仍可使用；省略时动态展示所有已发现的有效配置目录，"
+            "并可在左侧“配置文件”栏底部新建配置目录（指定语言、空白模板或复制已有配置）。\n"
+            "标注判定表 judge_table.csv 提供矩阵与源码视图；依赖/角色词汇页只读展示说明文档。\n"
             "编辑器只监听本机回环地址；没有图形浏览器时请改用 --no-browser 自行访问。\n"
         ),
     )
@@ -116,7 +118,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"启动配置编辑器失败：{exc}", file=sys.stderr)
             return 2
     else:
-        corpus_types = list(discover_profiles(root))
+        # None 表示未筛选：界面每次加载/刷新动态发现配置目录（含运行期间新建的）。
+        corpus_types = None
     if not args.no_browser and not _browser_available():
         print(
             "没有可用的图形浏览器：配置编辑器只支持桌面环境。\n"

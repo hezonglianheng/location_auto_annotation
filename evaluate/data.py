@@ -254,16 +254,31 @@ def extract_reference(record: dict) -> ReferenceResult:
     return ReferenceResult(None, reason=SKIP_UNSUPPORTED)
 
 
+def _first_text(*values) -> str | None:
+    for value in values:
+        if isinstance(value, str):
+            return value
+    return None
+
+
 def _sentences(record: dict) -> tuple[str | None, str | None]:
+    """优先原文：顶层 raw_sentence / replacement_raw_sentence，再 pair 侧原文/旧切片，最后 sentence_a/b。"""
     pair = _as_dict(record.get("pair")) or {}
     side_a = _as_dict(pair.get("a")) or {}
     side_b = _as_dict(pair.get("b")) or {}
-    sentence_a = side_a.get("sentence")
-    sentence_b = side_b.get("sentence")
-    if sentence_a is None:
-        sentence_a = record.get("sentence_a")
-    if sentence_b is None:
-        sentence_b = record.get("sentence_b")
+    sentence_a = _first_text(
+        record.get("raw_sentence"),
+        side_a.get("raw_sentence"),
+        side_a.get("sentence"),
+        record.get("sentence_a"),
+    )
+    sentence_b = _first_text(
+        record.get("replacement_raw_sentence"),
+        side_b.get("replacement_raw_sentence"),
+        side_b.get("raw_sentence"),
+        side_b.get("sentence"),
+        record.get("sentence_b"),
+    )
     return sentence_a, sentence_b
 
 
@@ -301,8 +316,8 @@ def build_sample(raw: RawRecord) -> tuple[EvalSample | None, str | None]:
             input_line_no=raw.input_line_no,
             record_id=record_id,
             line_no=_int_or_none(record.get("line_no")),
-            sentence_a=sentence_a.strip(),
-            sentence_b=sentence_b.strip(),
+            sentence_a=sentence_a,
+            sentence_b=sentence_b,
             focus_word=record.get("focus_word"),
             focus_word_b=record.get("focus_word_b"),
             reference_label=reference.label,

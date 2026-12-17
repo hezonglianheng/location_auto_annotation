@@ -24,15 +24,23 @@ import argparse
 import hashlib
 import json
 import math
+import sys
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-import config
-import file_paths
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.settings import config
+from utils.pipeline import file_paths
 from annotate.material_paths import annotation_material_paths
-from corpus_metadata import normalize_corpus_type
+from utils.corpus.corpus_metadata import (
+    ProfileError,
+    normalize_corpus_type,
+    resolve_profile,
+)
 from evaluate import data, metrics
 from evaluate.inference import (
     actual_mode,
@@ -405,7 +413,7 @@ def _classify(rows: list[DetailRow], digest: str, details: Path) -> list[data.Ev
             row.state = _STATE_SKIPPED
             row.reason = "invalid_reference"
             continue
-        sentence_a, sentence_b = record.get("sentence_a"), record.get("sentence_b")
+        sentence_a, sentence_b = data._sentences(record)
         if (not isinstance(sentence_a, str) or not sentence_a.strip()
                 or not isinstance(sentence_b, str) or not sentence_b.strip()):
             row.state = _STATE_SKIPPED
@@ -424,8 +432,8 @@ def _classify(rows: list[DetailRow], digest: str, details: Path) -> list[data.Ev
             input_line_no=input_line_no if isinstance(input_line_no, int) else row.line_no,
             record_id=str(raw_id) if raw_id is not None else None,
             line_no=line_no if isinstance(line_no, int) else None,
-            sentence_a=sentence_a.strip(),
-            sentence_b=sentence_b.strip(),
+            sentence_a=sentence_a,
+            sentence_b=sentence_b,
             focus_word=record.get("focus_word"),
             focus_word_b=record.get("focus_word_b"),
             reference_label=row.reference,
@@ -652,6 +660,12 @@ def run(args: argparse.Namespace) -> int:
         if not rows:
             raise ValueError(f"明细里没有任何非空记录：{details}")
         route = _resolve_route(rows)
+        try:
+            resolve_profile(config._PROJECT_ROOT, route.corpus_type)
+        except ProfileError as exc:
+            raise ValueError(
+                f"补跑所需的配置目录 {route.corpus_type!r} 不可用：{exc}"
+            ) from exc
         model = _resolve_model(args.model, details)
         digest = details_info["sha256"]
         samples = _classify(rows, digest, details)

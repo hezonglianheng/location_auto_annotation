@@ -28,15 +28,16 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-import config
-from extract import screening_metrics
-from file_paths import atomic_write_text
+from utils.settings import config
+from extract.llm_screen import screening_metrics
+from utils.pipeline.file_paths import atomic_write_text
 
 DEFAULT_LOG_DIR = Path(config._PROJECT_ROOT) / "log"
 """默认日志目录：项目根下的 log/，不依赖运行时 cwd。"""
@@ -148,6 +149,105 @@ def _iso(timestamp: float | None) -> str:
     return datetime.fromtimestamp(float(timestamp)).isoformat(timespec="seconds")
 
 
+_V3_STATS_KEYS = (
+    "input_blocks",
+    "sentences",
+    "written_sentences",
+    "selected_anchors",
+    "manifest_paths",
+)
+
+
+def _is_v3_stats(stats: dict[str, Any]) -> bool:
+    """区分新 v3 runner stats 与旧 LTP 漏斗 stats。"""
+    return any(key in stats for key in _V3_STATS_KEYS)
+
+
+def _v3_int(stats: dict[str, Any], key: str) -> int:
+    try:
+        return int(stats.get(key, 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _v3_family_candidate_counts(stats: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """读取已发布 manifest 中的 candidate_counts；失败只警告，不重扫语料。"""
+    entries: list[tuple[str, dict[str, Any]]] = []
+    manifest_paths = stats.get("manifest_paths")
+    if isinstance(manifest_paths, (list, tuple)):
+        for raw_path in manifest_paths:
+            try:
+                payload = json.loads(Path(raw_path).read_text(encoding="utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("manifest 不是 JSON 对象")
+                counts = payload.get("candidate_counts")
+                if not isinstance(counts, dict):
+                    raise ValueError("manifest 缺少 candidate_counts")
+                family = payload.get("family") or Path(raw_path).stem
+                entries.append((str(family), counts))
+            except Exception as exc:  # noqa: BLE001 —— 日志附属产物，读取失败只警告
+                _best_effort_print(
+                    f"[筛选日志] 读取 manifest 失败 {raw_path}：{exc!r}",
+                    file=sys.stderr,
+                )
+    if not entries:
+        raw_counts = stats.get("candidate_counts")
+        if isinstance(raw_counts, dict):
+            if any(key in raw_counts for key in ("total", "sentences", "by_screening_status")):
+                entries.append(("all", raw_counts))
+            else:
+                for family, counts in raw_counts.items():
+                    if isinstance(counts, dict):
+                        entries.append((str(family), counts))
+    return entries
+
+
+def _render_v3_lines(stats: dict[str, Any]) -> list[str]:
+    lines = [
+        "口径: v3 候选记录链路；输入块、最终句子、锚点、写出记录与候选筛选状态分开统计；"
+        "所有筛选结果都落盘，只有候选 screening.status 为 pass/no_llm 才进入判定工作流。",
+        "",
+        "v3 提取统计:",
+        f"  input_blocks: {_v3_int(stats, 'input_blocks')}（输入块）",
+        f"  oversized_blocks: {_v3_int(stats, 'oversized_blocks')}（超长拒绝块）",
+        f"  sentences: {_v3_int(stats, 'sentences')}（最终句子，已过句长/字符过滤与去重）",
+        f"  filtered_sentences: {_v3_int(stats, 'filtered_sentences')}（句长/字符过滤拒绝）",
+        f"  duplicate_sentences: {_v3_int(stats, 'duplicate_sentences')}（去重窗口内重复句）",
+        f"  anchors: {_v3_int(stats, 'anchors')}（发现锚点）",
+        f"  rules_attempted: {_v3_int(stats, 'rules_attempted')}（规则/变体尝试）",
+        f"  candidates_checked: {_v3_int(stats, 'candidates_checked')}（结构候选检查）",
+        f"  selected_anchors: {_v3_int(stats, 'selected_anchors')}（选中锚点）",
+        f"  rejected_anchors: {_v3_int(stats, 'rejected_anchors')}（拒绝锚点）",
+        f"  error_units: {_v3_int(stats, 'error_units')}（错误单元）",
+        f"  zero_anchor_sentences: {_v3_int(stats, 'zero_anchor_sentences')}"
+        "（零锚点句族次（同一句多族时各计一次））",
+        f"  program_selected: {_v3_int(stats, 'program_selected')}（程序初筛命中句族次）",
+        f"  written_sentences: {_v3_int(stats, 'written_sentences')}（写出语料记录数）",
+        "",
+        "分规则族候选统计（来自已发布 manifest 的 candidate_counts）:",
+    ]
+    entries = _v3_family_candidate_counts(stats)
+    if entries:
+        for family, counts in entries:
+            lines.append(f"  {family}:")
+            lines.append(f"    sentences: {_v3_int(counts, 'sentences')}")
+            lines.append(f"    total: {_v3_int(counts, 'total')}")
+            status_counts = counts.get("by_screening_status") or {}
+            if isinstance(status_counts, dict) and status_counts:
+                lines.append("    by_screening_status:")
+                for status, count in sorted(status_counts.items()):
+                    try:
+                        value = int(count)
+                    except (TypeError, ValueError):
+                        value = 0
+                    lines.append(f"      {status}: {value}")
+            else:
+                lines.append("    （无候选）")
+    else:
+        lines.append("  （无 manifest 候选统计）")
+    return lines
+
+
 def render_log(
     stats: dict[str, Any],
     *,
@@ -160,17 +260,13 @@ def render_log(
     finished_at: float | None = None,
 ) -> str:
     """把统计渲染成便于人工阅读、也便于 grep 的文本。"""
-    stats = ensure_stats(stats)
-    read = int(stats.get("read_sentences", 0))
-    duplicates = int(stats.get("duplicate_sentences", 0))
-    candidates = int(stats.get("vocab_candidates", 0))
-    program = int(stats.get("program_selected", 0))
-    written = int(stats.get("corpus_written", 0))
-    kept = int(stats.get("llm_kept", 0))
-    excluded = int(stats.get("llm_excluded", 0))
-    errors = int(stats.get("llm_error", 0))
-    limited = int(stats.get("llm_limit", 0))
-    no_llm = int(stats.get("no_llm", 0))
+    if not isinstance(stats, dict):
+        stats = {}
+    is_v3 = _is_v3_stats(stats)
+    if not is_v3:
+        # 旧格式只在副本上补齐缺省字段，避免日志渲染污染调用方传入的 stats；
+        # v3 完全不做 ensure_stats，保持 runner 返回 stats 原样不变。
+        stats = ensure_stats(dict(stats))
 
     lines = [
         "# 语料筛选日志",
@@ -180,41 +276,58 @@ def render_log(
         f"筛选配置: {', '.join(str(item) for item in filter_configs) or '（无）'}",
         f"输出文件: {', '.join(str(item) for item in output_paths) or '（无）'}",
         f"初筛词表词数: {int(vocab_count)}",
-        "口径: 读入=切句及空串/长度/缺文过滤后、词表初筛前；"
-        "重复=词表初筛后按原句精确匹配、仅保留去重窗口内首次出现；"
-        "程序筛选=规则命中并过方位词/趋向动词语义闸门后、送 LLM 前（按句去重）；"
-        "所有筛选结果都落盘，false/error/limit 只标注、不进入判定工作流。",
-        "",
-        f"总共读入的句子数量: {read}",
-        f"初步程序筛选筛出的句子数量: {program}",
-        f"写出的语料条数（全部标注）: {written}",
-        f"可用于判定工作流的句子数量（true/no_llm）: {kept}",
-        f"被 LLM 判为不可提取的句子数量（已落盘）: {excluded}",
-        f"LLM 输出错误的句子数量（已落盘）: {errors}",
-        f"超出 LLM 发送上限的句子数量（已落盘）: {limited}",
-        f"未使用 LLM 筛选的句子数量（已落盘）: {no_llm}",
-        "",
-        "详细:",
-        f"  词表初筛排除的句子数量: {max(0, read - candidates - duplicates)}",
-        f"  去重窗口内排除的重复句数量: {duplicates}",
-        f"  词表初筛后进入规则筛选的句子数量: {candidates}",
-        f"  规则/语义闸门排除的句子数量: {max(0, candidates - program)}",
-        "分规则族（同一句命中多族时各计一次）:",
     ]
-    families = stats.get("families") or {}
-    if families:
-        for family, counts in families.items():
-            lines.append(
-                f"  {family}: 初步程序筛选={int(counts.get('program_selected', 0))}, "
-                f"落盘={int(counts.get('written', 0))}, "
-                f"可判定={int(counts.get('llm_kept', 0))}, "
-                f"LLM 判假={int(counts.get('llm_excluded', 0))}, "
-                f"LLM 错误={int(counts.get('llm_error', 0))}, "
-                f"超限={int(counts.get('llm_limit', 0))}, "
-                f"未用 LLM={int(counts.get('no_llm', 0))}"
-            )
+    if is_v3:
+        lines.extend(_render_v3_lines(stats))
     else:
-        lines.append("  （无）")
+        read = int(stats.get("read_sentences", 0))
+        duplicates = int(stats.get("duplicate_sentences", 0))
+        candidates = int(stats.get("vocab_candidates", 0))
+        program = int(stats.get("program_selected", 0))
+        written = int(stats.get("corpus_written", 0))
+        kept = int(stats.get("llm_kept", 0))
+        excluded = int(stats.get("llm_excluded", 0))
+        errors = int(stats.get("llm_error", 0))
+        limited = int(stats.get("llm_limit", 0))
+        no_llm = int(stats.get("no_llm", 0))
+        lines.extend(
+            [
+                "口径: 读入=切句及空串/长度/缺文过滤后、词表初筛前；"
+                "重复=词表初筛后按原句精确匹配、仅保留去重窗口内首次出现；"
+                "程序筛选=规则命中并过方位词/趋向动词语义闸门后、送 LLM 前（按句去重）；"
+                "所有筛选结果都落盘，false/error/limit 只标注、不进入判定工作流。",
+                "",
+                f"总共读入的句子数量: {read}",
+                f"初步程序筛选筛出的句子数量: {program}",
+                f"写出的语料条数（全部标注）: {written}",
+                f"可用于判定工作流的句子数量（true/no_llm）: {kept}",
+                f"被 LLM 判为不可提取的句子数量（已落盘）: {excluded}",
+                f"LLM 输出错误的句子数量（已落盘）: {errors}",
+                f"超出 LLM 发送上限的句子数量（已落盘）: {limited}",
+                f"未使用 LLM 筛选的句子数量（已落盘）: {no_llm}",
+                "",
+                "详细:",
+                f"  词表初筛排除的句子数量: {max(0, read - candidates - duplicates)}",
+                f"  去重窗口内排除的重复句数量: {duplicates}",
+                f"  词表初筛后进入规则筛选的句子数量: {candidates}",
+                f"  规则/语义闸门排除的句子数量: {max(0, candidates - program)}",
+                "分规则族（同一句命中多族时各计一次）:",
+            ]
+        )
+        families = stats.get("families") or {}
+        if families:
+            for family, counts in families.items():
+                lines.append(
+                    f"  {family}: 初步程序筛选={int(counts.get('program_selected', 0))}, "
+                    f"落盘={int(counts.get('written', 0))}, "
+                    f"可判定={int(counts.get('llm_kept', 0))}, "
+                    f"LLM 判假={int(counts.get('llm_excluded', 0))}, "
+                    f"LLM 错误={int(counts.get('llm_error', 0))}, "
+                    f"超限={int(counts.get('llm_limit', 0))}, "
+                    f"未用 LLM={int(counts.get('no_llm', 0))}"
+                )
+        else:
+            lines.append("  （无）")
 
     if screening_stats:
         lines.append("")

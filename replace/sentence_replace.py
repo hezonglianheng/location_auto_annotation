@@ -4,6 +4,12 @@
 命令行参数、帮助文案与抽样说明见 replace.cli；本模块不再重复维护一份。
 """
 
+import sys
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 if __name__ == "__main__":
     # 直接运行实现模块时也先走轻量 CLI，--help 不会触发下面的模型依赖导入。
     from replace import cli
@@ -13,18 +19,24 @@ import copy
 import json
 import time
 from collections import Counter
-from pathlib import Path
 
-import config
+from utils.settings import config
 from replace import corpus_pairs as cp
 from replace import limit_sampler
 from replace import replacement_log
 from replace.cli import parse_args
-from filter_funcs import VERDICT_FOCUS_ORDER_KEY
-from spatial_records import normalize_pair_screening
-import file_paths
-from extract import local_model_service
-from extract import sentence_screening as ss
+from utils.corpus.filter_funcs import VERDICT_FOCUS_ORDER_KEY
+from utils.corpus.spatial_records import normalize_pair_screening
+from utils.pipeline import file_paths
+from utils.corpus.corpus_metadata import (
+    PROFILE_METADATA_FILENAME,
+    ProfileError,
+    default_pairs_filename,
+    load_profile_metadata,
+    normalize_corpus_type,
+)
+from extract.llm_screen import local_model_service
+from extract.llm_screen import sentence_screening as ss
 from annotate import spatial_agents as sa
 from annotate import spatial_tools as st
 
@@ -73,11 +85,14 @@ class PairPreparer:
                  llm: bool = True, workers: int | None = None, batch_size: int | None = None):
         self.corpus_type = st.normalize_corpus_type(corpus_type)
         self.alter = sa.AlterAgent(corpus_type=self.corpus_type, rules=rules, llm=False)
-        path = st.FOCUS_VOCAB_SPECS[self.corpus_type][0]
-        self.screener = screener if screener is not None else ss.SentenceScreener(
-            family=Path(path).stem, config_path=str(path), kind=self.corpus_type,
-            model_key=model_key, llm=llm, workers=workers, batch_size=batch_size,
-        )
+        if screener is not None:
+            self.screener = screener
+        else:
+            path = st.focus_vocab_spec(self.corpus_type)[0]
+            self.screener = ss.SentenceScreener(
+                family=Path(path).stem, config_path=str(path), kind=self.corpus_type,
+                model_key=model_key, llm=llm, workers=workers, batch_size=batch_size,
+            )
         self.counts = Counter()
 
     def _item(self, sentence: str, focus: dict, row: dict) -> dict:
@@ -92,11 +107,11 @@ class PairPreparer:
     def prepare_rows(self, rows: list[dict]) -> list[dict]:
         originals, pending, slots = [], [], []
         for row in rows:
-            from spatial_records import consumer_view
+            from utils.corpus.spatial_records import consumer_view, is_v3_record
 
-            row = consumer_view(row)
+            raw_v3 = is_v3_record(row)
             kind_value = row.get("kind")
-            if row.get("schema_version") == "3.0" and kind_value:
+            if raw_v3 and kind_value:
                 try:
                     actual = st.normalize_corpus_type(kind_value)
                 except ValueError as exc:
@@ -113,19 +128,30 @@ class PairPreparer:
             source_line_no = st.record_line_no(row)
             if source_line_no is not None:
                 row = {**row, "source_line_no": source_line_no}
+            # 原始 v3 必须在 consumer_view 投影前取关注词：准入只看候选本身。
+            focuses = st.pick_focus_words(row)
+            row = consumer_view(row)
             tokens = row.get("sentence")
             if not isinstance(tokens, list) or not tokens or not all(isinstance(t, str) for t in tokens):
                 self.counts["bad_record"] += 1
                 continue
             raw = st.raw_sentence(row)
-            focuses = st.pick_focus_words(row)
             forced_focus_order = row.get(VERDICT_FOCUS_ORDER_KEY)
             if (
-                len(focuses) != 1
-                or isinstance(forced_focus_order, bool)
+                isinstance(forced_focus_order, bool)
                 or not isinstance(forced_focus_order, int)
                 or forced_focus_order < 1
             ):
+                forced_focus_order = None
+            elif forced_focus_order is not None and len(focuses) > 1:
+                matched_focuses = [
+                    focus
+                    for focus in focuses
+                    if focus.get("candidate_index") == forced_focus_order
+                ]
+                if matched_focuses:
+                    focuses = matched_focuses
+            if len(focuses) != 1:
                 forced_focus_order = None
             for focus_order, focus in enumerate(focuses, 1):
                 focus = copy.deepcopy(focus)
@@ -198,6 +224,7 @@ class PairPreparer:
                 }
                 pair = {
                     **copy.deepcopy(pair_row), "pair_schema_version": cp.PAIR_SCHEMA_VERSION,
+                    "kind": self.corpus_type,
                     "corpus_type": self.corpus_type, "focus_word": focus_a, "focus_word_b": focus_b,
                     "replacement_raw_sentence": replacement_raw,
                     "candidate": {**copy.deepcopy(candidate), "index": candidate["candidate_index"],
@@ -249,20 +276,53 @@ def _iter_source_rows(path: Path):
             row = json.loads(line)
             if "pair_schema_version" in row:
                 raise ValueError("输入已是句对，请勿再次替换；将它交给 python annotate 或其 --engine all-in-one 模式")
-            from spatial_records import consumer_view
+            yield line_no, row
 
-            yield line_no, consumer_view(row)
+
+def _material_inputs(args, corpus_type: str) -> tuple[Path, ...]:
+    """替换阶段实际读取的配置元数据、规则与筛选材料（输入保护用）。"""
+    project_root = Path(config._PROJECT_ROOT)
+    profile_dir = project_root / "config_files" / corpus_type
+    paths: list[Path] = [profile_dir / PROFILE_METADATA_FILENAME]
+    alter_rules = getattr(args, "alter_rules", None)
+    paths.append(Path(alter_rules) if alter_rules else profile_dir / "alter_rules.json5")
+    paths.append(profile_dir / "extractable.txt")
+    extract_dir = profile_dir / "extract"
+    if extract_dir.is_dir():
+        paths.extend(sorted(item for item in extract_dir.iterdir() if item.is_file()))
+    for name in ("dependency_rules.json5", "split_rules.json5", "role_lexeme.json5"):
+        candidate = extract_dir / name
+        if candidate not in paths:
+            paths.append(candidate)
+    # 筛选器实际解析的配置路径：只读当前配置目录自己的 dependency_rules.json5。
+    paths.append(st.focus_vocab_spec(corpus_type)[0])
+    try:
+        paths.append(ss.prompt_path(corpus_type))
+        paths.append(ss.extractable_path(corpus_type))
+    except Exception:  # noqa: BLE001 —— 筛选提示语路径解析失败不在这里报，交给实际筛选
+        pass
+    return tuple(dict.fromkeys(paths))
 
 
 def run(args):
     started_at = time.time()
+    raw_corpus_type = getattr(args, "corpus_type", None)
+    corpus_type = normalize_corpus_type(raw_corpus_type)
+    try:
+        # 原始输入保留别名冲突检查；缺失/冲突直接退出，不回退到其他配置。
+        load_profile_metadata(
+            Path(config._PROJECT_ROOT), raw_corpus_type if raw_corpus_type else corpus_type
+        )
+    except (ProfileError, ValueError) as exc:
+        raise SystemExit(f"错误：{exc}") from exc
     source = Path(args.corpus)
     reference = Path(args.reference_file) if args.reference_file else None
-    output = Path(args.out_file) if args.out_file else Path(config._PROJECT_ROOT) / "results" / cp.PAIR_CORPORA[args.corpus_type]
-    file_paths.validate_output_paths([source, *([reference] if reference is not None else [])], [output])
+    output = Path(args.out_file) if args.out_file else Path(config._PROJECT_ROOT) / "results" / default_pairs_filename(corpus_type)
+    inputs = [source, *([reference] if reference is not None else []), *_material_inputs(args, corpus_type)]
+    file_paths.validate_output_paths(inputs, [output])
     if output.exists() and not args.overwrite:
         raise FileExistsError(f"输出文件 {output} 已存在；请换路径或显式加 --overwrite")
-    preparer = PairPreparer(corpus_type=args.corpus_type,
+    preparer = PairPreparer(corpus_type=corpus_type,
                             rules=st.load_alter_rules(args.alter_rules) if args.alter_rules else None,
                             model_key=args.model, llm=not args.no_llm, workers=args.workers,
                             batch_size=args.batch_size)
@@ -273,7 +333,7 @@ def run(args):
             source,
             reference_file=args.reference_file,
             limit=args.limit,
-            corpus_type=args.corpus_type,
+            corpus_type=corpus_type,
             reference_level=getattr(args, "reference_level", "record"),
         )
     else:
@@ -282,9 +342,9 @@ def run(args):
             limit=args.limit,
             mode=args.limit_mode,
             seed=args.seed,
-            corpus_type=args.corpus_type,
+            corpus_type=corpus_type,
         ) if args.limit is not None else None
-    # 本地小模型（api_keys.json 里该模型带 local_service 块）在启动时拉起服务，
+    # 本地小模型（model_config/models.json 里该模型带 local_service 块）在启动时拉起服务，
     # 退出（含异常/Ctrl-C）时关闭；远程模型或 --no-llm 时是空上下文。
     with local_model_service.for_model(
         args.model, enabled=not args.no_llm and preparer.screener.enabled
@@ -379,7 +439,7 @@ def run(args):
     log_path = replacement_log.write_log(
         corpus=str(source),
         output=str(output),
-        corpus_type=args.corpus_type,
+        corpus_type=corpus_type,
         model_key=args.model,
         counts=dict(preparer.counts),
         screening_stats=screening_stats,

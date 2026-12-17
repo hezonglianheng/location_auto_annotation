@@ -21,7 +21,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+
+from nicegui import ui
 
 from config_editor.ui.forms_common import (
     BACKEND_NAMES,
@@ -75,8 +78,22 @@ ATTR_OPTIONS: dict[str, tuple[str, ...]] = {
 """各属性键的候选标签。"""
 
 
-def render_dependency(container: Any, data: dict, on_change: Callable[[], None]) -> None:
+def render_dependency(
+    container: Any,
+    data: dict,
+    on_change: Callable[[], None],
+    *,
+    project_root: str | Path | None = None,
+) -> None:
     """在 ``container`` 内渲染依存规则表单；``data`` 原地修改并回调 ``on_change``。"""
+    del project_root  # 保留参数兼容旧调用；说明文档入口已移至顶部“说明文档”按钮。
+    state = getattr(container, "_config_editor_dependency_state", None)
+    if not isinstance(state, dict):
+        state = {}
+        try:
+            setattr(container, "_config_editor_dependency_state", state)
+        except Exception:  # noqa: BLE001
+            pass
     root = form_root(container, "dependency")
     if not isinstance(data, dict):
         with root:
@@ -86,9 +103,56 @@ def render_dependency(container: Any, data: dict, on_change: Callable[[], None])
     def rebuild() -> None:
         root.clear()
         with root:
-            _render_body(root, data, on_change, rebuild)
+            _render_body(root, data, on_change, rebuild, state)
 
     rebuild()
+
+
+def _item_identity(item: Any, index: int) -> tuple[Any, ...]:
+    """折叠状态的条目标识：优先稳定 id，缺失/非法时退回下标。"""
+    if isinstance(item, dict):
+        raw_id = item.get("id")
+        if isinstance(raw_id, str) and raw_id:
+            return ("id", raw_id)
+    return ("index", index)
+
+
+def _rule_state_key(scope: str, rule: Any, index: int) -> tuple[Any, ...]:
+    return ("rule", scope, _item_identity(rule, index))
+
+
+def _variant_state_key(
+    scope: str,
+    rule_identity: tuple[Any, ...],
+    variant: Any,
+    index: int,
+) -> tuple[Any, ...]:
+    return ("variant", scope, rule_identity, _item_identity(variant, index))
+
+
+def _collapsible(
+    box: Any,
+    title: str,
+    state: dict[Any, bool] | None,
+    key: tuple[Any, ...] | None,
+    css_class: str,
+) -> Any:
+    """创建一个可折叠条目；缺省展开，并独立记录自己的展开状态。"""
+    expanded = True
+    if state is not None and key is not None and key in state:
+        expanded = bool(state[key])
+
+    def remember(event: Any) -> None:
+        if state is not None and key is not None:
+            state[key] = bool(event.value)
+
+    with box:
+        panel = ui.expansion(
+            title,
+            value=expanded,
+            on_value_change=remember,
+        ).classes(f"w-full {css_class}")
+    return panel
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +165,7 @@ def _render_body(
     data: dict,
     on_change: Callable[[], None],
     rebuild: Callable[[], None],
+    state: dict[Any, bool] | None = None,
 ) -> None:
     """渲染整张表单。"""
     notice(
@@ -117,7 +182,7 @@ def _render_body(
             "warn",
         )
     _render_anchors(root, data, on_change)
-    _render_backends(root, data, on_change, rebuild)
+    _render_backends(root, data, on_change, rebuild, state)
 
 
 def _render_anchors(root: Any, data: dict, on_change: Callable[[], None]) -> None:
@@ -152,7 +217,7 @@ def _render_anchors(root: Any, data: dict, on_change: Callable[[], None]) -> Non
         as_str_list(source.get("upos")),
         UPOS_TAGS,
         lambda values: write("upos", values),
-        hint="锚点词表自动读取规则文件同目录下唯一的 *_vocab.json5。",
+        hint="锚点词表自动读取规则文件同目录下唯一的 vocab.json5（旧 *_vocab.json5 兼容）。",
     )
     tags_select(
         box,
@@ -168,6 +233,7 @@ def _render_backends(
     data: dict,
     on_change: Callable[[], None],
     rebuild: Callable[[], None],
+    state: dict[Any, bool] | None = None,
 ) -> None:
     """渲染 ``backends`` 下的每个后端区块与「添加后端」按钮。"""
     backends = data.get("backends")
@@ -185,7 +251,7 @@ def _render_backends(
         if not backends:
             notice(panel, "backends 至少需要配置一个后端。", "error")
         for name in list(backends.keys()):
-            _render_backend(panel, backends, name, on_change, rebuild)
+            _render_backend(panel, backends, name, on_change, rebuild, state)
         unknown = [name for name in backends if name not in BACKEND_NAMES]
         if unknown:
             notice(
@@ -212,6 +278,7 @@ def _render_backend(
     name: str,
     on_change: Callable[[], None],
     rebuild: Callable[[], None],
+    state: dict[Any, bool] | None = None,
 ) -> None:
     """渲染一个后端区块。"""
     backend = backends.get(name)
@@ -241,11 +308,11 @@ def _render_backend(
     if not rules:
         notice(box, f"backends.{name}.rules 不能为空；请添加规则。", "error")
     for index in range(len(rules)):
-        _render_rule(box, rules, index, on_change, rebuild)
+        _render_rule(box, rules, index, on_change, rebuild, state=state, scope=name)
     small_button(
         box,
         "添加规则",
-        lambda: _add_rule(backend, on_change, rebuild),
+        lambda: _add_rule(backend, on_change, rebuild, state=state, scope=name),
         icon="add",
     )
 
@@ -256,38 +323,64 @@ def _render_rule(
     index: int,
     on_change: Callable[[], None],
     rebuild: Callable[[], None],
+    *,
+    state: dict[Any, bool] | None = None,
+    scope: str = "",
 ) -> None:
-    """渲染一条规则及其变体。"""
+    """渲染一条规则及其变体（规则本身可独立折叠）。"""
     rule = rules[index]
     if not isinstance(rule, dict):
         _render_broken_item(box, rules, index, "规则", on_change, rebuild)
         return
 
-    rule_box = card(box)
-    head = row_box(rule_box)
-    title_label(head, f"规则 #{index + 1}")
-    text_input(
-        head,
-        "id（同一后端内唯一）",
-        rule.get("id"),
-        lambda value: _write_id(rule, value, on_change),
-    )
-    _render_item_actions(head, rules, index, on_change, rebuild)
+    rule_identity = _item_identity(rule, index)
+    rule_key = _rule_state_key(scope, rule, index)
+    raw_id = rule.get("id")
+    title = f"规则 #{index + 1}"
+    if isinstance(raw_id, str) and raw_id:
+        title += f" · {raw_id}"
+    rule_box = _collapsible(box, title, state, rule_key, "ce-rule-expansion")
+    with rule_box:
+        head = row_box(rule_box)
+        title_label(head, f"规则 #{index + 1}")
+        text_input(
+            head,
+            "id（同一后端内唯一）",
+            rule.get("id"),
+            lambda value: _write_id(rule, value, on_change),
+        )
+        _render_item_actions(head, rules, index, on_change, rebuild)
 
-    variants, error = read_rows(rule, "variants")
-    if error:
-        notice(rule_box, error, "error")
-        return
-    if not variants:
-        notice(rule_box, "规则至少需要一个 variant；请添加变体。", "error")
-    for variant_index in range(len(variants)):
-        _render_variant(rule_box, variants, variant_index, on_change, rebuild)
-    small_button(
-        rule_box,
-        "添加变体",
-        lambda: _add_variant(rule, on_change, rebuild),
-        icon="add",
-    )
+        variants, error = read_rows(rule, "variants")
+        if error:
+            notice(rule_box, error, "error")
+            return
+        if not variants:
+            notice(rule_box, "规则至少需要一个 variant；请添加变体。", "error")
+        for variant_index in range(len(variants)):
+            _render_variant(
+                rule_box,
+                variants,
+                variant_index,
+                on_change,
+                rebuild,
+                state=state,
+                scope=scope,
+                rule_identity=rule_identity,
+            )
+        small_button(
+            rule_box,
+            "添加变体",
+            lambda: _add_variant(
+                rule,
+                on_change,
+                rebuild,
+                state=state,
+                scope=scope,
+                rule_identity=rule_identity,
+            ),
+            icon="add",
+        )
 
 
 def _render_variant(
@@ -296,33 +389,43 @@ def _render_variant(
     index: int,
     on_change: Callable[[], None],
     rebuild: Callable[[], None],
+    *,
+    state: dict[Any, bool] | None = None,
+    scope: str = "",
+    rule_identity: tuple[Any, ...] = ("index", 0),
 ) -> None:
-    """渲染一个变体：pattern + roles + 自检提示。"""
+    """渲染一个变体：pattern + roles + 自检提示（变体独立折叠）。"""
     variant = variants[index]
     if not isinstance(variant, dict):
         _render_broken_item(box, variants, index, "变体", on_change, rebuild)
         return
 
-    variant_box = card(box)
-    head = row_box(variant_box)
-    title_label(head, f"变体 #{index + 1}")
-    text_input(
-        head,
-        "id（同一规则内唯一）",
-        variant.get("id"),
-        lambda value: _write_id(variant, value, on_change),
-    )
-    _render_item_actions(head, variants, index, on_change, rebuild)
+    variant_key = _variant_state_key(scope, rule_identity, variant, index)
+    raw_id = variant.get("id")
+    title = f"变体 #{index + 1}"
+    if isinstance(raw_id, str) and raw_id:
+        title += f" · {raw_id}"
+    variant_box = _collapsible(box, title, state, variant_key, "ce-variant-expansion")
+    with variant_box:
+        head = row_box(variant_box)
+        title_label(head, f"变体 #{index + 1}")
+        text_input(
+            head,
+            "id（同一规则内唯一）",
+            variant.get("id"),
+            lambda value: _write_id(variant, value, on_change),
+        )
+        _render_item_actions(head, variants, index, on_change, rebuild)
 
-    _render_pattern(variant_box, variant, on_change, rebuild)
-    _render_roles(variant_box, variant, on_change, rebuild)
+        _render_pattern(variant_box, variant, on_change, rebuild)
+        _render_roles(variant_box, variant, on_change, rebuild)
 
-    problems = _variant_problems(variant)
-    if problems:
-        for text in problems:
-            notice(variant_box, text, "error")
-    else:
-        notice(variant_box, "结构自检通过；保存时仍会用加载器与 spaCy 编译再校验一次。", "ok")
+        problems = _variant_problems(variant)
+        if problems:
+            for text in problems:
+                notice(variant_box, text, "error")
+        else:
+            notice(variant_box, "结构自检通过；保存时仍会用加载器与 spaCy 编译再校验一次。", "ok")
 
 
 # ---------------------------------------------------------------------------
@@ -945,14 +1048,20 @@ def _add_rule(
     backend: dict,
     on_change: Callable[[], None],
     rebuild: Callable[[], None],
+    *,
+    state: dict[Any, bool] | None = None,
+    scope: str = "",
 ) -> None:
-    """在某个后端末尾追加一条规则。"""
+    """在某个后端末尾追加一条规则（新增项默认展开）。"""
     rules = writable_rows(backend, "rules")
     if rules is None:
         notify("rules 不是数组，无法添加规则。", "negative")
         return
     existing = [item.get("id") for item in rules if isinstance(item, dict)]
-    rules.append(_new_rule([str(value) for value in existing if isinstance(value, str)]))
+    new_rule = _new_rule([str(value) for value in existing if isinstance(value, str)])
+    rules.append(new_rule)
+    if state is not None:
+        state[_rule_state_key(scope, new_rule, len(rules) - 1)] = True
     rebuild()
     on_change()
 
@@ -961,16 +1070,25 @@ def _add_variant(
     rule: dict,
     on_change: Callable[[], None],
     rebuild: Callable[[], None],
+    *,
+    state: dict[Any, bool] | None = None,
+    scope: str = "",
+    rule_identity: tuple[Any, ...] = ("index", 0),
 ) -> None:
-    """在一条规则末尾追加一个变体。"""
+    """在一条规则末尾追加一个变体（新增项默认展开）。"""
     variants = writable_rows(rule, "variants")
     if variants is None:
         notify("variants 不是数组，无法添加变体。", "negative")
         return
     existing = [item.get("id") for item in variants if isinstance(item, dict)]
-    variants.append(
-        _new_variant([str(value) for value in existing if isinstance(value, str)])
+    new_variant = _new_variant(
+        [str(value) for value in existing if isinstance(value, str)]
     )
+    variants.append(new_variant)
+    if state is not None:
+        state[
+            _variant_state_key(scope, rule_identity, new_variant, len(variants) - 1)
+        ] = True
     rebuild()
     on_change()
 

@@ -7,14 +7,15 @@
 1. 配置读取：config_files/ 下的四张表——改写规则（alter_rules.json5）、语义特征类别
    （feature_classes.json5）、schema 表（schema_table.json5）、判定表（judge_table.csv，
    唯一一张 CSV：首行首列是 schema 名、格子是结论符号，格式见 load_judge_table）。
-   四张表**按语料类型分两组**（见 CORPUS_TYPE_DIRS）：方位词在 config_files/localization/、
-   趋向动词在 config_files/direction/，两组里文件名相同，路径一律由 config_path 解析。
+   四张表**按语料类型两组、按使用方分属**（见 CORPUS_TYPE_DIRS）：改写规则在
+   config_files/<类型>/annotate/，跨模块的 alter_rules.json5 在 config_files/<类型>/ 根部；
+   两组里文件名相同，路径一律由 config_path 解析。
    跑哪种类型由 spatial_runner.py 的 --corpus-type 指定（默认方位词），构造期注入 agent。
    哪一组文件缺了或内容为空都按空表跑，对应环节退化为 LLM 兜底或原样返回，并在结果记录的
    source 字段里如实标记来源；跑批入口启动时会逐张打印实际路径与内容摘要，绝不静默降级。
    这两组目录下还各有一份提取判据片段（extractable.txt，见 CONFIG_PROMPT_FILES），由
    system_prompt/extract/judgement_criteria.txt 的 {{extractable}} 注入；reality/semantic 诊断 agent 与语料筛选共用这一份。
-   正式三条标注链路不重筛或注入此片段。路径与读法见 config_prompt_path / utils.read_prompt_path。
+   正式三条标注链路不重筛或注入此片段。路径与读法见 config_prompt_path / prompt_reading.read_prompt_path。
 2. 纯规则工具：切片改写 alter_sentence（一个原句按命中的规则组产出多个待选句）、词组定位
    find_word_groups、schema 查表 lookup_schema（先按关注词收窄、再按语义特征匹配）、
    判定查表 lookup_judgement、结果落盘 write_jsonl、成对记录拍平 write_pairs_csv —— 不调 LLM，
@@ -42,8 +43,11 @@ b 侧会收窄回原词那一组，判定表就永远只在自己那一组里打
 """
 
 import csv
+import hashlib
 import json
+import sys
 import threading
+from collections import OrderedDict
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -52,55 +56,50 @@ from typing import Any, Iterable, Iterator
 import json5
 from langchain.tools import tool
 
-import config
-import filter_funcs
-from corpus_metadata import (
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.settings import config
+from utils.corpus import filter_funcs
+from utils.corpus.corpus_metadata import (
     CORPUS_TYPE_ALIASES,
     CORPUS_TYPE_DIRS,
     DEFAULT_CORPUS_TYPE,
+    default_corpus_filename,
     normalize_corpus_type,
 )
-from extract import sentence_screening
+from extract.llm_screen import sentence_screening
 from extract import word_sampler
-from extract.sentenceTable import SentenceTaskCache
+from extract.role_extract.sentenceTable import SentenceTaskCache
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = _PROJECT_ROOT / "config_files"
+
+
+def _config_dir() -> Path:
+    """当前项目根的 config_files（支持测试或嵌入时切换 config._PROJECT_ROOT）。"""
+    return Path(config._PROJECT_ROOT) / "config_files"
 """四张规则表的根目录；每类语料一张同名子目录（见 CORPUS_TYPE_DIRS）"""
 
-TABLE_FILES: dict[str, str] = {
-    # 逻辑表名 -> 文件名。各类型子目录里**同名**，于是「表」只有一处定义
-    "alter_rules": "alter_rules.json5",
-    "feature_classes": "feature_classes.json5",
-    "schema_table": "schema_table.json5",
-    "judge_table": "judge_table.csv",
+TABLE_FILES: dict[str, tuple[str, str]] = {
+    # 逻辑表名 -> (模块子目录, 文件名)。"" 表示放在语料类型目录根部（跨模块共用）。
+    # 替换规则同时被 replace 与 annotate 读取，因此上移为跨模块文件；
+    # 其余三张标注表只属 annotate。
+    "alter_rules": ("", "alter_rules.json5"),
+    "feature_classes": ("annotate", "feature_classes.json5"),
+    "schema_table": ("annotate", "schema_table.json5"),
+    "judge_table": ("annotate", "judge_table.csv"),
 }
-"""本流水线读的四张表；值同时是各子目录里的文件名（单一真源）"""
+"""本流水线读的四张表；值是「模块子目录 + 文件名」（单一真源）"""
 
 CORPUS_TYPE_CORPORA: dict[str, str] = {
-    # 类型 -> 该类型的默认语料文件名（results/ 下）；键与 word_sampler.CORPUS_SPECS 同名
-    "方位词": "location_corpus.jsonl",
-    "趋向动词": "direction_corpus.jsonl",
+    # 配置目录名 -> 该目录的默认语料文件名（results/ 下）；键是规范目录名。
+    "localization": default_corpus_filename("localization"),
+    "direction": default_corpus_filename("direction"),
 }
-"""每类语料的默认输入文件（spatial_runner 不给 --corpus 时用）"""
+"""内置配置目录的默认输入文件（spatial_runner 不给 --corpus 时用）"""
 
-FOCUS_VOCAB_SPECS: dict[str, tuple[str | Path, tuple[str, ...] | None]] = {
-    # 类别 -> (筛选配置, 只取哪些键的词表；None 表示取各顶层规则自己的词表)
-    # 与 word_sampler.CORPUS_SPECS 同一口径，别在这里另立一套词表（词表只有一处真源）
-    "方位词": (CONFIG_DIR / "localization" / "localization_expressions.json5", None),
-    "趋向动词": (CONFIG_DIR / "direction" / "direction_expressions.json5", ("direction_verb_",)),
-}
-"""关注词的两份词表：判一个词属方位词还是趋向动词，就按它落在哪张表里定
-
-刻意不用 config_files/localization/localization_vocab.json5：那是初筛用的超集（会做子串最小化，
-出来/上来/过去 会被吞成 出/上/过），且它在 sentenceFilters 自测里是回归基线，不是目标词表。
-"""
-
-# 三处都写着「有哪些语料类型」：CORPUS_TYPE_DIRS、CORPUS_TYPE_CORPORA、FOCUS_VOCAB_SPECS。
-# 对不上就是改漏了一处，在 import 时就报，别留给跑批跑到一半才暴露。
-assert set(CORPUS_TYPE_DIRS) == set(FOCUS_VOCAB_SPECS), (
-    "语料类型两处真源对不上：CORPUS_TYPE_DIRS 与 FOCUS_VOCAB_SPECS"
-)
+# 内置目录的两处真源必须一致；自定义配置目录不要求登记在这两张表里。
 assert set(CORPUS_TYPE_CORPORA) == set(CORPUS_TYPE_DIRS), (
     "语料类型两处真源对不上：CORPUS_TYPE_CORPORA 与 CORPUS_TYPE_DIRS"
 )
@@ -109,8 +108,19 @@ assert set(CORPUS_TYPE_CORPORA.values()) <= set(word_sampler.CORPUS_SPECS), (
 )
 
 
+def focus_vocab_spec(corpus_type: str | None = None) -> tuple[Path, tuple[str, ...] | None]:
+    """返回配置目录自己的筛选规则路径与兼容取词表前缀。
+
+    只解析该配置目录下的 ``extract/dependency_rules.json5``，绝不读取其他配置目录
+    或旧 ``*_expressions.json5``。
+    """
+    kind = normalize_corpus_type(corpus_type)
+    path = _config_dir() / kind / "extract" / "dependency_rules.json5"
+    return Path(path), None
+
+
 def config_path(table: str, corpus_type: str | None = None) -> Path:
-    """四张规则表的路径：config_files/<语料类型目录>/<文件名>
+    """四张规则表的路径：config_files/<语料类型目录>/<模块子目录>/<文件名>
 
     Args:
         table (str): TABLE_FILES 的键（alter_rules / feature_classes / schema_table / judge_table）
@@ -121,36 +131,38 @@ def config_path(table: str, corpus_type: str | None = None) -> Path:
     """
     if table not in TABLE_FILES:
         raise ValueError(f"没有名为 {table!r} 的表；可用：{'、'.join(TABLE_FILES)}")
-    return CONFIG_DIR / CORPUS_TYPE_DIRS[normalize_corpus_type(corpus_type)] / TABLE_FILES[table]
+    module_dir, filename = TABLE_FILES[table]
+    base = _config_dir() / normalize_corpus_type(corpus_type)
+    return base / module_dir / filename if module_dir else base / filename
 
 
 CONFIG_PROMPT_FILES: dict[str, str] = {
-    # 逻辑名 -> 文件名。与四张表一样按语料类型分两组（见 CORPUS_TYPE_DIRS）
+    # 逻辑名 -> 文件名。与提取判据同为跨模块文件，放在语料类型目录根部（见 CORPUS_TYPE_DIRS）
     "reality": "extractable.txt",
 }
-"""与四张表同放在 config_files/<语料类型>/ 下的**提示语**（目前只有 reality_agent 这一份）
+"""与提取判据同放在 config_files/<语料类型>/ 根部的**提示语**（目前只有 reality_agent 这一份）
 
 为什么不进 system_prompt/annotate/（其余标注提示语都在那儿）：判据随词类不同——方位词要挡的是
 「会上/意义上/三天内」这类引申与时间用法，趋向动词要挡的是「笑起来/看出来/走出困境」
 这类时体、结果与比喻用法，两类词的判据不是一回事。与四张表同一个目录、同一套按类型分组的
 口径，改一类的标准碰不到另一类。它同时是筛选模板 ``{{extractable}}`` 的注入源，
-文件名的含义就是「这个待提取的词能不能被提取」。读与报错见 utils.read_prompt_path。
+文件名的含义就是「这个待提取的词能不能被提取」。读与报错见 prompt_reading.read_prompt_path。
 """
 
 
 def config_prompt_path(name: str, corpus_type: str | None = None) -> Path:
-    """config_files/<语料类型目录>/ 下的提示语路径（口径与 config_path 一致：只拼路径、不查存在性）
+    """config_files/<语料类型目录>/ 根部的提示语路径（口径与 config_path 一致：只拼路径、不查存在性）
 
     Args:
         name (str): CONFIG_PROMPT_FILES 的键
         corpus_type (str | None): 语料类型（中文名或别名）；None/空 = DEFAULT_CORPUS_TYPE
 
     Returns:
-        Path: 文件不在时的报错由 utils.read_prompt_path 负责（它会列出同目录下现有哪些 .txt）
+        Path: 文件不在时的报错由 utils.prompt_reading.read_prompt_path 负责（它会列出同目录下现有哪些 .txt）
     """
     if name not in CONFIG_PROMPT_FILES:
         raise ValueError(f"没有名为 {name!r} 的配置目录提示语；可用：{'、'.join(CONFIG_PROMPT_FILES)}")
-    return CONFIG_DIR / CORPUS_TYPE_DIRS[normalize_corpus_type(corpus_type)] / CONFIG_PROMPT_FILES[name]
+    return _config_dir() / normalize_corpus_type(corpus_type) / CONFIG_PROMPT_FILES[name]
 
 
 ALTER_RULES_FILE = config_path("alter_rules")
@@ -171,22 +183,133 @@ JUDGE_TABLE_FILE = config_path("judge_table")
 规则见 load_judge_table。改成矩阵是为了能逐格声明「这一对手工裁定」还是「交 LLM」——
 旧版 JSON5 的 same: true/false 只有两档，想表达「交 LLM」只能不写，与「忘了写」分不开。
 """
-_caches: dict[str, SentenceTaskCache] = {}
+_caches: dict[tuple, SentenceTaskCache] = {}
 _caches_lock = threading.Lock()
+
+_CONFIG_METADATA_CACHE: OrderedDict[tuple[str, str, str], str] = OrderedDict()
+"""config.json5 解析结果缓存：(项目根, 规范目录名, 元数据内容 SHA-256) -> language_raw。
+
+键含内容摘要而不是 mtime/size：同尺寸且保留时间戳的写入也能看见。缓存有界，
+遗漏/异常路径按 (项目根, 规范目录名) 清理，避免留下陈旧结果。
+"""
+_CONFIG_METADATA_CACHE_MAX = 64
+_CONFIG_METADATA_LOCK = threading.RLock()
+"""只保护本缓存；解析期间持有，但不与 _caches_lock/_SYNTAX_LOCK 嵌套。"""
+
+
+def clear_config_identity_cache() -> None:
+    """显式清空配置身份用的元数据解析缓存（测试与对照实验用）。"""
+    with _CONFIG_METADATA_LOCK:
+        _CONFIG_METADATA_CACHE.clear()
+
+
+_clear_config_identity_cache = clear_config_identity_cache
+
+
+def _evict_profile_metadata_locked(project_root_key: str, kind: str) -> None:
+    """调用方须持有 _CONFIG_METADATA_LOCK。"""
+    stale = [
+        key
+        for key in _CONFIG_METADATA_CACHE
+        if key[0] == project_root_key and key[1] == kind
+    ]
+    for key in stale:
+        del _CONFIG_METADATA_CACHE[key]
+
+
+def _evict_profile_metadata(project_root: Path, kind: str) -> None:
+    with _CONFIG_METADATA_LOCK:
+        _evict_profile_metadata_locked(str(project_root), kind)
+
+
+def _profile_language(project_root: Path, kind: str, profile_dir: Path) -> str:
+    """读取配置语言；未变的 config.json5 只解析一次，行为与 load_profile_metadata 一致。
+
+    每次（包括命中缓存）都先走 corpus_metadata 的同一套路径合法性校验，拒绝符号
+    链接/Windows 目录联接/越界路径；读取一份原始字节快照后按它的 SHA-256 查缓存，
+    未命中时也用同一份快照解析校验，绝不重新读盘。异常不缓存并清掉该 (根, 类型)
+    的旧条目。
+    """
+    from utils.corpus.corpus_metadata import (
+        load_profile_metadata,
+        parse_profile_metadata_bytes,
+        resolve_profile_metadata_path,
+    )
+
+    root_key = str(project_root)
+    with _CONFIG_METADATA_LOCK:
+        try:
+            resolved_profile_dir, metadata_path = resolve_profile_metadata_path(
+                project_root, kind
+            )
+        except BaseException:
+            _evict_profile_metadata_locked(root_key, kind)
+            raise
+        try:
+            raw = metadata_path.read_bytes()
+        except OSError:
+            _evict_profile_metadata_locked(root_key, kind)
+            return load_profile_metadata(project_root, kind).language_raw
+        digest = hashlib.sha256(raw).hexdigest()
+        key = (root_key, kind, digest)
+        cached = _CONFIG_METADATA_CACHE.get(key)
+        if cached is not None:
+            _CONFIG_METADATA_CACHE.move_to_end(key)
+            return cached
+        try:
+            language = parse_profile_metadata_bytes(
+                raw,
+                metadata_path,
+                resolved_profile_dir.name,
+                resolved_profile_dir,
+            ).language_raw
+        except BaseException:
+            _evict_profile_metadata_locked(root_key, kind)
+            raise
+        _CONFIG_METADATA_CACHE[key] = language
+        _CONFIG_METADATA_CACHE.move_to_end(key)
+        while len(_CONFIG_METADATA_CACHE) > _CONFIG_METADATA_CACHE_MAX:
+            _CONFIG_METADATA_CACHE.popitem(last=False)
+        return language
+
+
+def _config_identity(corpus_type: str | None = None) -> tuple:
+    """句法缓存/证据表的配置身份：项目根 + 规范目录名 + 语言 + 切分表指纹。
+
+    同根同配置的别名与规范名共享同一身份；不同项目根、不同语言或切分规则变化
+    都会得到不同身份，避免复用过期的模型或分词结果。未变的 config.json5 复用
+    已解析语言，切分表每次按内容摘要核对（同尺寸/同 mtime 的改动也看得见）。
+    """
+    kind = normalize_corpus_type(corpus_type)
+    project_root = Path(config._PROJECT_ROOT).resolve()
+    profile_dir = project_root / "config_files" / kind
+    language = "missing"
+    if profile_dir.exists():
+        language = _profile_language(project_root, kind, profile_dir)
+    else:
+        _evict_profile_metadata(project_root, kind)
+    split_path = profile_dir / "extract" / config.TOKEN_SPLIT_CONFIG_FILENAME
+    try:
+        split_fp = hashlib.sha256(split_path.read_bytes()).hexdigest()
+    except OSError:
+        split_fp = "missing"
+    return (str(project_root), kind, language, split_fp)
 
 
 def _cache_for(corpus_type: str | None = None) -> SentenceTaskCache:
-    """按语料类型取句法缓存
+    """按配置身份取句法缓存
 
     每类语料读取自己目录下的 split_rules.json5；没有表时用空配置，不能复用另一类
-    已经切好的 token。类型规范化走 corpus_metadata，`loc`/`location` 与中文名命中同一份缓存。
+    已经切好的 token。类型规范化走 corpus_metadata，`loc`/`location` 与中文名共享，
+    不同项目根/语言/切分规则指纹各自隔离。
     """
     kind = normalize_corpus_type(corpus_type)
+    identity = _config_identity(kind)
     with _caches_lock:
-        cache = _caches.get(kind)
+        cache = _caches.get(identity)
         if cache is None:
             cache = SentenceTaskCache(max_size=config.CACHE_MAX_SIZE, corpus_type=kind)
-            _caches[kind] = cache
+            _caches[identity] = cache
         return cache
 
 
@@ -206,7 +329,7 @@ def __getattr__(name: str):
 
 
 def load_json5(path: str | Path) -> Any:
-    """读 json5 配置文件（与 sentenceFilters.py 用同一种格式，支持注释与尾逗号）"""
+    """读 json5 配置文件（支持注释与尾逗号）"""
     with open(path, "r", encoding="utf-8") as f:
         return json5.load(f)
 
@@ -574,9 +697,6 @@ def read_corpus(
             if not (judge_only or prepared_only) and line_no <= offset:
                 continue
             record = json.loads(line)
-            from spatial_records import consumer_view
-
-            record = consumer_view(record)
             if judge_only or prepared_only:
                 if prepared_only:
                     from replace import corpus_pairs
@@ -589,6 +709,11 @@ def read_corpus(
                     eligible = corpus_pairs.is_prepared_pair(record)
                 else:
                     eligible = sentence_screening.is_judgement_eligible(record)
+                    if eligible:
+                        from utils.corpus.spatial_records import is_v3_record, v3_focus_words
+
+                        if is_v3_record(record) and not v3_focus_words(record):
+                            eligible = False
                 if not eligible:
                     continue
                 eligible_seen += 1
@@ -607,16 +732,52 @@ SOURCE_DOCUMENT_KEYS = ("source_file", "source_document_id", "source_document")
 路径；同一篇文章被拆成多个输入文件时，靠它区分来源。"""
 
 
+def _record_source_blocks(record: dict) -> list[dict]:
+    """承载来源字段的块，优先级：落盘结果 source 块 -> 顶层（本批次）-> v3 上游 sources 块。"""
+    if not isinstance(record, dict):
+        return []
+    blocks: list[dict] = []
+    source = record.get("source")
+    if isinstance(source, dict):
+        blocks.append(source)
+    blocks.append(record)
+    sources = record.get("sources")
+    if isinstance(sources, dict) and sources is not record:
+        blocks.append(sources)
+    return blocks
+
+
+def source_value(record: dict, key: str):
+    """按来源块优先级取一个来源字段（原始 v3 的 sources / 顶层 / 结果 source 块）。"""
+    for block in _record_source_blocks(record):
+        value = block.get(key)
+        if isinstance(value, str):
+            if value.strip():
+                return value
+        elif value is not None:
+            return value
+    return None
+
+
+def sentence_span(record: dict) -> list[int] | None:
+    """记录的原文句子区间：兼容顶层与原始 v3 sources.sentence_span。"""
+    value = source_value(record, "sentence_span")
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return None
+
+
 def source_document_id(record: dict) -> str | None:
     """这条语料出自哪一篇原始文章（source_file 等字段的第一个非空值）
 
     稳定 ID 要有它：同一句文本可能来自多篇不同文章，**内容相同不等于来源相同**，
     去重（看内容哈希）与溯源（看来源）是两件事，不能并成一个字段。
     """
-    for key in SOURCE_DOCUMENT_KEYS:
-        value = (record or {}).get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
+    for block in _record_source_blocks(record):
+        for key in SOURCE_DOCUMENT_KEYS:
+            value = block.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
     return None
 
 
@@ -629,6 +790,11 @@ def prepare_corpus_record(record: dict, line_no: int, document_numbers: dict[str
     一律重算，否则两份语料拼在一起时会出现同一编号指两篇文档。
     """
     source_line_no = record.get("source_line_no")
+    if source_line_no is None and isinstance(record.get("sources"), dict):
+        from utils.corpus.spatial_records import is_v3_record
+
+        if is_v3_record(record):
+            source_line_no = record["sources"].get("source_line_no")
     if source_line_no is None:
         source_line_no = record.get("line_no")
     record["source_line_no"] = source_line_no
@@ -673,8 +839,7 @@ def record_document_no(record: dict) -> int | None:
     只接受正整数（排除 bool）、整值浮点数与纯数字字符串；取不到或不是正整数都返回
     None——0 与 "?" 不是「第几篇文档」，不能拼进 id。
     """
-    source = record.get("source") if isinstance(record, dict) else None
-    containers = [source, record] if isinstance(source, dict) else [record]
+    containers = _record_source_blocks(record) if isinstance(record, dict) else []
     for container in containers:
         if not isinstance(container, dict):
             continue
@@ -702,8 +867,7 @@ def record_line_no(record: dict) -> int | None:
     只接受整数（排除 bool）、整值浮点数与纯数字字符串；取不到或不是数字都返回 None，
     绝不把 "None" / "1.0" 这类字面量拼进 id。
     """
-    source = record.get("source") if isinstance(record, dict) else None
-    containers = [source, record] if isinstance(source, dict) else [record]
+    containers = _record_source_blocks(record) if isinstance(record, dict) else []
     for key in ("source_line_no", "input_line_no", "line_no"):
         for container in containers:
             if not isinstance(container, dict):
@@ -738,9 +902,14 @@ def sentence_id(record: dict) -> str | None:
     sentence = (record or {}).get("sentence")
     if not sentence:
         return None
-    line_no = (record or {}).get("source_line_no")
-    if line_no is None:
-        line_no = (record or {}).get("input_line_no")
+    from utils.corpus.spatial_records import is_v3_record
+
+    if is_v3_record(record):
+        line_no = record_line_no(record)
+    else:
+        line_no = (record or {}).get("source_line_no")
+        if line_no is None:
+            line_no = (record or {}).get("input_line_no")
     return "#".join(
         (
             source_document_id(record) or "unknown-doc",
@@ -816,6 +985,19 @@ def raw_sentence(record: dict) -> str | None:
     if isinstance(sentence, str) and sentence and isinstance(tokens, list):
         return sentence
     return None
+
+
+def record_tokens(record: dict) -> list[str]:
+    """记录的无空白 token 列表：原始 v3 取 tokens，旧记录/句对取 sentence 切片。"""
+    if not isinstance(record, dict):
+        return []
+    tokens = record.get("tokens")
+    if isinstance(tokens, list) and tokens and all(isinstance(item, str) for item in tokens):
+        return tokens
+    sentence = record.get("sentence")
+    if isinstance(sentence, list) and sentence and all(isinstance(item, str) for item in sentence):
+        return sentence
+    return []
 
 
 def pair_raw_sentence(record: dict, side: str) -> str | None:
@@ -1001,31 +1183,36 @@ def _method_family(method: str) -> str:
     （互补规则的目标词在子节点里，见 word_sampler 模块 docstring），locality_* 盯方位词。
     """
     if method.startswith("direction_verb") or method.endswith("_complement"):
-        return "趋向动词"
+        return "direction"
     if method.startswith("locality"):
-        return "方位词"
+        return "localization"
     return ""
 
 
-@lru_cache(maxsize=1)
-def _focus_vocab_cached() -> tuple[tuple[str, frozenset[str]], ...]:
-    """两份词表的缓存：返回元组，调用方拿不到可变对象、改不坏缓存
+@lru_cache(maxsize=16)
+def _focus_vocab_cached_for(path_str: str, mtime_ns: int) -> frozenset[str]:
+    """单配置目录词表缓存；按规则路径与 mtime 隔离，不跨目录联合读取。"""
+    del mtime_ns
+    words, _sources = word_sampler.derive_vocab(Path(path_str))
+    return frozenset(words)
 
-    derive_vocab 要解析筛选配置（实测 44ms/次），而 pick_focus_word 每条记录都要调，
-    每条都推一遍词表是纯浪费。
+
+def load_focus_vocab(corpus_type: str | None = None) -> dict[str, set[str]]:
+    """只返回指定配置目录自己的关注词词表（默认 DEFAULT_CORPUS_TYPE）。
+
+    词表来自该目录 ``extract/dependency_rules.json5`` 的 anchors（即
+    ``extract/vocab.json5``）；缺失时返回空字典，绝不回退/联合其他配置目录。
     """
-    return tuple(
-        (kind, frozenset(word_sampler.derive_vocab(path, prefixes)[0]))
-        for kind, (path, prefixes) in FOCUS_VOCAB_SPECS.items()
-    )
-
-
-def load_focus_vocab() -> dict[str, set[str]]:
-    """关注词的两份词表 {"方位词": {...}, "趋向动词": {...}}（浅拷贝，改不到缓存里那份）
-
-    跑批启动时打印一次，顺带把配置问题（筛选配置改名、取词表的前缀对不上）当场暴露出来。
-    """
-    return {kind: set(words) for kind, words in _focus_vocab_cached()}
+    kind = normalize_corpus_type(corpus_type)
+    path, _prefixes = focus_vocab_spec(kind)
+    if not path.is_file():
+        return {}
+    try:
+        stat = path.stat()
+        words = _focus_vocab_cached_for(str(path.resolve()), stat.st_mtime_ns)
+    except Exception:  # noqa: BLE001 —— 词表/规则不可读时由调用方按无词表处理
+        return {}
+    return {kind: set(words)}
 
 
 def _record_family(filter_methods: Iterable[str]) -> str:
@@ -1141,6 +1328,13 @@ def pick_focus_word(record: dict, vocab: dict[str, set[str]] | None = None) -> d
     return entries[0] if entries else None
 
 
+def v3_focus_words(record: dict) -> list[dict]:
+    """原始 v3 记录的关注词（转发到 utils.corpus.spatial_records 的同一实现）。"""
+    from utils.corpus.spatial_records import v3_focus_words as _v3_focus_words
+
+    return _v3_focus_words(record)
+
+
 def pick_focus_words(record: dict, vocab: dict[str, set[str]] | None = None) -> list[dict]:
     """这条语料里**全部**要参与改写的词，按"先改哪个"的优先序排列
 
@@ -1148,9 +1342,14 @@ def pick_focus_words(record: dict, vocab: dict[str, set[str]] | None = None) -> 
     （`grounding`，见 select_grounding）。挂在这里而不是各个 agent 里，是因为所有图
     （single / pair / alter_check / synonym）与 all_in_one 都从这一个函数取关注词；
     同一条消息的拼法因此只有一处，缓存键也自然把标注算进去。
-    """
-    from spatial_records import consumer_view
 
+    原始 v3 记录在 consumer_view 投影之前直接分流到 v3_focus_words：准入只看
+    eligible_candidates，不依赖旧词表、filter_methods 或匹配树启发式。
+    """
+    from utils.corpus.spatial_records import consumer_view, is_v3_record, v3_focus_words
+
+    if is_v3_record(record):
+        return v3_focus_words(record)
     record = consumer_view(record)
     return [_with_grounding(entry, record) for entry in _pick_focus_words(record, vocab)]
 
@@ -1194,8 +1393,16 @@ def _pick_focus_words(record: dict, vocab: dict[str, set[str]] | None = None) ->
         list[dict]: [{"index", "word", "kind", "source"}, ...]，按改写顺序；每个位置另挂
             ``grounding`` / ``screening``（有就挂）；记录没有可用的 match_tree 时返回空表（不猜）。
     """
-    vocab = load_focus_vocab() if vocab is None else vocab
     filter_methods = record.get("filter_methods") or []
+    if vocab is None:
+        raw_kind = record.get("kind") or record.get("corpus_type")
+        if not raw_kind:
+            raw_kind = _record_family(filter_methods) or DEFAULT_CORPUS_TYPE
+        try:
+            kind_hint = normalize_corpus_type(raw_kind)
+        except ValueError:
+            kind_hint = normalize_corpus_type(None)
+        vocab = load_focus_vocab(kind_hint)
     nodes = word_sampler.target_nodes(record, set().union(*vocab.values()) if vocab else set())
 
     sampled_words = _sampled_words(record)
@@ -1220,7 +1427,7 @@ def _pick_focus_words(record: dict, vocab: dict[str, set[str]] | None = None) ->
     if family and family in vocab:
         preferred = [node for node in rest if node["word"] in vocab[family]]
         rest = preferred or rest
-    if len(rest) > 1 and family == "趋向动词":
+    if len(rest) > 1 and family == "direction":
         # 方向补语跟在搭配动词之后：本族候选里把排在父节点之后的挪到前面（口径见 pre_head_indices）。
         # 只在本族生效——方位词的候选多是规则树的根，这条偏好对它们没有意义。
         # 稳定分区：段内仍按 index 升序，故首元素仍是"index 最小的补语位节点"。
@@ -1259,10 +1466,11 @@ def _sampled_words(record: dict) -> set[str] | None:
 GROUNDING_BLOCK_KEY = "localization_grounding"
 """旧名保留：方位词语料的前序空间角色整理块（见 localization_grounding.apply_grounding）"""
 
-GROUNDING_BLOCK_KEYS = ("direction_grounding", "localization_grounding")
-"""两类语料的前序三元组整理块；select_grounding 依次查找
+GROUNDING_BLOCK_KEYS = ("grounding", "direction_grounding", "localization_grounding")
+"""关注位置的前序三元组整理块；select_grounding 依次查找
 
-块内 candidates 的每一项形如
+新 v3 投影统一写通用 ``grounding`` 块，历史记录兼容 ``direction_grounding`` /
+``localization_grounding`` 两种旧块键。块内 candidates 的每一项形如
 ``{"index", "word", "keep", "reference": {"index","word","sdp"},
    "target": {"index","word","role"}, "verb": {"index","word"} | None, ...}``。
 它就是「目标物／参照物／动词」三元组的唯一来源；没有这个块时一律省略，不在下游推断。
@@ -1284,8 +1492,14 @@ def select_grounding(record: dict, index, word: str | None = None) -> dict | Non
         "verb_optional", "ambiguous"}``；target/reference/verb 保留原 dict（含下标、角色、sdp）。
         ``ambiguous`` 为 True 表示同一位置有多条标注，调用方应如实说明。
     """
-    from spatial_records import consumer_view
+    from utils.corpus.spatial_records import (
+        consumer_view,
+        is_v3_record,
+        v3_grounding_for,
+    )
 
+    if is_v3_record(record):
+        return v3_grounding_for(record, index, word)
     record = consumer_view(record)
     matched: list[dict] = []
     for block_key in GROUNDING_BLOCK_KEYS:
@@ -1305,16 +1519,18 @@ def select_grounding(record: dict, index, word: str | None = None) -> dict | Non
             matched.append(candidate)
     if not matched:
         return None
-    from spatial_records import normalize_grounding
+    from utils.corpus.spatial_records import normalize_grounding
 
     normalized = normalize_grounding(matched[0])
     figure = normalized.get("figure")
     ground = normalized.get("ground")
     event = normalized.get("event")
-    return {
+    rule = normalized.get("rule") if isinstance(normalized.get("rule"), dict) else {}
+    result = {
         "index": normalized.get("index"),
         "word": normalized.get("word"),
         "keep": normalized.get("keep", True),
+        "status": normalized.get("status", "selected"),
         "target": normalized.get("target") or figure,
         "reference": normalized.get("reference") or ground,
         "verb": normalized.get("verb") or event,
@@ -1326,8 +1542,16 @@ def select_grounding(record: dict, index, word: str | None = None) -> dict | Non
             normalized.get("verb_optional")
             or (normalized.get("requirements") or {}).get("event") is False
         ),
+        "requirements": normalized.get("requirements") or rule.get("requirement") or {},
+        "selected_rule": normalized.get("selected_rule") or rule.get("name"),
+        "selected_variant": normalized.get("selected_variant") or rule.get("variant"),
+        "candidate_index": normalized.get("candidate_index"),
+        "uncertain": normalized.get("uncertain", False),
         "ambiguous": len(matched) > 1,
     }
+    if "lexeme_check" in normalized:
+        result["lexeme_check"] = normalized["lexeme_check"]
+    return result
 
 
 def select_screening(record: dict, index, word: str | None = None) -> dict | None:
@@ -1336,8 +1560,10 @@ def select_screening(record: dict, index, word: str | None = None) -> dict | Non
     与 select_grounding 同一套精确匹配口径：只按 index（给了 word 时再核对词形），
     不回落。agent 链路据此直接复用筛选结果，不再各问一次模型。
     """
-    from spatial_records import consumer_view
+    from utils.corpus.spatial_records import consumer_view, is_v3_record, v3_screening_for
 
+    if is_v3_record(record):
+        return v3_screening_for(record, index, word)
     record = consumer_view(record)
     return sentence_screening.verdict_for_target(record, index, word)
 
@@ -1386,9 +1612,8 @@ def replacement_focus_word(
     实测 4.9%，见 spatial_agents.FOCUS_INDEX_NOTE_ALTER），那时同一下标指的就是别的 token。
     所以 b 侧的措辞只说「下标是原句上的位置」，并让模型按词本身在改写句里定位。
 
-    kind 按**替换词**重算（词表归属 + 规则族破平局，见 focus_kind）：替换词换到另一族、或压根
-    不在本语料类型的词表里时如实给出（空串就是不猜），不沿用原词的类别——沿用会把「这个词不是
-    方位词/趋向动词」这条配置隐患盖住，而它正是跑批汇总里 replacement_kinds 要暴露的东西。
+    kind 优先继承 a 侧关注词所属的配置目录名（v3 记录与自定义配置没有旧词表可重算）；只有
+    a 侧没有 kind 的旧调用才按替换词词表归属 + 规则族重算（见 focus_kind）。
 
     Args:
         focus_word (dict | None): a 侧那份关注词（pick_focus_word 的返回值）；只为取 index
@@ -1399,10 +1624,15 @@ def replacement_focus_word(
         dict: {"index", "word", "kind", "source"}，形状与 pick_focus_word 的返回值一致，
             source 固定是 FOCUS_SOURCE_ALTER
     """
+    inherited_kind = (focus_word or {}).get("kind") if isinstance(focus_word, dict) else None
+    if not isinstance(inherited_kind, str) or not inherited_kind.strip():
+        inherited_kind = focus_kind(replacement, filter_methods)
+    else:
+        inherited_kind = inherited_kind.strip()
     result = {
         "index": (focus_word or {}).get("index"),
         "word": replacement,
-        "kind": focus_kind(replacement, filter_methods),
+        "kind": inherited_kind,
         "source": FOCUS_SOURCE_ALTER,
     }
     # 前序空间标注属于**原句**：改写句那一侧照带一份，措辞会说明它未经改写后重新验证
@@ -1755,7 +1985,7 @@ def render_schema_candidates(candidates: dict[str, dict]) -> str:
             condition = " ／ ".join(format_match(group) for group in groups)
         parts = [f"  {name}：{entry.get('description') or '（未写说明）'}"]
         parts.append(f"      命中条件：{condition}")
-        # 示例单独由 config_files/<语料类型>/<步骤>_examples.json5 按关注词选择，不夹带表内旧例句。
+        # 示例单独由 config_files/<语料类型>/annotate/<步骤>_examples.json5 按关注词选择，不夹带表内旧例句。
         lines.append("\n".join(parts))
     return "\n".join(lines)
 
@@ -2010,7 +2240,7 @@ def lookup_schema(
     Args:
         features (dict): 该句的语义特征
         table (dict, optional): schema 表，默认读 config_path("schema_table") 解析出的那张
-            （默认类型方位词，即 config_files/localization/schema_table.json5）
+            （默认类型方位词，即 config_files/localization/annotate/schema_table.json5）
         focus_word (dict, optional): 上游传下来的关注词 {"index", "word", "kind", "source"}
 
     Returns:
@@ -2263,8 +2493,17 @@ def _dig(record: dict, path: str, default: Any = "") -> Any:
 
 
 def _csv_cell(record: dict, path: str) -> str:
-    """把一个字段拍成 csv 单元格：布尔转「是/否」，其余原样转字符串，空值留空"""
-    value = _dig(record, path)
+    """把一个字段拍成 csv 单元格：布尔转「是/否」，其余原样转字符串，空值留空。
+
+    「原句 / 替换句」列优先取顶层的 raw_sentence / replacement_raw_sentence；
+    旧记录没有原文时才回退 pair.a/b.sentence（无空白切片拼接）。
+    """
+    if path in ("pair.a.sentence", "pair.b.sentence"):
+        side = path.split(".")[1]
+        raw = pair_raw_sentence(record, side)
+        value = raw if raw is not None else _dig(record, path)
+    else:
+        value = _dig(record, path)
     if isinstance(value, bool):
         return "是" if value else "否"
     return "" if value is None else str(value)
@@ -2337,7 +2576,7 @@ def parse_sentence_text(sentence: str, corpus_type: str | None = None) -> str:
     return render_syntax(cws, pos, dep)
 
 
-_SYNTAX_EVIDENCE: dict[tuple[str, str], dict] = {}
+_SYNTAX_EVIDENCE: dict[tuple[tuple, str], dict] = {}
 """运行级句法证据表：{(语料类型, 句子): {"text": str | None, "error": str | None}}
 
 由 prepare_syntax 在跑批前填好，之后所有 agent 只读。它是「一次调用、处处使用」的落点：
@@ -2354,6 +2593,10 @@ _SYNTAX_WARNED = False
 def _syntax_kind(corpus_type: str | None = None) -> str:
     """证据读取的类型：未显式给出时按默认类型（方位词），不依赖进程级可变状态"""
     return normalize_corpus_type(corpus_type)
+
+
+def _syntax_evidence_key(corpus_type: str | None, sentence: str) -> tuple[tuple, str]:
+    return (_config_identity(corpus_type), sentence)
 
 
 def prepare_syntax(
@@ -2379,11 +2622,12 @@ def prepare_syntax(
             failed    推理或渲染失败、只能降级的句子数（失败原因也记进证据表）
     """
     kind = normalize_corpus_type(corpus_type)
+    identity = _config_identity(kind)
     unique = [s for s in dict.fromkeys(sentences) if isinstance(s, str) and s]
     missing = []
     for sentence in unique:
         with _SYNTAX_LOCK:
-            if (kind, sentence) not in _SYNTAX_EVIDENCE:
+            if (identity, sentence) not in _SYNTAX_EVIDENCE:
                 missing.append(sentence)
     stat = {"sentences": len(unique), "inferred": 0, "cached": len(unique) - len(missing), "failed": 0}
     size = max(1, int(chunk_size or config.LTP_BATCH_CHUNK))
@@ -2393,7 +2637,7 @@ def prepare_syntax(
         for sentence in chunk:
             text, error = _render_cached_syntax(sentence, kind)
             with _SYNTAX_LOCK:
-                _SYNTAX_EVIDENCE[(kind, sentence)] = {"text": text, "error": error}
+                _SYNTAX_EVIDENCE[(identity, sentence)] = {"text": text, "error": error}
             if error:
                 stat["failed"] += 1
     return stat
@@ -2419,8 +2663,9 @@ def _render_cached_syntax(
 def syntax_text(sentence: str, corpus_type: str | None = None) -> str | None:
     """读取已准备的句法证据（纯内存查找；未准备时返回 None，绝不触发 LTP 推理）"""
     kind = _syntax_kind(corpus_type)
+    key = _syntax_evidence_key(kind, sentence)
     with _SYNTAX_LOCK:
-        entry = _SYNTAX_EVIDENCE.get((kind, sentence))
+        entry = _SYNTAX_EVIDENCE.get(key)
     if entry is None:
         global _SYNTAX_WARNED
         if not _SYNTAX_WARNED:
@@ -2435,17 +2680,17 @@ def syntax_text(sentence: str, corpus_type: str | None = None) -> str | None:
 
 def syntax_error(sentence: str, corpus_type: str | None = None) -> str | None:
     """该句句法证据的准备失败原因（未准备或成功时为 None）"""
-    kind = _syntax_kind(corpus_type)
+    key = _syntax_evidence_key(corpus_type, sentence)
     with _SYNTAX_LOCK:
-        entry = _SYNTAX_EVIDENCE.get((kind, sentence)) or {}
+        entry = _SYNTAX_EVIDENCE.get(key) or {}
     return entry.get("error")
 
 
 def syntax_ready(sentence: str, corpus_type: str | None = None) -> bool:
     """该句的句法证据是否已准备（有文本）"""
-    kind = _syntax_kind(corpus_type)
+    key = _syntax_evidence_key(corpus_type, sentence)
     with _SYNTAX_LOCK:
-        entry = _SYNTAX_EVIDENCE.get((kind, sentence)) or {}
+        entry = _SYNTAX_EVIDENCE.get(key) or {}
     return bool(entry.get("text"))
 
 
@@ -2460,7 +2705,7 @@ def reset_syntax_evidence(corpus_type: str | None = None) -> None:
             _SYNTAX_EVIDENCE.clear()
         else:
             kind = normalize_corpus_type(corpus_type)
-            for key in [key for key in _SYNTAX_EVIDENCE if key[0] == kind]:
+            for key in [key for key in _SYNTAX_EVIDENCE if key[0][1] == kind]:
                 del _SYNTAX_EVIDENCE[key]
     _SYNTAX_WARNED = False
 

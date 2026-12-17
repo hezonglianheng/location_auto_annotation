@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="$if(lang)$$lang$$else$zh-CN$endif$">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$if(title)$$title$$else$说明文档$endif$</title>
+<link rel="stylesheet" href="../css/theme.css">
+<link rel="stylesheet" href="../css/editor_instruction.css">
+<script src="../js/theme.js"></script>
+</head>
+<body>
+<header class="ce-doc-topbar">
+  <div class="ce-doc-topbar-inner">
+    <div class="ce-doc-topbar-left">
+      <a class="ce-doc-back" href="/">← 返回配置编辑器</a>
+      <span class="ce-doc-divider" aria-hidden="true"></span>
+      <span class="ce-doc-badge">说明文档</span>
+      <span class="ce-doc-title">$if(title)$$title$$else$说明文档$endif$</span>
+    </div>
+    <button type="button" class="ce-theme-toggle" data-ce-theme-toggle disabled aria-label="主题切换不可用">主题切换不可用</button>
+  </div>
+</header>
+<div class="ce-doc-shell">
+$if(toc)$<nav class="ce-doc-toc">$toc$</nav>$endif$
+<main class="ce-doc-content">
+$body$
+</main>
+</div>
+</body>
+</html>

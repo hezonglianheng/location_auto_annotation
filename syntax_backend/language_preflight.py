@@ -14,8 +14,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import config
-import language_check
+from utils.settings import config
+from utils.corpus import language_check
 from syntax_backend.types import BackendSettings
 
 

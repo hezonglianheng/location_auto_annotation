@@ -34,6 +34,9 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from annotate import spatial_graphs as sg
 from annotate import spatial_tools as st
 
@@ -143,12 +146,27 @@ def _focus_identity(record: dict):
     return ("word", word) if word else None
 
 
+def _candidate_focus_index(record: dict) -> int | None:
+    """结果里 focus_word 从 v3 候选带下来的原始编号（正整数），没有则返回 None。"""
+    focus_word = record.get("focus_word")
+    if not isinstance(focus_word, dict):
+        return None
+    value = focus_word.get("candidate_index")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
+
+
 def _focus_ordinal(record: dict, sampled_words: list[str] | None) -> int | None:
     """按新口径重算第三段：该位置在 pick_focus_words 返回的全部位置里排第几（1 起）。
 
-    探针记录用结果里的 source.match_tree + filter_methods；有 sampled_words 时一并带上，
-    与跑批时的抽样口径一致。找不到位置时返回 None，由调用方回退旧 id。
+    新结果已带 focus_word.candidate_index（v3 原始候选编号）时直接采用；只有旧结果
+    缺少它时才用结果里的 source.match_tree + filter_methods 探针重建，有 sampled_words
+    时一并带上，与跑批时的抽样口径一致。找不到位置时返回 None，由调用方回退旧 id。
     """
+    candidate_index = _candidate_focus_index(record)
+    if candidate_index is not None:
+        return candidate_index
     source = record.get("source") if isinstance(record.get("source"), dict) else {}
     match_tree = source.get("match_tree") or record.get("match_tree")
     filter_methods = source.get("filter_methods") or record.get("filter_methods") or []
@@ -270,9 +288,12 @@ def migrate_records(
 
         focus_order = None
         sampled_words = None
+        candidate_focus = _candidate_focus_index(record)
         if sampled_index is not None:
             sampled_words = sampled_index.get((_source_key(record), line_no))
-        if (record.get("focus_word") or {}).get("source") == "sampled_word" and not sampled_words:
+        if candidate_focus is not None:
+            focus_order = candidate_focus
+        elif (record.get("focus_word") or {}).get("source") == "sampled_word" and not sampled_words:
             stats["sampled_keep_old"] += 1
             focus_order = old_focus
         else:

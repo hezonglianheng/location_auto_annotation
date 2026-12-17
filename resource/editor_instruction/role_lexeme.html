@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>角色词汇说明</title>
+<link rel="stylesheet" href="../css/theme.css">
+<link rel="stylesheet" href="../css/editor_instruction.css">
+<script src="../js/theme.js"></script>
+</head>
+<body>
+<header class="ce-doc-topbar">
+  <div class="ce-doc-topbar-inner">
+    <div class="ce-doc-topbar-left">
+      <a class="ce-doc-back" href="/">← 返回配置编辑器</a>
+      <span class="ce-doc-divider" aria-hidden="true"></span>
+      <span class="ce-doc-badge">说明文档</span>
+      <span class="ce-doc-title">角色词汇说明</span>
+    </div>
+    <button type="button" class="ce-theme-toggle" data-ce-theme-toggle disabled aria-label="主题切换不可用">主题切换不可用</button>
+  </div>
+</header>
+<div class="ce-doc-shell">
+<nav class="ce-doc-toc"><ul>
+<li><a href="#语义角色词网配置编写说明role_lexeme.json5">语义角色词网配置编写说明（<code>role_lexeme.json5</code>）</a>
+<ul>
+<li><a href="#选对文件">1. 选对文件</a></li>
+<li><a href="#照着填一份配置">2. 照着填一份配置</a>
+<ul>
+<li><a href="#文件与概念字段">文件与概念字段</a></li>
+<li><a href="#每个角色允许的字段">每个角色允许的字段</a></li>
+</ul></li>
+<li><a href="#如何选英文根词">3. 如何选英文根词</a>
+<ul>
+<li><a href="#先看词义再看上位关系">先看词义，再看上位关系</a></li>
+<li><a href="#程序如何从中文词找到英文根">程序如何从中文词找到英文根</a></li>
+</ul></li>
+<li><a href="#两个常见修改">4. 两个常见修改</a>
+<ul>
+<li><a href="#收窄参照物范围保留金融和教育机构">收窄参照物范围，保留金融和教育机构</a></li>
+<li><a href="#启用事件动词检查">启用事件动词检查</a></li>
+</ul></li>
+<li><a href="#改完如何验证">5. 改完如何验证</a></li>
+</ul></li>
+</ul></nav>
+<main class="ce-doc-content">
+<h1 id="语义角色词网配置编写说明role_lexeme.json5">语义角色词网配置编写说明（<code>role_lexeme.json5</code>）</h1>
+<p><span class="ce-repo-path" title="仓库路径：../../README.md">项目说明</span> · <span class="ce-repo-path" title="仓库路径：../../README.md#文档导航">文档导航</span> · <span class="ce-repo-path" title="仓库路径：README.md">配置体系总览</span> · <a href="dependency_rules.html">依存规则编写说明</a> · <a href="https://omwn.org/docs.html" target="_blank" rel="noopener noreferrer">OMW 官方文档原文</a></p>
+<p><code>role_lexeme.json5</code> 决定<strong>哪些词可以充当已经抽取出的空间角色</strong>。例如「桌子上的书」中，<span class="ce-repo-path" title="仓库路径：../../config_files/localization/extract/dependency_rules.json5">方位词依存规则</span> 找到锚点「上」、目标物 <code>figure</code>「书」和参照物 <code>ground</code>「桌子」。本文件再分别检查「书」和「桌子」的义项，不需要把这两个词逐一列入配置。</p>
+<p><strong>填写顺序</strong>：选语料类型 → 在 <code>concepts</code> 里给一类事物或动作起名，填英文词网根词 → 在 <code>roles</code> 里用 <code>any_of</code> 引用这些名字 → 用应收、应拒的词各试一次。只想调整某个角色允许的类别时，先看已有概念能否复用。</p>
+<h2 id="选对文件">1. 选对文件</h2>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>配置文件</th>
+<th><code>figure</code> 目标物</th>
+<th><code>ground</code> 参照物</th>
+<th><code>event</code> 事件动词</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><span class="ce-repo-path" title="仓库路径：../../config_files/localization/extract/role_lexeme.json5">方位词 <code>localization</code></span></td>
+<td><code>physical</code></td>
+<td><code>physical</code>、<code>place</code>、<code>institution_place</code> 中任一</td>
+<td>关闭</td>
+</tr>
+<tr class="even">
+<td><span class="ce-repo-path" title="仓库路径：../../config_files/direction/extract/role_lexeme.json5">趋向动词 <code>direction</code></span></td>
+<td><code>physical</code></td>
+<td>关闭</td>
+<td>关闭</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>表中是仓库当前的 <code>version: 3</code>。两份文件各自定义概念；例如要在 <code>direction</code> 启用地点检查，也要在那份文件中定义 <code>place</code>。</p>
+<ul>
+<li>Stanza / spaCy 提取时，<code>-f</code> 指向 <code>dependency_rules.json5</code>。<span class="ce-repo-path" title="仓库路径：../../extract/role_extract/rule_config.py">规则加载器</span> 根据规则文件所在目录推导语料类型，再由 <span class="ce-repo-path" title="仓库路径：../../utils/settings/config.py"><code>config.role_lexeme_path()</code></span> 定位仓库下的 <code>config_files/&lt;类型&gt;/extract/role_lexeme.json5</code>。即使把依存规则复制到别处，也不会自动改读副本旁的语义文件。</li>
+<li><a href="dependency_rules.html">依存规则</a>用 <code>node</code> 指定角色对应的词，用 <code>required</code> 规定角色能否缺失。两类规则都要求 <code>figure.required</code> 为 <code>true</code>。这里的 <code>roles.figure.enabled</code> 只决定找到目标物后是否查词网，关闭检查不会删除目标物，也不会让它变成可选角色。</li>
+<li><code>--language</code> 选择<strong>待查词</strong>的词网：<code>cmn</code> → <code>omw-cmn:2.0</code>，<code>eng</code> → <code>omw-en:2.0</code>，<code>jpn</code> → <code>omw-ja:2.0</code>。<strong>配置里的根词一律用英文</strong>，在 <code>omw-en:2.0</code> 中查找。映射见 <span class="ce-repo-path" title="仓库路径：../../utils/corpus/language_check.py"><code>LANGUAGE_PROFILES</code></span>。</li>
+</ul>
+<h2 id="照着填一份配置">2. 照着填一份配置</h2>
+<p>下面是方位词配置的完整可解析示例，省略了只供历史对照的 <code>hownet</code>。实际修改时保留原文件的注释和对照信息。</p>
+<pre class="json5"><code>{
+    version: 3,
+    concepts: {
+        physical:          { omw: { roots: [{ lemma: &quot;physical_entity&quot;, pos: &quot;n&quot; }] } },
+        place:             { omw: { roots: [{ lemma: &quot;location&quot;, pos: &quot;n&quot; }] } },
+        institution_place: { omw: { roots: [{ lemma: &quot;organization&quot;, pos: &quot;n&quot; }] } },
+    },
+    roles: {
+        figure: {
+            enabled: true,
+            any_of: [&quot;physical&quot;],
+            skip_upos: [&quot;PROPN&quot;, &quot;PRON&quot;],
+            oov: &quot;uncertain&quot;,
+            pos: &quot;n&quot;,
+        },
+        ground: {
+            enabled: true,
+            any_of: [&quot;physical&quot;, &quot;place&quot;, &quot;institution_place&quot;],
+            skip_upos: [&quot;PROPN&quot;, &quot;PRON&quot;],
+            oov: &quot;uncertain&quot;,
+            pos: &quot;n&quot;,
+        },
+        event: { enabled: false },
+    },
+}</code></pre>
+<p>读 <code>ground</code> 这一行时，沿着 <code>any_of</code> 找到 <code>concepts</code> 下的同名键。例如 <code>place</code> 是编写者起的名字，<code>location</code> 才是程序查的英文词。<code>ground</code> 可以命中三个概念中的任一个；<code>figure</code> 只引用 <code>physical</code>，不会自动获得另两个概念。</p>
+<h3 id="文件与概念字段">文件与概念字段</h3>
+<p>使用 UTF-8 JSON5，可写 <code>//</code> 注释和尾逗号。不要重复写同一个键，也不要写 <code>NaN</code>、<code>Infinity</code>。顶层只允许以下三个字段：</p>
+<div class="ce-table-wrap">
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>填写要求</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>version</code></td>
+<td>大于等于 1 的整数，省略时为 <code>1</code>。按项目约定，修改配置时加 1，例如 <code>3</code> → <code>4</code>。这是配置版本，不是 OMW 版本。</td>
+</tr>
+<tr class="even">
+<td><code>concepts</code></td>
+<td>必填、非空对象。每个概念用非空名称作键，建议用有意义的英文小写名。每项只放 <code>omw</code> 和可选的 <code>hownet</code>。</td>
+</tr>
+<tr class="odd">
+<td><code>roles</code></td>
+<td>必填对象。只认 <code>figure</code>、<code>ground</code>、<code>event</code>。必须声明 <code>figure</code>，即使写成 <code>{ enabled: false }</code>。其余两个省略时不做词网检查，建议显式写出开关。</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>每个概念都要有 <code>omw.roots</code>，即使暂时没有角色引用它。填写时注意：</p>
+<ul>
+<li><code>roots</code> 是<strong>非空数组</strong>。每项写 <code>{ lemma: "physical_entity", pos: "n" }</code>，或用名词简写 <code>"physical_entity"</code>。同一数组中的多个根是<strong>或</strong>的关系。</li>
+<li><code>lemma</code> 是非空英文词元（词典基本形）。多词表达可写 <code>"physical entity"</code>。程序先按原样查根词，查不到才把 <code>_</code>、<code>-</code> 换成空格重试。这一步只用于根词。</li>
+<li>根对象只允许 <code>lemma</code> 和 <code>pos</code>。<code>pos</code> 默认 <code>"n"</code>，加载时只检查是否为非空字符串，实际能否查到要用英文词网验证。不要把 <code>location.n.01</code>、ILI 编号、中文释义或 <code>noun.location</code> 这样的主题标签当作 <code>lemma</code>。</li>
+<li><code>hownet</code> 可省略；保留时可写 <code>hownet: { roots: ["physical|物质"] }</code>。当前 <code>WordNetGate</code> 只用 <code>omw.roots</code> 判断，修改 HowNet 义原不会改变筛选结果。</li>
+</ul>
+<h3 id="每个角色允许的字段">每个角色允许的字段</h3>
+<div class="ce-table-wrap">
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>字段</th>
+<th>省略时</th>
+<th>怎么填</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>enabled</code></td>
+<td><code>true</code>（已声明的角色）</td>
+<td>布尔值。关闭可只写 <code>{ enabled: false }</code>；空对象 <code>{}</code> 会被当作启用且缺根。</td>
+</tr>
+<tr class="even">
+<td><code>any_of</code></td>
+<td>无</td>
+<td>启用时至少引用一个已定义的概念名，大小写须一致。可写单个字符串或字符串数组，推荐数组。关闭时若仍填写，也会检查引用。</td>
+</tr>
+<tr class="odd">
+<td><code>skip_upos</code></td>
+<td><code>["PROPN", "PRON"]</code></td>
+<td>句法词性，默认跳过专名、代词。可写单个字符串或数组，程序转成大写；自定义值会<strong>替换</strong>默认值，<code>[]</code> 表示不豁免。</td>
+</tr>
+<tr class="even">
+<td><code>oov</code></td>
+<td><code>"uncertain"</code></td>
+<td>指定词性下查不到义项时，<code>"uncertain"</code> 标为疑惑并放行，<code>"reject"</code> 拒绝。有义项但不符合要求时，两种设置都会拒绝。</td>
+</tr>
+<tr class="odd">
+<td><code>pos</code></td>
+<td><code>"n"</code></td>
+<td>在目标语言词网中查角色词时限定的词性。只接受 <code>"n"</code>、<code>"v"</code>、<code>"a"</code>、<code>"r"</code>、<code>"s"</code> 或 <code>null</code>（不限词性）。</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p><strong>有三处词性，不要混填。</strong> <code>skip_upos</code> 用句法标签，如 <code>NOUN</code>、<code>VERB</code>、<code>PROPN</code>；两个 <code>pos</code> 用 <a href="https://omwn.org/doc/pos.html" target="_blank" rel="noopener noreferrer">OMW 词性代码</a>：<code>n</code> 名词、<code>v</code> 动词、<code>a</code> 形容词、<code>r</code> 副词、<code>s</code> 卫星形容词。根的 <code>pos</code> 限定英文根义项，角色的 <code>pos</code> 限定待查词义项。两者独立，不会根据 UPOS 互相推断。OMW 文档还列出了 <code>c</code>、<code>p</code>、<code>x</code>、<code>u</code> 等代码，当前角色字段不接受。</p>
+<h2 id="如何选英文根词">3. 如何选英文根词</h2>
+<h3 id="先看词义再看上位关系">先看词义，再看上位关系</h3>
+<p>按 <a href="https://omwn.org/docs.html" target="_blank" rel="noopener noreferrer">OMW 原文</a>，同一概念的同义词或多词表达组成一个<strong>同义词集</strong>（synset）。一个词可对应多个 synset；释义（gloss）和用例能帮助区分它们。<a href="https://globalwordnet.github.io/gwadoc/#hypernym" target="_blank" rel="noopener noreferrer">上位关系（hypernym）</a>从具体概念指向更一般的类别，反向是<a href="https://globalwordnet.github.io/gwadoc/#hyponym" target="_blank" rel="noopener noreferrer">下位关系（hyponym）</a>。选根时先问「X 是不是一种 Y」：猫是一种动物；车轮是汽车的一部分，不能仅靠这种部分关系命中「汽车」。</p>
+<ol type="1">
+<li>写下要保留和排除的词。例如希望参照物能包括银行、大学，但不希望把所有组织或抽象的「规划」都当成地标。</li>
+<li>可从 <a href="https://cygnet.maudslay.eu/" target="_blank" rel="noopener noreferrer">OMW 推荐的 Cygnet 浏览器</a> 搜索候选英文词，逐个读释义，查看它的上位和下位概念。根越宽，可能接受的下位概念越多，参见 <a href="https://omwn.org/doc/inclusiveness.html" target="_blank" rel="noopener noreferrer">OMW 关于名词概念覆盖范围的说明</a>。本项目不按该页面的分数筛选。</li>
+<li>用项目固定版本复查<strong>全部</strong>义项。网页上选中了某个义项，不代表 JSON5 可以只用这一个。当前配置不支持用 <code>ili</code>、<code>synset_id</code> 或义项序号指定单一义项。</li>
+</ol>
+<p>以下命令都在仓库根目录、已激活项目虚拟环境后运行。首次使用按<span class="ce-repo-path" title="仓库路径：../extract/README.md#词网资源与离线运行">词网准备说明</span>安装资源，例如 <code>python -m utils.download.download_wn_models --language cmn</code>。在终端输入 <code>python</code>，然后粘贴下面的代码；把 <code>lemma</code> 和 <code>pos</code> 换成要考察的根词和词性即可。</p>
+<div class="sourceCode" id="cb2"><pre class="sourceCode python"><code class="sourceCode python"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> utils.settings <span class="im">import</span> config</span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> wn</span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> extract.lexeme_check.semantic_gate <span class="im">import</span> _lookup_root_synsets</span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>wn.config.data_directory <span class="op">=</span> config.WORDNET_DATA_DIR</span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>en <span class="op">=</span> wn.Wordnet(lexicon<span class="op">=</span>config.WORDNET_ANCHOR_LEXICON)</span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>lemma, pos <span class="op">=</span> <span class="st">&quot;organization&quot;</span>, <span class="st">&quot;n&quot;</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>synsets <span class="op">=</span> _lookup_root_synsets(en, lemma, pos)</span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a><span class="bu">print</span>(<span class="st">&quot;义项数：&quot;</span>, <span class="bu">len</span>(synsets))</span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> synset <span class="kw">in</span> synsets:</span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(synset.<span class="bu">id</span>, synset.ili, synset.lemmas(), synset.definition())</span></code></pre></div>
+<p>在 <code>omw-en:2.0</code> 中，<code>physical_entity</code> 作名词有 1 个义项，<code>location</code> 有 4 个，<code>organization</code> 有 7 个。后者既有表示组织机构的义项，也有与 <code>arrangement</code> 同组、表示组织结构或排列方式的义项。<strong>程序会把查到的所有义项都当作根</strong>。如果某个义项过宽，可换用义项更少的同义词，或列出几个范围更窄的根。</p>
+<h3 id="程序如何从中文词找到英文根">程序如何从中文词找到英文根</h3>
+<p>以默认 <code>localization.ground</code> 中的「银行」为例：</p>
+<ol type="1">
+<li>程序用角色中心词的 <code>lemma</code> 在中文词网中查名词。词元缺失时用表面词；不会把整个修饰短语送去查询。旧 LTP 链路用中文表面词，并将部分 LTP 词性近似映射为 UPOS。</li>
+<li>中文义项的 ILI 是 <code>i81364</code>。<a href="https://omwn.org/omw2.html" target="_blank" rel="noopener noreferrer">OMW 2 的跨语言索引 CILI</a> 让不同语言的同义词集可以指向同一概念。程序优先按 ILI 找到英文对应义项，无对应时从原词网义项尝试匹配。无需在配置里填写编号或逐词翻译中文语料。</li>
+<li>先比较义项自身，再沿 <code>hypernyms()</code> 逐层上溯。这里的路径是 <code>depository financial institution → financial institution → institution → organization</code>。最后一个概念是 <code>ground</code> 允许的根，所以通过。换成 <code>figure</code>，同一个词找不到通向 <code>physical_entity</code> 的路径，便被拒绝。</li>
+</ol>
+<p>匹配优先比较根的 ILI；没有 ILI 的根用其 synset ID 比较。待查词只要<strong>任一义项</strong>能到达<strong>本角色任一根</strong>就通过，不按句子上下文选择唯一词义。不同角色之间则要通过所有适用检查。在依存规则链路，某个候选不通过时继续试下一个，同一锚点首次通过即停止。</p>
+<h2 id="两个常见修改">4. 两个常见修改</h2>
+<h3 id="收窄参照物范围保留金融和教育机构">收窄参照物范围，保留金融和教育机构</h3>
+<p>在方位词配置的 <code>concepts</code> 中增加下列成员，把 <code>roles.ground.any_of</code> 改为 <code>["physical", "place", "landmark_institutions"]</code>。这里是<strong>替换</strong>原来的 <code>institution_place</code>；若只追加，新根无法排除原来已经放行的义项。</p>
+<pre class="json5"><code>// 合并到已有 concepts 中
+landmark_institutions: {
+    omw: {
+        roots: [
+            { lemma: &quot;financial_institution&quot;, pos: &quot;n&quot; },
+            { lemma: &quot;educational_institution&quot;, pos: &quot;n&quot; },
+        ],
+    },
+},</code></pre>
+<p>用 <code>omw-cmn:2.0</code>、<code>omw-en:2.0</code> 把这些词都按 <code>NOUN</code> 送给 <code>ground</code>，可对比修改效果：</p>
+<div class="ce-table-wrap">
+<table>
+<thead>
+<tr class="header">
+<th>待查词</th>
+<th>默认配置</th>
+<th>替换后</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>银行</td>
+<td>命中 <code>organization</code></td>
+<td>命中 <code>financial institution</code></td>
+</tr>
+<tr class="even">
+<td>大学</td>
+<td>命中 <code>organization</code></td>
+<td>命中 <code>educational institution</code></td>
+</tr>
+<tr class="odd">
+<td>规划</td>
+<td><code>layout → design → arrangement</code>，通过</td>
+<td>拒绝</td>
+</tr>
+<tr class="even">
+<td>学校</td>
+<td>由建筑物义项到达 <code>physical entity</code></td>
+<td>仍通过</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p>「规划」的路径末尾显示 <code>arrangement</code>，因为程序用同义词集的第一个词作标签，它可以和配置里的 <code>organization</code> 不同。「学校」则说明，删掉一个根不能保证某个词被拒绝，还要检查其他义项和允许的路径。</p>
+<h3 id="启用事件动词检查">启用事件动词检查</h3>
+<p>如果研究对象要求检查位移动词，可在 <code>concepts</code> 中增加 <code>motion</code>，并<strong>替换</strong>已有的 <code>roles.event</code>。下方是两个位置的片段：</p>
+<pre class="json5"><code>// concepts 中新增
+motion: { omw: { roots: [{ lemma: &quot;locomote&quot;, pos: &quot;v&quot; }] } },
+
+// roles 中替换 event
+event: { enabled: true, any_of: [&quot;motion&quot;], pos: &quot;v&quot;, skip_upos: [], oov: &quot;uncertain&quot; },</code></pre>
+<p>英文根和待查动词都要查 <code>v</code>。在当前中文词网中，「走」可沿 <code>walk → travel</code> 命中与 <code>locomote</code> 同组的义项，「思考」不能。仅开启 <code>event</code> 不会让规则产生动词；若变体把 <code>event.node</code> 设为 <code>null</code>，仍没有事件可查。还要用真实句子复核比喻义是否误收。</p>
+<h2 id="改完如何验证">5. 改完如何验证</h2>
+<p><strong>第一步：检查文件结构。</strong> 在终端执行下列命令，不需要下载词网。检查趋向动词时将路径中的 <code>localization</code> 换成 <code>direction</code>。命令会输出配置版本及各角色展开后的根、词性和策略。<code>SemanticConfigError</code> 通常会指出重复键、未知字段、引用未定义概念或已启用角色没有根等问题。</p>
+<div class="sourceCode" id="cb5"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-c</span> <span class="st">&quot;from extract.lexeme_check.semantic_gate import load_role_lexeme; p = load_role_lexeme(&#39;config_files/localization/extract/role_lexeme.json5&#39;); print(p.version, {k: v.as_dict() for k, v in p.roles.items()})&quot;</span></span></code></pre></div>
+<p><strong>第二步：检查词网和根词。</strong> 按修改的文件选择一条命令；其他语言替换 <code>cmn</code>。缺资源时先按第 3 节准备。</p>
+<div class="sourceCode" id="cb6"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> utils.download.download_wn_models <span class="at">--language</span> cmn <span class="at">--kind</span> localization <span class="at">--check-only</span> <span class="at">--offline</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> utils.download.download_wn_models <span class="at">--language</span> cmn <span class="at">--kind</span> direction <span class="at">--check-only</span> <span class="at">--offline</span></span></code></pre></div>
+<p>脚本默认还检查 <code>cili:1.0</code>。如果只通过 <code>extract</code> 自动下载过词网，可以用 <code>python -m utils.download.download_wn_models --language cmn</code> 补装，或给上述检查命令加 <code>--no-cili</code>，只检查提取时所需的词网。</p>
+<p>资源就绪后，程序会解析启用角色引用的<strong>每个</strong>根，有一个找不到就报错，即使其他根有效。未引用的根不会在此步查词网。随后用固定样例验证 ILI 和上位关系能否读取；探针不走角色策略，所以显示「学校 → ok」并不能证明某个角色会接受「学校」。</p>
+<p><strong>第三步：用实际角色试词。</strong> 重新进入 <code>python</code>，运行下面的例子。改配置后要重新创建 <code>WordNetGate</code>。验证趋向动词配置时把 <code>"localization"</code> 换成 <code>"direction"</code>。</p>
+<div class="sourceCode" id="cb7"><pre class="sourceCode python"><code class="sourceCode python"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="im">from</span> extract.lexeme_check.semantic_gate <span class="im">import</span> RoleQuery, WordNetGate</span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>gate <span class="op">=</span> WordNetGate(<span class="st">&quot;localization&quot;</span>, language<span class="op">=</span><span class="st">&quot;cmn&quot;</span>, allow_download<span class="op">=</span><span class="va">False</span>)</span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>cases <span class="op">=</span> [</span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;figure&quot;</span>, <span class="st">&quot;书&quot;</span>, <span class="st">&quot;NOUN&quot;</span>), (<span class="st">&quot;figure&quot;</span>, <span class="st">&quot;银行&quot;</span>, <span class="st">&quot;NOUN&quot;</span>),</span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;ground&quot;</span>, <span class="st">&quot;银行&quot;</span>, <span class="st">&quot;NOUN&quot;</span>), (<span class="st">&quot;ground&quot;</span>, <span class="st">&quot;大学&quot;</span>, <span class="st">&quot;NOUN&quot;</span>),</span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;ground&quot;</span>, <span class="st">&quot;规划&quot;</span>, <span class="st">&quot;NOUN&quot;</span>), (<span class="st">&quot;ground&quot;</span>, <span class="st">&quot;学校&quot;</span>, <span class="st">&quot;NOUN&quot;</span>),</span>
+<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;figure&quot;</span>, <span class="st">&quot;他&quot;</span>, <span class="st">&quot;PRON&quot;</span>), (<span class="st">&quot;figure&quot;</span>, <span class="st">&quot;未收录样例XYZ&quot;</span>, <span class="st">&quot;NOUN&quot;</span>),</span>
+<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a>    (<span class="st">&quot;event&quot;</span>, <span class="st">&quot;走&quot;</span>, <span class="st">&quot;VERB&quot;</span>), (<span class="st">&quot;event&quot;</span>, <span class="st">&quot;思考&quot;</span>, <span class="st">&quot;VERB&quot;</span>),</span>
+<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a>]</span>
+<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> role, word, upos <span class="kw">in</span> cases:</span>
+<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a>    result <span class="op">=</span> gate.check_role(role, RoleQuery(word, upos<span class="op">=</span>upos))</span>
+<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(role, word, result[<span class="st">&quot;ok&quot;</span>], result[<span class="st">&quot;reason&quot;</span>],</span>
+<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a>          result.get(<span class="st">&quot;synset_id&quot;</span>), result.get(<span class="st">&quot;ili&quot;</span>), result.get(<span class="st">&quot;path&quot;</span>, []))</span></code></pre></div>
+<p>示例把每个词本身当作词元。有屈折变化时可显式传入，如英语 <code>RoleQuery("books", lemma="book", upos="NOUN")</code>，同时把 <code>language</code> 设为 <code>"eng"</code>。</p>
+<div class="ce-table-wrap">
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th><code>reason</code></th>
+<th><code>ok</code></th>
+<th>如何判断和处理</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>ok</code></td>
+<td><code>true</code></td>
+<td>真正命中。<code>synset_id</code> 和 <code>ili</code> 标识待查词命中的义项，<code>path</code> 的末项是根标签。</td>
+</tr>
+<tr class="even">
+<td><code>upos_exempt</code></td>
+<td><code>true</code></td>
+<td>如「他」被标为 <code>PRON</code>，在查词前已豁免。若要查它，调整 <code>skip_upos</code>。</td>
+</tr>
+<tr class="odd">
+<td><code>uncertain_no_lexeme</code></td>
+<td><code>true</code></td>
+<td>待查词为空或该词性下没有义项，<code>uncertain: true</code>。先核对语言、中心词、词元和角色 <code>pos</code>，添加根无法补齐缺失的词条。</td>
+</tr>
+<tr class="even">
+<td><code>target_no_sense</code> / <code>reference_no_sense</code> / <code>event_no_sense</code></td>
+<td><code>false</code></td>
+<td>同样查不到义项，但 <code>oov</code> 设为了 <code>"reject"</code>。</td>
+</tr>
+<tr class="odd">
+<td><code>target_not_physical</code> / <code>reference_not_physical</code> / <code>event_not_physical</code></td>
+<td><code>false</code></td>
+<td>查到了义项，但没有路径到达允许的根。<code>not_physical</code> 是沿用的名称，即使检查的是动词也会出现。</td>
+</tr>
+<tr class="even">
+<td><code>not_checked</code></td>
+<td><code>null</code></td>
+<td>该角色未启用或未声明。</td>
+</tr>
+</tbody>
+</table>
+</div>
+<p><strong>第四步：复查整句。</strong> 准备一个 UTF-8 的 <code>sample.jsonl</code>，例如写入一行 <code>{"content":"桌子上的书是我昨天买的。"}</code>。用已存在的输出目录 <code>results/</code> 和新的输出名试跑；<code>--no-llm-screen</code> 会保留句法分析和词网检查。</p>
+<div class="sourceCode" id="cb8"><pre class="sourceCode bash"><code class="sourceCode bash"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="ex">python</span> <span class="at">-m</span> extract sample.jsonl <span class="at">-f</span> config_files/localization/extract/dependency_rules.json5 <span class="at">--nlp-backend</span> stanza <span class="at">--language</span> cmn <span class="at">--no-llm-screen</span> <span class="at">-t</span> results <span class="at">-o</span> role_check</span></code></pre></div>
+<p>在 Stanza / spaCy 的主输出 <code>results/role_check.jsonl</code> 中查看 <code>extraction.attempts[].role_checks</code>，在拒绝明细 <code>results/role_check.rejected.jsonl</code> 中查看 <code>attempts[].role_checks</code>。先确认 <code>word</code>、<code>lemma</code>、<code>upos</code> 是否对应预期中心词，再看 <code>reason</code>、<code>path</code>。</p>
+<p>以这条样例和默认中文 Stanza 配置为例，<code>figure</code>「书」和 <code>ground</code>「桌子」都命中 <code>physical entity</code>，<code>event</code> 为 <code>optional_absent</code>。可选角色缺失不否决候选；一旦出现并启用，检查失败就会否决。若 <code>attempts</code> 为空或只有 <code>no_structural_match</code>，应先检查分词、锚点词表和依存规则，程序还没查到角色词义。</p>
+<p>遇到 <code>SemanticGateUnavailable</code> 时核对报错中的英文根词、词性、词网版本和数据目录。缺依赖、缺词网、数据库或关系读取失败都不能靠 <code>oov</code> 放行。确认修改后把该文件的 <code>version</code> 加 1，重新运行 <code>extract</code>；旧语料不会自动重判。</p>
+<p>对应实现：<span class="ce-repo-path" title="仓库路径：../../extract/lexeme_check/semantic_gate.py">配置解析与词网匹配</span> · <span class="ce-repo-path" title="仓库路径：../../extract/role_extract/spatial_selection.py">候选选择</span> · <span class="ce-repo-path" title="仓库路径：../../extract/runner.py">判定明细写出</span> · <span class="ce-repo-path" title="仓库路径：../../utils/download/download_wn_models.py">词网校验命令</span>。</p>
+</main>
+</div>
+</body>
+</html>

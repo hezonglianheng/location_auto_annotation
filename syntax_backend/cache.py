@@ -11,8 +11,8 @@ from collections import OrderedDict
 from dataclasses import replace
 from typing import Iterable, Sequence
 
-import config
-from extract.rule_config import SplitConfig, apply_token_splits
+from utils.settings import config
+from extract.role_extract.rule_config import SplitConfig, apply_token_splits
 from syntax_backend.alignment import analysis_fingerprint
 from syntax_backend.factory import build_backend
 from syntax_backend.types import (
@@ -190,5 +190,5 @@ class SyntaxService:
         return len(pending)
 
 
-# 兼容旧名：旧代码只认 SentenceTaskCache（见 extract/sentenceTable.py）。
+# 兼容旧名：旧代码只认 SentenceTaskCache（见 extract/role_extract/sentenceTable.py）。
 SyntaxServiceCache = SyntaxService

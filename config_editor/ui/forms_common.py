@@ -149,12 +149,7 @@ SELECT_SUPPORTS_TAGS = {"multiple", "with_input", "new_value_mode"} <= _SELECT_P
 _ROOT_ATTR = "_config_editor_form_roots"
 """挂在容器元素上的属性名：记录本编辑器上一次创建的根节点。"""
 
-_NOTICE_CLASSES = {
-    "info": "text-grey-7",
-    "ok": "text-positive",
-    "warn": "text-warning",
-    "error": "text-negative",
-}
+_NOTICE_KINDS = frozenset({"info", "ok", "warn", "error"})
 
 
 # ---------------------------------------------------------------------------
@@ -217,14 +212,17 @@ def section(
 ) -> Any:
     """在容器内创建可折叠分区（``ui.expansion``），返回它供调用方继续放控件。"""
     with container:
-        panel = ui.expansion(title, caption=caption, icon=icon, value=value).classes("w-full")
+        panel = ui.expansion(title, caption=caption, icon=icon, value=value).classes(
+            "w-full ce-form-section"
+        )
     return panel
 
 
 def card(container: Any) -> Any:
     """在容器内创建一张卡片并返回。"""
     with container:
-        element = ui.card().classes("w-full gap-2")
+        element = ui.card().classes("w-full gap-3 ce-field-card")
+        element.props("flat bordered")
     return element
 
 
@@ -237,17 +235,16 @@ def row_box(container: Any, *, wrap: bool = True) -> Any:
 
 def notice(container: Any, text: str, kind: str = "info") -> Any:
     """显示一行提示文字；返回标签元素，便于后续更新文本。"""
+    tone = kind if kind in _NOTICE_KINDS else "info"
     with container:
-        label = ui.label(text).classes(
-            f"text-caption {_NOTICE_CLASSES.get(kind, 'text-grey-7')}"
-        )
+        label = ui.label(text).classes(f"text-caption ce-notice ce-notice-{tone}")
     return label
 
 
 def title_label(container: Any, text: str) -> Any:
     """显示一行加粗小标题。"""
     with container:
-        label = ui.label(text).classes("text-subtitle2")
+        label = ui.label(text).classes("text-subtitle2 ce-field-title")
     return label
 
 
@@ -499,9 +496,10 @@ def tags_select(
                 value=", ".join(current),
                 on_change=handle_text,
             )
+        element.props("outlined dense")
         element.classes("w-full")
         if hint:
-            ui.label(hint).classes("text-caption text-grey-7")
+            ui.label(hint).classes("text-caption text-grey-7 ce-hint")
     return element
 
 
@@ -525,9 +523,10 @@ def multi_select(
             multiple=True,
             on_change=lambda event: on_change(normalize_tags(event.value)),
         )
+        element.props("outlined dense")
         element.classes("w-full")
         if hint:
-            ui.label(hint).classes("text-caption text-grey-7")
+            ui.label(hint).classes("text-caption text-grey-7 ce-hint")
     return element
 
 
@@ -563,9 +562,10 @@ def choice_select(
 
     with container:
         element = ui.select(option_map, label=label, value=current, on_change=handle)
+        element.props("outlined dense")
         element.classes("w-full")
         if hint:
-            ui.label(hint).classes("text-caption text-grey-7")
+            ui.label(hint).classes("text-caption text-grey-7 ce-hint")
     return element
 
 
@@ -586,9 +586,10 @@ def text_input(
 
     with container:
         element = ui.input(label=label, value=current, placeholder=placeholder, on_change=handle)
+        element.props("outlined dense")
         element.classes("w-full")
         if hint:
-            ui.label(hint).classes("text-caption text-grey-7")
+            ui.label(hint).classes("text-caption text-grey-7 ce-hint")
     return element
 
 
@@ -604,7 +605,7 @@ def toggle(
     with container:
         element = ui.switch(label, value=bool(value), on_change=lambda event: on_change(bool(event.value)))
         if hint:
-            ui.label(hint).classes("text-caption text-grey-7")
+            ui.label(hint).classes("text-caption text-grey-7 ce-hint")
     return element
 
 
@@ -631,9 +632,10 @@ def number_input(
             step=step,
             on_change=lambda event: on_change(event.value),
         )
+        element.props("outlined dense")
         element.classes("w-full")
         if hint:
-            ui.label(hint).classes("text-caption text-grey-7")
+            ui.label(hint).classes("text-caption text-grey-7 ce-hint")
     return element
 
 
@@ -659,7 +661,8 @@ def string_list_area(
             placeholder=placeholder,
             on_change=handle,
         )
+        element.props("outlined dense")
         element.classes("w-full")
         if hint:
-            ui.label(hint).classes("text-caption text-grey-7")
+            ui.label(hint).classes("text-caption text-grey-7 ce-hint")
     return element

@@ -1,0 +1,584 @@
+/* 配置编辑器专用组件样式（离线本地文件）。 */
+
+/* 页面栅格：NiceGUI 的 .nicegui-row 默认带 16px gap，会与 Quasar 百分比列宽
+   叠加后导致宽屏也换行。这里用专用 CSS Grid 固定“宽屏并排、窄屏堆叠”的布局。 */
+.ce-main-row,
+.ce-body-row {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  gap: 20px;
+}
+
+.ce-main-row {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
+}
+
+.ce-body-row {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+
+.ce-main-row > *,
+.ce-body-row > * {
+  width: auto !important;
+  max-width: none !important;
+  min-width: 0;
+}
+
+@media (min-width: 1024px) {
+  .ce-main-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  }
+}
+
+@media (min-width: 1440px) {
+  .ce-main-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 3fr);
+  }
+
+  .ce-body-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* 顶部栏 */
+.ce-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  padding: 12px 20px;
+  background: var(--ce-surface);
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius-lg);
+  box-shadow: var(--ce-shadow-sm);
+}
+
+.ce-topbar .text-h6 {
+  color: var(--ce-text);
+  font-size: 1.12rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.ce-topbar .q-btn {
+  color: var(--ce-primary);
+}
+
+/* 卡片与标题 */
+.ce-surface-card {
+  padding: 18px 20px;
+  border-radius: var(--ce-radius-lg);
+  box-shadow: var(--ce-shadow-sm);
+  transition: box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.ce-surface-card:hover {
+  border-color: var(--ce-border-strong);
+  box-shadow: var(--ce-shadow-md);
+}
+
+.ce-card-title {
+  color: var(--ce-text);
+  font-size: 0.98rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.ce-tree-card {
+  position: sticky;
+  top: 88px;
+}
+
+.ce-status-card {
+  background: linear-gradient(135deg, var(--ce-surface) 0%, var(--ce-surface-muted) 100%);
+}
+
+.ce-status-card .q-badge {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+/* 按钮：统一圆角与非大写文字，主次层级由 Quasar props 控制。 */
+.ce-app-root .q-btn,
+.ce-dialog-card .q-btn {
+  border-radius: var(--ce-radius-sm);
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.ce-app-root .q-btn--unelevated:not(.q-btn--flat):not(.bg-negative):not(.bg-positive),
+.ce-dialog-card .q-btn--unelevated:not(.q-btn--flat):not(.bg-negative):not(.bg-positive) {
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.25);
+}
+
+/* 目录树 */
+.ce-file-tree {
+  max-height: 62vh;
+  overflow: auto;
+  padding-right: 4px;
+  font-size: 0.9rem;
+}
+
+.ce-file-tree .q-tree__node-header {
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: var(--ce-radius-sm);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.ce-file-tree .q-tree__node-header:hover {
+  background: var(--ce-surface-hover);
+}
+
+.ce-file-tree .q-tree__node-header.q-tree__node--selected {
+  background: var(--ce-primary-soft);
+  color: var(--ce-primary);
+  font-weight: 600;
+}
+
+.ce-file-tree .q-tree__node-header.q-tree__node--selected .q-tree__node-header-content,
+.ce-file-tree .q-tree__node-header.q-tree__node--selected .q-icon {
+  color: var(--ce-primary);
+}
+
+.ce-file-tree .q-tree__node-header .q-icon {
+  color: var(--ce-muted);
+}
+
+.ce-file-tree .q-tree__children {
+  padding-left: 16px;
+}
+
+.ce-create-entry {
+  margin-top: 12px;
+  border-radius: var(--ce-radius-sm);
+}
+
+.ce-create-dialog {
+  min-width: min(520px, 92vw);
+}
+
+.ce-section-title {
+  margin-top: 4px;
+}
+
+/* 输入框与提示：只定制普通态的圆角与边框，保留 Quasar 原生悬停、
+   聚焦、错误和禁用状态反馈。 */
+.ce-app-root .q-field--outlined .q-field__control:before,
+.ce-dialog-card .q-field--outlined .q-field__control:before {
+  border-radius: var(--ce-radius-sm);
+}
+
+.ce-app-root
+  .q-field--outlined:not(.q-field--error):not(.q-field--disabled):not(.q-field--highlighted)
+  .q-field__control:not(:hover):before,
+.ce-dialog-card
+  .q-field--outlined:not(.q-field--error):not(.q-field--disabled):not(.q-field--highlighted)
+  .q-field__control:not(:hover):before {
+  border-color: var(--ce-border-strong);
+}
+
+.ce-hint {
+  margin-top: 2px;
+  color: var(--ce-muted) !important;
+  line-height: 1.5;
+}
+
+.ce-notice {
+  display: block;
+  padding: 8px 12px;
+  border-left: 3px solid var(--ce-border-strong);
+  border-radius: var(--ce-radius-sm);
+  background: var(--ce-surface-muted);
+  line-height: 1.55;
+}
+
+.ce-notice-info {
+  border-left-color: var(--ce-primary);
+  background: var(--ce-primary-soft);
+  color: var(--ce-text) !important;
+}
+
+.ce-notice-ok {
+  border-left-color: var(--ce-ok);
+  background: var(--ce-ok-bg);
+  color: var(--ce-ok) !important;
+}
+
+.ce-notice-warn {
+  border-left-color: var(--ce-warning);
+  background: var(--ce-warning-bg);
+  color: var(--ce-warning) !important;
+}
+
+.ce-notice-error {
+  border-left-color: var(--ce-danger);
+  background: var(--ce-danger-bg);
+  color: var(--ce-danger) !important;
+}
+
+/* 表单分组与折叠分区 */
+.ce-field-card {
+  padding: 14px 16px;
+  background: var(--ce-surface-muted);
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius);
+  box-shadow: none;
+}
+
+.ce-field-title {
+  color: var(--ce-text);
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.ce-form-section {
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius);
+  background: var(--ce-surface);
+  overflow: hidden;
+  box-shadow: var(--ce-shadow-sm);
+}
+
+.ce-form-section .q-item {
+  min-height: 44px;
+  padding: 8px 14px;
+}
+
+.ce-form-section .q-expansion-item__content {
+  padding: 6px 16px 16px;
+  border-top: 1px solid var(--ce-border);
+}
+
+/* 源码编辑器与提示词文本域 */
+.ce-code-editor {
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius);
+  overflow: hidden;
+  background: var(--ce-surface);
+}
+
+.ce-code-editor .cm-editor {
+  height: 100%;
+}
+
+.ce-prompt-area .q-field__control {
+  border-radius: var(--ce-radius);
+}
+
+.ce-prompt-area textarea {
+  font-family: var(--ce-mono);
+  line-height: 1.65;
+}
+
+/* 对话框 */
+.ce-dialog-card {
+  padding: 22px 24px;
+  border-radius: var(--ce-radius-lg);
+  border: 1px solid var(--ce-border);
+  box-shadow: var(--ce-shadow-lg);
+}
+
+.ce-dialog-title {
+  color: var(--ce-text);
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.ce-prompt-hint {
+  margin-bottom: 2px;
+}
+
+/* 判定表矩阵 */
+.ce-matrix-scroll {
+  width: 100%;
+  overflow: auto;
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius);
+  max-height: 68vh;
+  background: var(--ce-surface);
+  box-shadow: var(--ce-shadow-sm);
+}
+
+table.ce-matrix {
+  border-collapse: collapse;
+  width: max-content;
+  min-width: 100%;
+  font-size: 0.82rem;
+}
+
+table.ce-matrix th,
+table.ce-matrix td {
+  border: 1px solid var(--ce-border);
+  padding: 6px 8px;
+  text-align: center;
+  vertical-align: middle;
+  min-width: 64px;
+}
+
+table.ce-matrix thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--ce-primary-soft);
+  cursor: pointer;
+}
+
+table.ce-matrix .ce-row-header {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--ce-surface-muted);
+  cursor: pointer;
+  min-width: 76px;
+}
+
+table.ce-matrix .ce-corner {
+  position: sticky;
+  left: 0;
+  top: 0;
+  z-index: 3;
+  background: var(--ce-matrix-corner);
+}
+
+table.ce-matrix .ce-selected {
+  background: var(--ce-primary-soft) !important;
+  outline: 2px solid var(--ce-primary);
+  outline-offset: -2px;
+}
+
+table.ce-matrix tr.ce-selected-row td,
+table.ce-matrix td.ce-selected-row {
+  background: var(--ce-selected-bg);
+}
+
+table.ce-matrix td.ce-selected-col {
+  background: var(--ce-selected-bg);
+}
+
+table.ce-matrix .ce-diagonal-cell {
+  background: var(--ce-surface-hover);
+}
+
+.ce-diagonal {
+  display: inline-block;
+  width: 100%;
+  padding: 4px 0;
+  color: var(--ce-muted);
+  font-weight: 600;
+  cursor: not-allowed;
+  user-select: none;
+}
+
+.ce-cell-select {
+  min-width: 76px;
+  margin: 0 auto;
+}
+
+.ce-cell-select .q-field__control {
+  border-radius: var(--ce-radius-sm);
+}
+
+table.ce-matrix .ce-conflict-cell {
+  background: var(--ce-danger-bg);
+  box-shadow: inset 0 0 0 2px var(--ce-danger);
+}
+
+.ce-counterpart-conflict {
+  display: block;
+  margin-top: 2px;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+.ce-counterpart-hint {
+  display: block;
+  margin-top: 2px;
+  line-height: 1.2;
+}
+
+.ce-warning-box {
+  border: 1px solid var(--ce-warning-border);
+  background: var(--ce-warning-bg);
+  border-radius: var(--ce-radius);
+  padding: 10px 14px;
+}
+
+.ce-selection-info {
+  background: var(--ce-surface-muted);
+  border-left: 3px solid var(--ce-primary);
+  border-radius: var(--ce-radius-sm);
+  padding: 6px 10px;
+}
+
+.ce-empty-matrix {
+  padding: 10px 12px;
+  border: 1px dashed var(--ce-border-strong);
+  border-radius: var(--ce-radius-sm);
+}
+
+/* 可折叠规则/变体 */
+.ce-rule-expansion,
+.ce-variant-expansion {
+  border: 1px solid var(--ce-border) !important;
+  border-radius: var(--ce-radius);
+  background: var(--ce-surface);
+  box-shadow: var(--ce-shadow-sm);
+}
+
+.ce-rule-expansion {
+  margin-top: 10px;
+}
+
+.ce-variant-expansion {
+  margin-top: 8px;
+  border-left: 3px solid var(--ce-primary) !important;
+  padding-left: 4px;
+}
+
+/* 说明文档入口（打开独立 HTML 标签页） */
+.ce-doc-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid var(--ce-border-strong);
+  border-radius: var(--ce-radius-sm);
+  background: var(--ce-surface);
+  color: var(--ce-primary) !important;
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1;
+  text-decoration: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.ce-doc-link:hover,
+.ce-doc-link:focus-visible {
+  background: var(--ce-primary-soft);
+  border-color: var(--ce-primary);
+  text-decoration: none;
+}
+
+.ce-doc-missing {
+  display: inline-block;
+  padding: 6px 10px;
+  border: 1px dashed var(--ce-border-strong);
+  border-radius: var(--ce-radius-sm);
+  background: var(--ce-surface-muted);
+}
+
+/* 窄屏 */
+@media (max-width: 900px) {
+  .nicegui-content {
+    padding: 12px;
+  }
+
+  .ce-topbar {
+    position: static;
+  }
+
+  .ce-tree-card {
+    position: static;
+  }
+
+  .ce-file-tree {
+    max-height: 34vh;
+  }
+
+  table.ce-matrix th,
+  table.ce-matrix td {
+    min-width: 56px;
+    padding: 3px 4px;
+  }
+
+  .ce-cell-select {
+    min-width: 64px;
+  }
+}
+
+/* 覆盖 Quasar 的默认亮色工具类，保证暗色模式下按钮、文字与表单仍清晰可读。 */
+@layer overrides {
+  body.body--dark .bg-primary {
+    background: var(--ce-primary) !important;
+    color: var(--ce-on-accent) !important;
+  }
+
+  body.body--dark .text-primary {
+    color: var(--ce-primary) !important;
+  }
+
+  body.body--dark .text-grey-7,
+  body.body--dark .text-grey-8,
+  body.body--dark .text-grey-9 {
+    color: var(--ce-muted) !important;
+  }
+
+  body.body--dark .q-card,
+  body.body--dark .q-dialog .q-card,
+  body.body--dark .q-menu {
+    background: var(--ce-surface);
+    color: var(--ce-text);
+    border-color: var(--ce-border);
+  }
+
+  body.body--dark .q-item,
+  body.body--dark .q-field__label,
+  body.body--dark .q-field__native,
+  body.body--dark .q-field__input,
+  body.body--dark .q-field__prefix,
+  body.body--dark .q-field__suffix,
+  body.body--dark .q-expansion-item__label {
+    color: var(--ce-text);
+  }
+
+  body.body--dark .q-field--outlined .q-field__control:before {
+    border-color: var(--ce-border-strong);
+  }
+
+  body.body--dark .q-field__control,
+  body.body--dark .q-field__native,
+  body.body--dark .q-field__input {
+    color: var(--ce-text);
+  }
+
+  body.body--dark .q-btn--flat {
+    color: var(--ce-primary);
+  }
+
+  body.body--dark .q-btn.bg-negative {
+    background: var(--ce-danger) !important;
+    color: #2a1111 !important;
+  }
+
+  body.body--dark .q-btn.bg-positive {
+    background: var(--ce-ok) !important;
+    color: #0c2417 !important;
+  }
+
+  body.body--dark .q-badge.bg-positive {
+    background: var(--ce-ok) !important;
+    color: #0c2417 !important;
+  }
+
+  body.body--dark .q-badge.bg-warning {
+    background: var(--ce-warning) !important;
+    color: #2a2008 !important;
+  }
+
+  body.body--dark .q-badge.bg-negative {
+    background: var(--ce-danger) !important;
+    color: #2a1111 !important;
+  }
+
+  body.body--dark .q-checkbox__inner--truthy,
+  body.body--dark .q-toggle__inner--truthy {
+    color: var(--ce-primary);
+  }
+}

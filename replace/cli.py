@@ -5,16 +5,24 @@
 """
 
 import argparse
+import sys
+from pathlib import Path
 
-import config
-from corpus_metadata import (
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.settings import config
+from utils.corpus.corpus_metadata import (
     CORPUS_TYPE_ALIASES,
     CORPUS_TYPE_DIRS,
     DEFAULT_CORPUS_TYPE,
-    PAIR_CORPORA,
+    ProfileError,
+    default_pairs_filename,
+    discover_profiles,
+    load_profile_metadata,
     normalize_corpus_type,
 )
-from filter_funcs import DEFAULT_MODE, DEFAULT_SEED, LIMIT_MODES, REFERENCE_LEVELS
+from utils.corpus.filter_funcs import DEFAULT_MODE, DEFAULT_SEED, LIMIT_MODES, REFERENCE_LEVELS
 
 DESCRIPTION = (
     "语料替换阶段：原句及三元组 → 机械替换 → 检查替换句 → 一行一个句对。\n\n"
@@ -22,7 +30,7 @@ DESCRIPTION = (
 )
 
 EPILOG = """用法：
-    python -m replace --corpus results/location_corpus.jsonl --corpus-type 方位词 --out-file results/location_pairs.jsonl
+    python -m replace --corpus results/location_corpus.jsonl --corpus-type localization --out-file results/location_pairs.jsonl
 
 限额抽样（X 为送入替换的可用原句数）：
     python -m replace --corpus ... --limit 500                          # 按顺序取前 500 条
@@ -57,20 +65,41 @@ def _non_negative_int(value: str) -> int:
 
 
 def _corpus_type(value: str) -> str:
-    """把 normalize_corpus_type 的 ValueError 转成 argparse 可读的错误提示。"""
+    """把类型规范化并校验配置目录存在/元数据合法（保留原始输入的别名冲突检查）。"""
     try:
-        return normalize_corpus_type(value)
+        canonical = normalize_corpus_type(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from None
+    try:
+        load_profile_metadata(config._PROJECT_ROOT, value)
+    except (ProfileError, ValueError) as exc:
+        available = "、".join(discover_profiles(config._PROJECT_ROOT)) or "（无）"
+        raise argparse.ArgumentTypeError(
+            f"语料类型 {value!r} 不可用：{exc}；当前可用配置目录：{available}；"
+            f"内置目录与兼容别名：{_corpus_type_help()}"
+        ) from None
+    return canonical
 
 
 def _corpus_type_help() -> str:
     groups = []
     for kind in CORPUS_TYPE_DIRS:
         aliases = sorted(alias for alias, target in CORPUS_TYPE_ALIASES.items() if target == kind)
-        suffix = f"（默认；别名 {'/'.join(aliases)}）" if kind == DEFAULT_CORPUS_TYPE else f"（别名 {'/'.join(aliases)}）"
+        suffix = f"（默认；兼容别名 {'/'.join(aliases)}）" if kind == DEFAULT_CORPUS_TYPE else f"（兼容别名 {'/'.join(aliases)}）"
         groups.append(f"{kind}{suffix}")
     return "；".join(groups)
+
+
+def _validate_corpus_type_profile(parser: argparse.ArgumentParser, corpus_type: str) -> None:
+    """--corpus-type 指向的配置目录必须存在且元数据合法（不静默回退）。"""
+    try:
+        load_profile_metadata(config._PROJECT_ROOT, corpus_type)
+    except (ProfileError, ValueError) as exc:
+        available = "、".join(discover_profiles(config._PROJECT_ROOT)) or "（无）"
+        parser.error(
+            f"语料类型 {corpus_type!r} 不可用：{exc}；当前可用配置目录：{available}；"
+            f"内置目录与兼容别名：{_corpus_type_help()}"
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -82,23 +111,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--corpus", required=True, help="提取阶段的原句 JSONL（不能已经是句对）")
     parser.add_argument(
-        "--corpus-type", default=DEFAULT_CORPUS_TYPE, metavar="类型", type=_corpus_type,
-        help=f"语料类型：{_corpus_type_help()}；英文别名不区分大小写。"
-             f"决定读取 config_files/ 下哪组替换与检查规则，以及默认输出文件名",
+        "--corpus-type", default=DEFAULT_CORPUS_TYPE, metavar="配置目录", type=_corpus_type,
+        help=f"语料类型对应的配置目录名：{_corpus_type_help()}，也可填 config_files/ 下的自定义目录名；"
+             f"英文别名不区分大小写。决定读取 config_files/<目录>/ 下的跨模块 alter_rules.json5 与 "
+             f"extract/annotate 检查材料，以及默认输出文件名",
     )
     parser.add_argument(
         "--out-file", default=None,
-        help=f"句对 JSONL；默认项目根目录 results/ 下的 {PAIR_CORPORA['方位词']}（方位词）"
-             f"或 {PAIR_CORPORA['趋向动词']}（趋向动词）",
+        help=f"句对 JSONL；默认项目根目录 results/ 下：{DEFAULT_CORPUS_TYPE} 为 "
+             f"{default_pairs_filename(DEFAULT_CORPUS_TYPE)}，direction 为 "
+             f"{default_pairs_filename('direction')}，自定义目录为 <目录名>_pairs.jsonl",
     )
     parser.add_argument(
         "--alter-rules", default=None,
         help="覆盖本语料类型的机械替换规则表；省略时读取 "
-             "config_files/<localization|direction>/alter_rules.json5",
+             "config_files/<配置目录>/alter_rules.json5",
     )
     parser.add_argument(
         "--model", default=config.SCREEN_MODEL,
-        help=f"句法语义、空间义检查的模型配置名（model_config/api_keys.json 里的键），默认 {config.SCREEN_MODEL}",
+        help=f"句法语义、空间义检查的模型配置名（model_config/models.json 里的键），默认 {config.SCREEN_MODEL}",
     )
     parser.add_argument(
         "--workers", type=int, default=None,
@@ -162,6 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
 def parse_args(argv=None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(argv)
+    _validate_corpus_type_profile(parser, args.corpus_type)
     if args.reference_file is not None:
         if args.limit_mode not in (None, "aligned"):
             parser.error("--reference-file 不能与 --limit-mode sequential/random/proportional 同时使用")

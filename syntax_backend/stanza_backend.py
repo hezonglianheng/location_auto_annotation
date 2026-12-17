@@ -52,8 +52,7 @@ class StanzaBackend:
         if self.settings.language_explicit:
             raw = self.settings.language_tag or self.settings.iso_language
             if raw:
-                import language_check
-
+                from utils.corpus import language_check
                 expected_language = language_check.stanza_language_code(raw)
         if model_dir:
             # 首次真正需要模型时才检查/补齐；仅导入或 --help 不会触发下载。
@@ -131,16 +130,25 @@ class StanzaBackend:
         units: list[TokenizedSentence] = []
         for block in blocks:
             document = self.pipeline.process(block.text, processors=["tokenize"])
+            prepared = []
             for sentence_no, sentence in enumerate(document.sentences):
                 raw_tokens = [
                     token
                     for token in sentence.tokens
                     if token.end_char > token.start_char
                 ]
-                if not raw_tokens:
-                    continue
-                sentence_start = int(raw_tokens[0].start_char)
-                sentence_end = int(raw_tokens[-1].end_char)
+                if raw_tokens:
+                    prepared.append((sentence_no, raw_tokens))
+            previous_end = 0
+            for prepared_index, (sentence_no, raw_tokens) in enumerate(prepared):
+                # 与 spaCy 后端同一口径：首句含前导空白、末句含尾部空白，
+                # 中间空白归后一句；不丢原文任何字符。
+                sentence_start = 0 if prepared_index == 0 else previous_end
+                token_end = int(raw_tokens[-1].end_char)
+                sentence_end = (
+                    len(block.text) if prepared_index == len(prepared) - 1 else token_end
+                )
+                previous_end = sentence_end
                 tokens = tuple(
                     LexicalToken(
                         text=block.text[token.start_char : token.end_char],

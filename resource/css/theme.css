@@ -1,0 +1,127 @@
+/* 配置编辑器基础主题：本地离线样式，不依赖 CDN。 */
+:root,
+html[data-ce-theme="light"] {
+  --ce-bg: #f5f7fa;
+  --ce-surface: #ffffff;
+  --ce-surface-muted: #f8fafc;
+  --ce-surface-hover: #f1f5f9;
+  --ce-border: #d8dee9;
+  --ce-border-strong: #cbd5e1;
+  --ce-text: #1f2933;
+  --ce-muted: #5c6b7a;
+  --ce-primary: #2563eb;
+  --ce-primary-hover: #1d4ed8;
+  --ce-primary-soft: #eff6ff;
+  --ce-on-accent: #ffffff;
+  --ce-warning: #854d0e;
+  --ce-warning-bg: #fff8e1;
+  --ce-warning-border: #e3c56b;
+  --ce-danger: #b42318;
+  --ce-danger-bg: #fef3f2;
+  --ce-ok: #166534;
+  --ce-ok-bg: #ecfdf3;
+  --ce-matrix-corner: #e6edf5;
+  --ce-selected-bg: #f1f7fd;
+  --ce-code-bg: #f8fafc;
+  --ce-code-token: #1f2933;
+  --ce-radius-sm: 6px;
+  --ce-radius: 10px;
+  --ce-radius-lg: 14px;
+  --ce-shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --ce-shadow-md: 0 4px 12px rgba(16, 24, 40, 0.08);
+  --ce-shadow-lg: 0 20px 45px rgba(16, 24, 40, 0.16);
+  --ce-mono: "Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", monospace;
+}
+
+html[data-ce-theme="dark"],
+html[data-ce-theme="dark"] body,
+body.body--dark {
+  color-scheme: dark;
+  --ce-bg: #0d1117;
+  --ce-surface: #161b22;
+  --ce-surface-muted: #1c232d;
+  --ce-surface-hover: #253040;
+  --ce-border: #303a48;
+  --ce-border-strong: #465366;
+  --ce-text: #e6edf3;
+  --ce-muted: #a8b3c2;
+  --ce-primary: #7cb3ff;
+  --ce-primary-hover: #a3c9ff;
+  --ce-primary-soft: #1b2d47;
+  --ce-on-accent: #0b1220;
+  --ce-warning: #f4d58d;
+  --ce-warning-bg: #332914;
+  --ce-warning-border: #7a5e22;
+  --ce-danger: #ffaaa2;
+  --ce-danger-bg: #3a1d1d;
+  --ce-ok: #8be0ad;
+  --ce-ok-bg: #163224;
+  --ce-matrix-corner: #243044;
+  --ce-selected-bg: #203652;
+  --ce-code-bg: #111720;
+  --ce-code-token: #e6edf3;
+  --ce-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --ce-shadow-md: 0 4px 14px rgba(0, 0, 0, 0.4);
+  --ce-shadow-lg: 0 20px 45px rgba(0, 0, 0, 0.55);
+}
+
+/* 与 Quasar 语义色保持一致，避免局部组件仍使用默认主题色。 */
+body.body--light,
+body.body--dark {
+  --q-primary: #2563eb;
+  --q-secondary: #64748b;
+  --q-accent: #7c3aed;
+  --q-positive: #15803d;
+  --q-negative: #dc2626;
+  --q-warning: #b45309;
+  --q-info: #0369a1;
+}
+
+body.body--dark {
+  --q-primary: #7cb3ff;
+  --q-secondary: #94a3b8;
+  --q-accent: #b79cff;
+  --q-positive: #56c785;
+  --q-negative: #f87171;
+  --q-warning: #f0b45a;
+  --q-info: #5eb7e8;
+}
+
+html,
+body {
+  color-scheme: light;
+  background: var(--ce-bg);
+  color: var(--ce-text);
+  font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB",
+    system-ui, sans-serif;
+}
+
+html[data-ce-theme="dark"],
+html[data-ce-theme="dark"] body,
+body.body--dark {
+  color-scheme: dark;
+  background: var(--ce-bg);
+  color: var(--ce-text);
+}
+
+.nicegui-content {
+  padding: 20px 24px;
+}
+
+.q-card {
+  background: var(--ce-surface);
+  border: 1px solid var(--ce-border);
+  border-radius: var(--ce-radius);
+  box-shadow: var(--ce-shadow-sm);
+}
+
+.ce-app-root {
+  max-width: 1800px;
+  margin: 0 auto;
+}
+
+.ce-help-text {
+  color: var(--ce-muted);
+  line-height: 1.65;
+  font-size: 0.875rem;
+}

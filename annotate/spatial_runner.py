@@ -4,7 +4,7 @@
 
 语料提取见 extract/sentence_extract.py，机械替换及两侧检查见 replace/sentence_replace.py。
 正式 pair/synonym/all_in_one 图只消费替换阶段的句对，不展开候选、不重新筛选、不准备句法证据。
-原句和替换句各用自己的关注词与三元组，特征/图式示例从 config_files/<语料类型>/<步骤>_examples.json5 按词选择。
+原句和替换句各用自己的关注词与三元组，特征/图式示例从 config_files/<语料类型>/annotate/<步骤>_examples.json5 按词选择。
 single/alter_check 保留为显式诊断图，不是正式句对标注入口。
 
 默认输入：results/location_pairs.jsonl（方位词）、results/direction_pairs.jsonl（趋向动词）。
@@ -34,8 +34,14 @@ sequential（默认，按文件顺序）、random（随机 X 条，需 --seed）
 
 --models 保留模型独立执行与加权投票，缺票及平票转人工复核。--batch auto 优先使用原生 Batch，
 不可用时明确回退同步；native 不允许回退。批处理仅包含特征、图式和判定波次，查表优先级不变。
-完整命令与服务器迁移注意事项见 .docs/stage-migration.md。
+完整命令与服务器迁移注意事项见 instructions/archive/stage-migration.md。
 """
+
+import sys
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 if __name__ == "__main__":
     # 直接运行实现模块时也先走轻量 CLI，--help 不会触发下面的 LTP/torch 导入。
@@ -44,21 +50,19 @@ if __name__ == "__main__":
 
 import json
 import os
-import sys
 import tempfile
 import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 
-import agent_log
-import agents as agent_factory
-import batch_inference as bi
-import config
-import sync_cache
+from utils.agent import agent_log
+from utils.agent import agents as agent_factory
+from utils.agent import batch_inference as bi
+from utils.settings import config
+from utils.agent import sync_cache
 from replace import corpus_pairs as cp
-import file_paths
+from utils.pipeline import file_paths
 from annotate import limit_sampler as ls
 from annotate import material_paths
 from annotate import spatial_agents as sa
@@ -67,11 +71,17 @@ from annotate import spatial_tools as st
 from annotate import token_usage as tu
 from annotate import voting
 from annotate.cli_constants import DEFAULT_MODEL, FORMAL_GRAPHS
-import temperature_policy as tp
-
+from utils.agent import temperature_policy as tp
+from utils.corpus.corpus_metadata import (
+    ProfileError,
+    default_annotated_filename,
+    default_corpus_filename,
+    default_pairs_filename,
+    load_profile_metadata,
+)
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CORPUS = _PROJECT_ROOT / "results" / st.CORPUS_TYPE_CORPORA[st.DEFAULT_CORPUS_TYPE]
-"""默认语料：默认语料类型（方位词）的那一份。按类型取用见 st.CORPUS_TYPE_CORPORA"""
+DEFAULT_CORPUS = _PROJECT_ROOT / "results" / default_corpus_filename(st.DEFAULT_CORPUS_TYPE)
+"""默认语料：默认配置目录（localization）的那一份。按目录取用见 default_corpus_filename"""
 
 
 # --------------------------------------------------------------------------
@@ -336,12 +346,16 @@ def _warn_corpus_type_mismatch(corpus_path: Path, corpus_type: str) -> None:
     name = corpus_path.name
     if name.startswith("sampled_"):
         name = name[len("sampled_") :]
-    others = {corpus: kind for kind, corpus in st.CORPUS_TYPE_CORPORA.items() if kind != corpus_type}
+    others = {
+        default_corpus_filename(kind): kind
+        for kind in st.CORPUS_TYPE_CORPORA
+        if kind != corpus_type
+    }
     other_kind = others.get(name)
     if other_kind:
         print(
-            f"警告：语料文件名 {corpus_path.name} 像是{other_kind}语料，但本次类型是{corpus_type}"
-            f"（只由 --corpus-type 决定，不按文件名推断）；若确实是{other_kind}语料，"
+            f"警告：语料文件名 {corpus_path.name} 像是 {other_kind} 目录的语料，但本次配置目录是 {corpus_type}"
+            f"（只由 --corpus-type 决定，不按文件名推断）；若确实要用 {other_kind}，"
             f"请加 --corpus-type {other_kind}"
         )
 
@@ -658,7 +672,9 @@ def _reference_inputs(args) -> tuple[Path, ...]:
 
 def _material_inputs(args, corpus_type: str) -> tuple[Path, ...]:
     """标注实际读取的配置表、示例与提示语；诊断图的 --alter-rules 也在内。"""
-    paths = list(material_paths.annotation_material_paths(corpus_type))
+    paths = list(material_paths.annotation_material_paths(
+        corpus_type, root=Path(config._PROJECT_ROOT)
+    ))
     alter_rules = getattr(args, "alter_rules", None)
     if alter_rules:
         paths.append(Path(alter_rules))
@@ -747,8 +763,16 @@ def _build_model_agents(args, spec: sg.GraphSpec, corpus_type: str, model_key: s
         ),
         allow_structured_retry=getattr(args, "allow_retry", None),
     )
-    for agent in agents.values():
-        agent.warm()
+    # 纯原生批处理（--batch native 且该模型确实有原生入口）时，同步客户端永远不会被
+    # 用到：提前 warm() 只是白读一次同步凭据。只配了 batch.credential、没配同步凭据的
+    # 模型会因此在这里失败——而这恰恰是一个完全合法的纯批处理配置。
+    strict_native = (
+        getattr(args, "batch", "off") == "native"
+        and bi.batch_profile(model_key).enabled
+    )
+    if not strict_native:
+        for agent in agents.values():
+            agent.warm()
     return agents
 
 
@@ -811,8 +835,11 @@ def _sync_sanitizer(model_key: str):
     return lambda value: sync_cache.sanitize_result(value, secrets)
 
 
-def _validate_multi_model_outputs(args, spec, corpus_path, out_path: Path, model_names: list[str]) -> None:
+def _validate_multi_model_outputs(
+    args, spec, corpus_path, out_path: Path, model_names: list[str], corpus_type: str | None = None
+) -> None:
     """在日志/模型/文件创建之前，同表检查最终结果、所有原始结果及其附属路径。"""
+    corpus_type = st.normalize_corpus_type(corpus_type if corpus_type is not None else args.corpus_type)
     raw_paths = voting.model_output_paths(out_path, model_names)[1]
     main_outputs = []
     for path in (out_path, *raw_paths.values()):
@@ -830,7 +857,7 @@ def _validate_multi_model_outputs(args, spec, corpus_path, out_path: Path, model
             if sync_path is not None:
                 sidecars.extend(sync_cache.sidecar_paths(sync_path))
     file_paths.validate_output_paths(
-        [corpus_path, *_reference_inputs(args), *_material_inputs(args, args.corpus_type)],
+        [corpus_path, *_reference_inputs(args), *_material_inputs(args, corpus_type)],
         main_outputs + sidecars,
     )
     for path in main_outputs + sidecars:
@@ -948,7 +975,7 @@ def _execute_run(
             _print_config_tables(agents)
             # 关注词表推得出来吗：推不出来（筛选配置改名、取词表的前缀对不上）就该在这里报，
             # 而不是等每条记录都静默回落成 match_tree[0]
-            print("关注词表：" + "；".join(f"{kind} {len(words)} 个" for kind, words in st.load_focus_vocab().items()))
+            print("关注词表：" + "；".join(f"{kind} {len(words)} 个" for kind, words in st.load_focus_vocab(corpus_type).items()))
             if args.no_pairs_csv:
                 print("成对信息 csv：本次不导出（--no-pairs-csv）")
             elif spec.csv_columns:
@@ -1185,7 +1212,7 @@ def _run_multi_model(
     stage_start 的 output_file 区分；这样一次 --models 只会留下一个时间戳、两份文件，
     不必在 log/ 里按模型再拼文件名。
     """
-    _validate_multi_model_outputs(args, spec, corpus_path, Path(out_path), model_names)
+    _validate_multi_model_outputs(args, spec, corpus_path, Path(out_path), model_names, corpus_type)
     log = _start_agent_log(
         args,
         spec,
@@ -1402,7 +1429,7 @@ def _run_multi_model_impl(
 
     first_agents = agents_by_model[model_names[0]]
     _print_config_tables(first_agents)
-    print("关注词表：" + "；".join(f"{kind} {len(words)} 个" for kind, words in st.load_focus_vocab().items()))
+    print("关注词表：" + "；".join(f"{kind} {len(words)} 个" for kind, words in st.load_focus_vocab(corpus_type).items()))
     if args.no_pairs_csv:
         print("成对信息 csv：本次不导出（--no-pairs-csv）")
     elif spec.csv_columns:
@@ -1595,6 +1622,17 @@ def run(args) -> None:
         _print_graphs()
         return
 
+    # 配置目录必须存在且元数据合法：在解析语料、读取模型配置、写任何文件之前校验。
+    # --print-prompt 也走这里，缺失或别名冲突不会回退到其他配置。
+    project_root = Path(config._PROJECT_ROOT)
+    raw_corpus_type = args.corpus_type
+    corpus_type = st.normalize_corpus_type(raw_corpus_type)
+    try:
+        # 用原始输入校验，保留 resolve_profile 对旧别名冲突目录的拒绝（不回退到其他配置）。
+        load_profile_metadata(project_root, raw_corpus_type if raw_corpus_type else corpus_type)
+    except (ProfileError, ValueError) as exc:
+        raise SystemExit(f"错误：{exc}") from exc
+
     selected_models = list(args.models) if args.models else [args.model]
     if len(set(selected_models)) != len(selected_models):
         raise SystemExit("错误：--models 里有重复的模型配置名")
@@ -1604,21 +1642,22 @@ def run(args) -> None:
     if multi_model and args.no_llm and not args.print_prompt:
         raise SystemExit("错误：--models 多模型投票必须有模型判定，不能与 --no-llm 同用")
     # args.corpus_type 已被 argparse 规范化（None 仍是 None），这里才落默认值：
-    # 落到 None 上就分不清「没指定」与「显式指定方位词」，启动打印要说出类型是哪来的
-    corpus_type = st.normalize_corpus_type(args.corpus_type)
-    corpus_path = (
-        Path(args.corpus)
-        if args.corpus
-        else _PROJECT_ROOT / "results" / st.CORPUS_TYPE_CORPORA[corpus_type]
-    )
+    # 落到 None 上就分不清「没指定」与「显式指定」，启动打印要说出类型是哪来的
+    spec = sg.get_graph(args.graph)
+    if args.corpus:
+        corpus_path = Path(args.corpus)
+    else:
+        default_name = (
+            default_pairs_filename(corpus_type)
+            if spec.name in FORMAL_GRAPHS
+            else default_corpus_filename(corpus_type)
+        )
+        corpus_path = project_root / "results" / default_name
     print(f"语料类型：{corpus_type}（{'--corpus-type' if args.corpus_type else '默认'}）")
-    print(f"配置目录：config_files/{st.CORPUS_TYPE_DIRS[corpus_type]}/")
+    print(f"配置目录：config_files/{corpus_type}/")
     _warn_corpus_type_mismatch(corpus_path, corpus_type)
 
-    spec = sg.get_graph(args.graph)
     if spec.name in FORMAL_GRAPHS:
-        if not args.corpus:
-            corpus_path = _PROJECT_ROOT / "results" / cp.PAIR_CORPORA[corpus_type]
         if args.all_candidates:
             print("提示：--all-candidates 为旧命令兼容参数；现在一行一个合格句对，不再展开候选。")
         if args.no_syntax or args.batch_inference:
@@ -1664,8 +1703,11 @@ def run(args) -> None:
             cfg = agent_factory.load_model_config(name)
             weights[name] = voting.normalize_weight(cfg.get(voting.VOTING_WEIGHT_FIELD), model_name=name)
 
-    out_dir = Path(args.out_dir) if args.out_dir else _PROJECT_ROOT / "results" / spec.prefix
-    out_path = Path(args.out_file) if args.out_file else st.build_output_path(out_dir, prefix=spec.prefix)
+    if args.out_file:
+        out_path = Path(args.out_file)
+    else:
+        out_dir = Path(args.out_dir) if args.out_dir else project_root / "results"
+        out_path = out_dir / default_annotated_filename(corpus_type)
 
     if multi_model:
         _run_multi_model(args, spec, corpus_type, corpus_path, records, out_path, selected_models, weights)

@@ -7,7 +7,7 @@ LTP/torch/langchain（本机实测约 3 分钟），而 --help 只需要这些�
 """
 
 DEFAULT_MODEL = "deepseek-flash"
-"""默认模型配置名（model_config/api_keys.json 里的键）"""
+"""默认模型配置名（model_config/models.json 里的键）"""
 
 FORMAL_GRAPHS = ("pair", "synonym", "all_in_one")
 """正式标注图；诊断图（single/alter_check）不支持抽样对齐、--print-prompt 等"""

@@ -235,8 +235,7 @@ def _project_config():
         if str(ROOT_DIR) not in sys.path:
             # 直接执行脚本时 sys.path[0] 是板块目录，需要把仓库根目录加入。
             sys.path.insert(0, str(ROOT_DIR))
-        import config
-
+        from utils.settings import config
         PROJECT_CONFIG = config
     return PROJECT_CONFIG
 

@@ -22,11 +22,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any, Iterable
 
-import file_paths
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from utils.pipeline import file_paths
 _META_FIELDS = (
     "source",
     "qid",
@@ -88,8 +91,8 @@ def convert_row(row: Any, index: int) -> dict:
     return {
         "id": record_id,
         "pair": {
-            "a": {"sentence": sentence_a.strip()},
-            "b": {"sentence": sentence_b.strip()},
+            "a": {"sentence": sentence_a},
+            "b": {"sentence": sentence_b},
         },
         "judgement": judgement,
         "reference_meta": {field: row[field] for field in _META_FIELDS if field in row},

@@ -53,15 +53,15 @@
     JudgeAgent().run(a, b, sa, sb, fa, fb, focus)          # 只做判定
 
 跑批会把语料类型经 build_agents(corpus_type=...) **构造期**注入每个 agent：四张配置表按类型
-分成 config_files/localization/（方位词）与 config_files/direction/（趋向动词）两组，
+分组（config_files/<类型>/annotate/ 与类型根部的跨模块 alter_rules.json5，见 spatial_tools.config_path），
 agent 据此选目录；同一条信息也会写进 user message（见 head_block），因为模型要按本类词的表
 来判断（schema 名与特征类别都与之对应）。类型不在构造后改——它是跑批级常量。
 
 依赖关系：spatial_runner → spatial_graphs → spatial_agents → spatial_tools / agents。
 
 每个 agent 的 system_prompt 正文外置在 system_prompt/<模块>/ 下（标注链路在 system_prompt/annotate/），
-按链路和步骤命名（维护索引见 system_prompt/README.md），构造 agent 时读取（见 utils.read_prompt；
-含 {{占位符}} 的模板由 utils.render_prompt 渲染）。reality / semantic 两步的判据与语料筛选共用
+按链路和步骤命名（维护索引见 instructions/system_prompt/README.md），构造 agent 时读取（见 prompt_reading.read_prompt；
+含 {{占位符}} 的模板由 prompt_reading.render_prompt 渲染）。reality / semantic 两步的判据与语料筛选共用
 system_prompt/extract/judgement_criteria.txt（见 sentence_screening）；新语料直接读记录里的 screening 判定，
 不重复调用模型。config_files/<类型目录>/extractable.txt 是 extractable 判据片段，由该模板的
 {{extractable}} 在筛选步骤注入；正式 pair/all-in-one 不再运行 reality/semantic，仅诊断图保留这些 agent。
@@ -75,6 +75,7 @@ import argparse
 import contextvars
 import copy
 import json
+import sys
 import threading
 import time
 import warnings
@@ -83,14 +84,18 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterable
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.callbacks import BaseCallbackHandler
 from pydantic import BaseModel, Field, create_model
 
-import agents as agent_factory
-from structured_schema import ClosedModel, FeatureMap
-import batch_inference as bi
-from extract import sentence_screening
+from utils.agent import agents as agent_factory
+from utils.agent.structured_schema import ClosedModel, FeatureMap
+from utils.agent import batch_inference as bi
+from utils.agent import sync_cache
+from extract.llm_screen import sentence_screening
 from extract.records import extractable_reason, grammar_semantic_reason, grammar_semantic_value
 from annotate import prompt_cache as pc
 from annotate import token_usage as tu
@@ -98,14 +103,22 @@ from annotate import spatial_tools as st
 from annotate import prompt_examples as pe
 from annotate import annotation_tables as tables
 from annotate.cli_constants import ALL_IN_ONE_PROMPT_FILE, DEFAULT_MODEL
-import utils
-
+from utils import prompt_reading
 _FIRST_ERROR_CHARS = 200
 """调用失败时留给第一个例外 repr 的字符数（见 BaseAgent._invoke）
 
 与 _reply_digest 同一个口径：够认出是哪一类失败（403 区域限制、超时、连不上……），
 又不至于把整个响应头搬进汇总。完整的那份仍在各条记录的 status_reason 里。
 """
+
+
+def _first_error_text(exc: BaseException) -> str:
+    """首个失败原因的脱敏摘要。
+
+    ``first_error`` 会随 agent_stats 写进 .summary.json；SDK 的异常文本有时会把
+    请求头连同 Bearer 令牌一起带出来，所以这里先脱敏（含本进程解析过的密钥）再截断。
+    """
+    return sync_cache.redact_text(repr(exc))[:_FIRST_ERROR_CHARS]
 
 
 class RequestBudgetExceeded(RuntimeError):
@@ -438,8 +451,8 @@ class FreeFeatures(ClosedModel):
 # 二、提示语
 #
 # 正文全部外置在 system_prompt/<模块>/ 下（标注链路在 system_prompt/annotate/；按链路/步骤命名，
-# 共享片段只保留一份，见该目录 README.md），
-# 由 BaseAgent 在构造期读入，见 utils.read_prompt / utils.render_prompt。
+# 共享片段只保留一份，维护索引见 instructions/system_prompt/README.md），
+# 由 BaseAgent 在构造期读入，见 prompt_reading.read_prompt / prompt_reading.render_prompt。
 # 含变动的提示语用 {{占位符}} 标注——不是 {}：正文里有 JSON 花括号，str.format() 会炸。
 # --------------------------------------------------------------------------
 
@@ -449,10 +462,10 @@ PROMPT_SOURCE_SYSTEM = "system"
 模块目录与代码目录一一对应：extract/、annotate/、evaluate/；replace 目前没有独占提示语。
 标注链路只读 annotate/。"""
 PROMPT_SOURCE_CONFIG = "config"
-"""提示语与配置表同目录：config_files/<语料类型>/ 下（唯一一份 reality_agent 的判据源）
+"""提示语放在 config_files/<语料类型>/ 根部（唯一一份 reality_agent 的判据源）
 
 它按语料类型分两份、判据随词类不同（方位词挡的是引申与时间用法，趋向动词挡的是时体、结果与
-比喻用法），所以与那四张表同一个目录、同一套分组口径，见 spatial_tools.CONFIG_PROMPT_FILES。
+比喻用法），所以与提取判据同目录、同一套按语料类型分组的口径，见 spatial_tools.CONFIG_PROMPT_FILES。
 """
 
 REALITY_PROMPT_FILE = "reality"
@@ -604,7 +617,13 @@ def focus_line(focus_word: dict | None, *, role: str = FOCUS_ROLE_RECORD) -> str
         raise ValueError(f"认不出的关注词角色 {role!r}；可用：{'、'.join(_FOCUS_WHERE)}")
     if not isinstance(focus_word, dict) or not focus_word.get("word"):
         return "本次没有需要特别关注的方位词/趋向动词，请按整句判断。"
-    kind = f"（{focus_word['kind']}）" if focus_word.get("kind") else ""
+    kind_value = focus_word.get("kind")
+    if kind_value:
+        try:
+            kind_value = st.normalize_corpus_type(kind_value)
+        except ValueError:
+            kind_value = str(kind_value)
+    kind = f"（{kind_value}）" if kind_value else ""
     index = focus_word.get("index")
     if isinstance(index, int):
         note = FOCUS_INDEX_NOTE_ALTER if role == FOCUS_ROLE_REPLACEMENT else FOCUS_INDEX_NOTE
@@ -630,7 +649,13 @@ def corpus_type_line(corpus_type: str | None) -> str:
     语料类型是跑批级常量，它决定的是读哪一组配置表（见 spatial_tools.config_path）；
     写进消息里是让模型知道自己看的是哪一类词的表（schema 名、特征类别都与之对应）。
     """
-    return f"{CORPUS_TYPE_LABEL}：{corpus_type}。" if corpus_type else ""
+    if not corpus_type:
+        return ""
+    try:
+        corpus_type = st.normalize_corpus_type(corpus_type)
+    except ValueError:
+        corpus_type = str(corpus_type)
+    return f"{CORPUS_TYPE_LABEL}：{corpus_type}。"
 
 
 GROUNDING_LABEL = "前序步骤整理的空间角色"
@@ -766,7 +791,7 @@ def _class_prompt(template: str, feature_class: dict, *, usage: str) -> str:
     usage 是模板里 {{usage}} 的取值；两种模式都直接依据句意判断，示例在运行时按关注词选择。
     """
     values = "、".join(str(v) for v in (feature_class.get("values") or [])) or "（未限定，按判据自行概括）"
-    return utils.render_prompt(
+    return prompt_reading.render_prompt(
         template,
         {
             "name": feature_class.get("name") or feature_class["key"],
@@ -776,7 +801,7 @@ def _class_prompt(template: str, feature_class: dict, *, usage: str) -> str:
             # 「示例：」这段有没有取决于有没有示例，末尾那个换行也得跟着一起消失，所以整段
             # （含标签与结尾换行）当**一个**占位符传进去，空时给空串。别把它拆成「模板里写死
             # 『示例：\n』+ 只替换行列表」——那样空示例时会多出一行「示例：」，而模板里看不出问题。
-            "examples": "",  # 示例只从 config_files/<语料类型>/<步骤>_examples.json5 按本侧关注词选取
+            "examples": "",  # 示例只从 config_files/<语料类型>/annotate/<步骤>_examples.json5 按本侧关注词选取
         },
         source=f"{FEATURE_CLASS_PROMPT_FILE}.txt",
     )
@@ -939,7 +964,7 @@ def _render_feature_prompts(
     class_prompts = [_class_prompt(class_template, feature_class, usage=usage) for feature_class in feature_classes]
     if mode == "flat":
         blocks = render_class_blocks(feature_classes, class_template, usage=usage)
-        head = utils.render_prompt(
+        head = prompt_reading.render_prompt(
             head_template,
             {"n": len(feature_classes), "classes": "\n\n".join(blocks)},
             source=f"{FEATURE_FLAT_PROMPT_FILE}.txt",
@@ -949,7 +974,7 @@ def _render_feature_prompts(
         f"    {spec['name']}：负责「{spec['label']}」，对应特征字段 {spec['key']}"
         for spec in _subagent_specs(feature_classes)
     )
-    head = utils.render_prompt(
+    head = prompt_reading.render_prompt(
         head_template, {"n": len(feature_classes), "roster": roster}, source=f"{FEATURE_PROMPT_FILE}.txt"
     )
     return head, class_prompts
@@ -1047,8 +1072,8 @@ class BaseAgent:
     """提示语在哪儿：system = system_prompt/<模块>/（默认）；config = config_files/<语料类型>/
 
     按语料类型分两份的提示语走 config（目前只有 reality_agent）：它的判据随词类不同，
-    与四张表同一个目录、同一套分组口径（见 spatial_tools.CONFIG_PROMPT_FILES）。
-    两种来源的读法与报错文案是同一套（utils.read_prompt_path），只有路径的来源不同。
+    与提取判据同一个目录、同一套分组口径（见 spatial_tools.CONFIG_PROMPT_FILES）。
+    两种来源的读法与报错文案是同一套（prompt_reading.read_prompt_path），只有路径的来源不同。
     """
     VERDICT_MODEL: type[BaseModel] | None = None
     """同步与批量两条路共用的结构化输出模型（FeatureAgent 按类别表动态给）"""
@@ -1109,7 +1134,8 @@ class BaseAgent:
         self.max_requests = None if not max_requests or max_requests < 0 else int(max_requests)
         # 整批预算：所有 agent 共用 build_agents 建的那一份（None = 不限）
         self.batch_budget = batch_budget
-        # 本次跑批的语料类型（规范化后的中文名："方位词" / "趋向动词"）；None = 调用方没交代类型。
+        # 本次跑批的语料类型（规范化后的配置目录名，如 "localization" / "direction"）；
+        # None = 调用方没交代类型。
         # 刻意不在这里补成默认类型：补了就没法区分「显式指定方位词」与「没指定」，
         # 而两者对提示语的要求不同——只有显式给了类型才在 user message 里交代那一行
         # （没指定就与旧版逐字节一致，离线接线测试靠这条）。选表那一侧则由 config_path 兜默认。
@@ -1123,7 +1149,7 @@ class BaseAgent:
         # 调模型（甚至跑到某一条记录）才暴露。--no-llm 下同样会读、会渲染。
         self.prompt_paths: dict[str, str] = {name: str(self._prompt_path(name)) for name in self.PROMPT_FILES}
         self.prompts: dict[str, str] = {
-            name: utils.read_prompt_path(path) for name, path in self.prompt_paths.items()
+            name: prompt_reading.read_prompt_path(path) for name, path in self.prompt_paths.items()
         }
         self.system_prompt: str = self.prompts[self.PROMPT_FILES[0]] if self.PROMPT_FILES else ""
         self._agent = None  # 惰性：第一次 run（或 warm）才建底层 agent
@@ -1208,13 +1234,13 @@ class BaseAgent:
     def _prompt_path(self, name: str) -> Path:
         """这份提示语的实际路径：默认在 system_prompt/annotate/（模块目录）下，config 来源的按语料类型取
 
-        路径在这里算一次、绕给 utils.read_prompt_path：读法与报错文案两种来源完全一致，
+        路径在这里算一次、绕给 prompt_reading.read_prompt_path：读法与报错文案两种来源完全一致，
         变的只是路径怎么来（见 PROMPT_SOURCE）。路径本身也留着（self.prompt_paths），
         describe() 与 --list 要拿它说明这次读的到底是哪一份。
         """
         if self.PROMPT_SOURCE == PROMPT_SOURCE_CONFIG:
             return st.config_prompt_path(name, self.corpus_type)
-        return utils.prompt_path(name)
+        return prompt_reading.prompt_path(name)
 
     # -- 公共设施 ----------------------------------------------------------
     def tools(self) -> list:
@@ -1505,7 +1531,7 @@ class BaseAgent:
                     self._stats["elapsed_seconds"] += time.perf_counter() - started
                     if self._stats.get("first_error") is None:
                         cause = last_error or e
-                        self._stats["first_error"] = f"{cause!r}"[:_FIRST_ERROR_CHARS]
+                        self._stats["first_error"] = _first_error_text(cause)
             raise
         except Exception as e:  # 记账后原样抛出：怎么处理失败由各 run() 决定（见 RealityAgent._ask）
             if sent_any:
@@ -1517,7 +1543,7 @@ class BaseAgent:
                         self._stats["retry_exhausted"] += 1
                     if self._stats.get("first_error") is None:
                         # 只留第一条，避免响应头等巨大异常搬进汇总。策略校验等调用前失败不记请求。
-                        self._stats["first_error"] = f"{e!r}"[:_FIRST_ERROR_CHARS]
+                        self._stats["first_error"] = _first_error_text(e)
             raise
         finally:
             if sent_any and metrics is not None:
@@ -1798,7 +1824,7 @@ class RealityAgent(BaseAgent):
         # 它不是独立的 LLM 回退提示语。
         self.criteria_prompt = self.prompts.get(REALITY_PROMPT_FILE, "")
         self.screening_prompt_path: str | None = None
-        kind = self.corpus_type or "方位词"
+        kind = self.corpus_type or st.DEFAULT_CORPUS_TYPE
         try:
             path = sentence_screening.prompt_path(kind)
             prompt = sentence_screening.load_system_prompt(kind)
@@ -1848,7 +1874,7 @@ class RealityAgent(BaseAgent):
         """
         focus_word = focus_word or {}
         return sentence_screening.build_item_content(
-            self.corpus_type or "方位词",
+            self.corpus_type or st.DEFAULT_CORPUS_TYPE,
             sentence,
             focus_word,
             tree=focus_word.get("match_tree") or [],
@@ -2121,12 +2147,27 @@ class AlterAgent(BaseAgent):
         candidates: list[dict] = []
         details: list[dict] = []
         focus_order = 0
+        used_orders: set[int] = set()
         for focus_word in focus_words or []:
             if not isinstance(focus_word, dict):
                 continue
             # 每个目标词位置都占一个号：第二段要回答「句内第几个目标词位置」，
             # 不是「第几个展开出候选的位置」。空位置照样占号，所以同句 id 会出现跳号。
-            focus_order += 1
+            # v3 候选自带原始候选编号（candidate_index，1 起）；优先使用它，
+            # 旧 match_tree 没有该编号时仍按遍历顺序从 1 递增。
+            source_order = focus_word.get("candidate_index")
+            if (
+                isinstance(source_order, int)
+                and not isinstance(source_order, bool)
+                and source_order >= 1
+                and source_order not in used_orders
+            ):
+                focus_order = source_order
+            else:
+                focus_order += 1
+                while focus_order in used_orders:
+                    focus_order += 1
+            used_orders.add(focus_order)
             result = self.run(sentence_slice, focus_word, raw_sentence)
             detail = result["detail"]
             details.append({"focus_word": focus_word, "detail": detail})
@@ -2302,7 +2343,7 @@ class SemanticAgent(BaseAgent):
         if focus_word.get("source") == st.FOCUS_SOURCE_ALTER:
             index_note = "下标属于原句，改写句请按词本身定位"
         return sentence_screening.build_item_content(
-            self.corpus_type or "方位词",
+            self.corpus_type or st.DEFAULT_CORPUS_TYPE,
             sentence,
             focus_word,
             tree=focus_word.get("match_tree") or [],
@@ -2355,7 +2396,7 @@ class FeatureAgent(BaseAgent):
     NAME = "feature"
     INPUTS = ("sentence", "focus_word")
     OUTPUTS = ("features", "source", "reason")
-    CONFIG_NOTE = "config_files/<语料类型>/feature_classes.json5（类型见 --corpus-type，默认 localization）"
+    CONFIG_NOTE = "config_files/<语料类型>/annotate/feature_classes.json5（类型见 --corpus-type，默认 localization）"
     PROMPT_FILES = (
         FEATURE_FLAT_PROMPT_FILE,
         FEATURE_PROMPT_FILE,
@@ -2548,7 +2589,7 @@ class SchemaAgent(BaseAgent):
     NAME = "schema"
     INPUTS = ("sentence", "features", "focus_word")
     OUTPUTS = ("name", "reason", "source")
-    CONFIG_NOTE = "config_files/<语料类型>/schema_table.json5（match 的键取自同目录的 feature_classes.json5）"
+    CONFIG_NOTE = "config_files/<语料类型>/annotate/schema_table.json5（match 的键取自同目录的 feature_classes.json5）"
     PROMPT_FILES = (SCHEMA_PROMPT_FILE,)
     VERDICT_MODEL = SchemaVerdict
     CACHEABLE_SOURCES = ("llm", "llm_free")
@@ -2695,7 +2736,9 @@ class SchemaAgent(BaseAgent):
         """
         schemas = self.table.get("schemas") or {}
         forms = st.schema_forms(self.table)
-        vocab = st.load_focus_vocab().get(self.corpus_type or st.DEFAULT_CORPUS_TYPE, set())
+        vocab = st.load_focus_vocab(self.corpus_type or st.DEFAULT_CORPUS_TYPE).get(
+            self.corpus_type or st.DEFAULT_CORPUS_TYPE, set()
+        )
         unknown = [form for form in forms if form not in vocab]
         tail = f"，其中 {len(unknown)} 个不在本语料类型词表里：{'、'.join(unknown)}" if unknown else ""
         return f"{len(schemas)} 个词条（覆盖 {len(forms)} 个词形{tail}）"
@@ -2726,7 +2769,7 @@ class SynonymAgent(BaseAgent):
     """直接比较两句是否同义，不依赖特征抽取、图式或判定表。
 
     提示语只从 system_prompt/annotate/synonym/annotate_synonym_judgement.txt 读取，正文留给用户填写。读取空文件沿用
-    utils.read_prompt_path 的规则（返回空字符串）；空提示语下 run() 不调用模型，
+    prompt_reading.read_prompt_path 的规则（返回空字符串）；空提示语下 run() 不调用模型，
     warm() 不预热，返回 same_meaning=None、source=unfilled_prompt。
 
     两侧各带自己的关注词，消息开头复用 pair_head_block 的定位信息；后面只附两句文本。
@@ -2827,7 +2870,7 @@ class JudgeAgent(BaseAgent):
         "focus_word_b",
     )
     OUTPUTS = ("same_meaning", "reason", "source", "lookup")
-    CONFIG_NOTE = "config_files/<语料类型>/judge_table.csv（类型见 --corpus-type，默认 localization）"
+    CONFIG_NOTE = "config_files/<语料类型>/annotate/judge_table.csv（类型见 --corpus-type，默认 localization）"
     PROMPT_FILES = (JUDGE_PROMPT_FILE,)
     VERDICT_MODEL = JudgeVerdict
     SYNC_CACHEABLE_SOURCES = ("llm",)
@@ -2984,7 +3027,7 @@ class AllInOneAgent(BaseAgent):
     INPUTS = ("sentence_a", "sentence_b", "focus_word_a", "focus_word_b")
     OUTPUTS = ("feature_results", "schema", "judgement", "meta", "source", "reason")
     PROMPT_FILES = (ALL_IN_ONE_PROMPT_FILE, FEATURE_CLASS_PROMPT_FILE, FEATURE_CLASS_USAGE_FLAT_FILE)
-    CONFIG_NOTE = "config_files/<语料类型>/{feature_classes.json5,schema_table.json5,judge_table.csv}"
+    CONFIG_NOTE = "config_files/<语料类型>/annotate/{feature_classes.json5,schema_table.json5,judge_table.csv}"
     DEFAULT_STRUCTURED_RETRY = False
     CACHEABLE_SOURCES = ("llm",)
     SYNC_CACHEABLE_SOURCES = ()
@@ -3052,7 +3095,7 @@ class AllInOneAgent(BaseAgent):
         classes = self.feature_classes
         roster = render_class_blocks(classes, self.prompts[FEATURE_CLASS_PROMPT_FILE],
                                       usage=self.prompts[FEATURE_CLASS_USAGE_FLAT_FILE]) if classes else []
-        return utils.render_prompt(self.prompts[ALL_IN_ONE_PROMPT_FILE], {
+        return prompt_reading.render_prompt(self.prompts[ALL_IN_ONE_PROMPT_FILE], {
             "n": f"已填写，共 {len(classes)} 类" if classes else "尚未填写，请自行归纳空间特征维度",
             "roster": "\n\n".join(roster),
         }, source=f"{ALL_IN_ONE_PROMPT_FILE}.txt")
@@ -3345,17 +3388,17 @@ def _describe_prompt_files(cls: type[BaseAgent]) -> str:
             "（与语料筛选共用；extractable 判据按 --corpus-type 注入）；"
         )
     if cls.PROMPT_SOURCE == PROMPT_SOURCE_CONFIG:
-        # 按语料类型分两份，两份都列：跑哪一类由 --corpus-type 定，缺哪一份就在那一份后面标出来。
+        # 按配置目录分两份，两份都列：跑哪一类由 --corpus-type 定，缺哪一份就在那一份后面标出来。
         # 这里只读类属性、不构造 agent，所以路径得自己拼（与 _prompt_path 同一处真源：
-        # 目录名取自 st.CORPUS_TYPE_DIRS，文件名取自 st.CONFIG_PROMPT_FILES）
+        # 目录名直接用规范目录名，文件名取自 st.CONFIG_PROMPT_FILES）
         return prefix + "、".join(
-            f"config_files/{st.CORPUS_TYPE_DIRS[kind]}/{st.CONFIG_PROMPT_FILES[name]}"
+            f"config_files/{kind}/{st.CONFIG_PROMPT_FILES[name]}"
             + ("" if st.config_prompt_path(name, kind).exists() else "（缺失！）")
             for name in cls.PROMPT_FILES
             for kind in st.CORPUS_TYPE_DIRS
         )
     return prefix + "、".join(
-        f"system_prompt/{name}.txt" + ("" if utils.prompt_path(name).exists() else "（缺失！）")
+        f"system_prompt/{name}.txt" + ("" if prompt_reading.prompt_path(name).exists() else "（缺失！）")
         for name in cls.PROMPT_FILES
     )
 

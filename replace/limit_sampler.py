@@ -46,9 +46,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from extract import sentence_screening as ss
+from extract.llm_screen import sentence_screening as ss
 from annotate import spatial_tools as st
-from filter_funcs import (
+from utils.corpus.corpus_metadata import normalize_corpus_type
+from utils.corpus.filter_funcs import (
     DEFAULT_MODE,
     DEFAULT_SEED,
     LIMIT_MODES,
@@ -95,9 +96,23 @@ def _base_stats(*, limit: int | None, mode: str, seed: int, corpus_type: str) ->
     }
 
 
+def _has_usable_focus(row: dict) -> bool:
+    """v3 记录在抽样限制后是否还有实际可用的关注词；旧记录保持原口径。"""
+    from utils.corpus.spatial_records import is_v3_record, v3_focus_words
+
+    if not is_v3_record(row):
+        return True
+    return bool(v3_focus_words(row))
+
+
 def _usable_sentence(row: dict) -> bool:
     """当前 replace 能处理的句子形状：非空、每个 token 都是字符串。"""
-    tokens = row.get("sentence")
+    from utils.corpus.spatial_records import is_v3_record
+
+    if is_v3_record(row):
+        tokens = row.get("tokens")
+    else:
+        tokens = row.get("sentence")
     return isinstance(tokens, list) and bool(tokens) and all(isinstance(t, str) for t in tokens)
 
 
@@ -113,9 +128,13 @@ def _parse_row(line: str, line_no: int, path: Path) -> dict:
             f"{path} 第 {line_no} 行已是句对，请勿再次替换；"
             "将它交给 python annotate 或其 --engine all-in-one 模式"
         )
-    from spatial_records import consumer_view
+    from utils.corpus.spatial_records import is_v3_record
 
-    return consumer_view(row)
+    if is_v3_record(row):
+        from extract import records as record_schema
+
+        record_schema.validate_record(row)
+    return row
 
 
 def _iter_candidates(path: Path, stats: dict | None) -> Iterator[tuple[int, dict]]:
@@ -136,6 +155,10 @@ def _iter_candidates(path: Path, stats: dict | None) -> Iterator[tuple[int, dict
             if not _usable_sentence(row):
                 if stats is not None:
                     stats["skipped_bad_record"] += 1
+                continue
+            if not _has_usable_focus(row):
+                if stats is not None:
+                    stats["skipped_no_word"] += 1
                 continue
             if stats is not None:
                 stats["candidates"] += 1
@@ -223,9 +246,17 @@ def _layer_word(row: dict, corpus_type: str, vocab: dict[str, set[str]] | None =
 
     找不到本类关注词（如纯防御的回退记录）时返回 None，不猜词、不把搭配动词当方位词。
     """
+    expected = normalize_corpus_type(corpus_type)
     entries = st.pick_focus_words(row, vocab)
     for entry in entries:
-        if entry.get("kind") == corpus_type and isinstance(entry.get("word"), str):
+        kind = entry.get("kind")
+        if not isinstance(kind, str) or not kind.strip():
+            continue
+        try:
+            actual = normalize_corpus_type(kind)
+        except ValueError:
+            continue
+        if actual == expected and isinstance(entry.get("word"), str):
             return entry["word"]
     return None
 
@@ -233,11 +264,22 @@ def _layer_word(row: dict, corpus_type: str, vocab: dict[str, set[str]] | None =
 def _iter_proportional(
     path: Path, limit: int, seed: int, corpus_type: str, stats: dict
 ) -> Iterator[tuple[int, dict]]:
-    vocab = st.load_focus_vocab()
+    from utils.corpus.spatial_records import is_v3_record
+
+    vocab: dict[str, set[str]] | None = None
+
+    def layer_word(row: dict) -> str | None:
+        nonlocal vocab
+        if is_v3_record(row):
+            return _layer_word(row, corpus_type, {})
+        if vocab is None:
+            vocab = st.load_focus_vocab(corpus_type)
+        return _layer_word(row, corpus_type, vocab)
+
     snapshot = _fingerprint(path)
     counts: Counter[str] = Counter()
     for _, row in _iter_candidates(path, stats):
-        word = _layer_word(row, corpus_type, vocab)
+        word = layer_word(row)
         if word is None:
             stats["skipped_no_word"] += 1
             continue
@@ -264,7 +306,7 @@ def _iter_proportional(
     seen: Counter[str] = Counter()
     # 同样读到 EOF：核对逐词计数，避免“选满就 break”漏掉文件追加/删减。
     for line_no, row in _iter_candidates(path, None):
-        word = _layer_word(row, corpus_type, vocab)
+        word = layer_word(row)
         if word is None:
             continue
         seen[word] += 1
@@ -342,6 +384,11 @@ def _looks_like_current_file_reference(record: dict) -> bool:
         return True
     if _explicit_sentence_id(record):
         return True
+    from utils.corpus.spatial_records import is_v3_record
+
+    if is_v3_record(record):
+        tokens = record.get("tokens")
+        return not (isinstance(tokens, list) and tokens)
     tokens = record.get("sentence")
     return not (isinstance(tokens, list) and tokens)
 
@@ -353,9 +400,13 @@ def _parse_reference_row(line: str, row_no: int, path: Path) -> dict:
         raise ValueError(f"reference {path} 第 {row_no} 行不是合法 JSON：{exc}") from exc
     if not isinstance(row, dict):
         raise ValueError(f"reference {path} 第 {row_no} 行不是 JSON 对象")
-    from spatial_records import consumer_view
+    from utils.corpus.spatial_records import is_v3_record
 
-    return consumer_view(row)
+    if is_v3_record(row):
+        from extract import records as record_schema
+
+        record_schema.validate_record(row)
+    return row
 
 
 def _reference_identity(entry: _ReferenceEntry, *, verdict_level: bool = False) -> tuple | None:
@@ -680,6 +731,19 @@ def _reference_target_keys(
     """
     if reference_level == "record":
         return [None]
+    from utils.corpus.spatial_records import is_v3_record, v3_focus_words
+
+    if is_v3_record(row):
+        keys: list[tuple[int, str] | None] = []
+        for focus in v3_focus_words(row):
+            index, word = focus.get("index"), focus.get("word")
+            if not _valid_target(index, word):
+                raise ValueError(
+                    f"reference {path} 第 {row_no} 行 v3 关注词缺少合法的 index/word"
+                    f"（index={index!r}, word={word!r}）"
+                )
+            keys.append((index, word))
+        return list(dict.fromkeys(keys))
     pair_like = (
         "focus_word" in row
         or "pair_schema_version" in row
@@ -752,7 +816,15 @@ def _load_reference(
                 continue
             row = _parse_reference_row(line, row_no, path)
             stats["rows"] += 1
-            if "_source_candidates" in row:
+            from utils.corpus.spatial_records import is_v3_record
+
+            if is_v3_record(row):
+                from utils.corpus.spatial_records import v3_focus_words
+
+                if not v3_focus_words(row):
+                    stats["skipped_unusable"] += 1
+                    continue
+            elif "_source_candidates" in row:
                 status = (row.get("screening") or {}).get("status")
                 if status not in {"true", "no_llm"}:
                     stats["skipped_unusable"] += 1
@@ -876,7 +948,10 @@ def _iter_aligned_source(
             status = ss.screening_status(row)
             if reference_level == "record":
                 eligible = ss.is_judgement_eligible(row)
-                if not eligible:
+                if eligible and not _has_usable_focus(row):
+                    stats["skipped_no_word"] += 1
+                    eligible = False
+                elif not eligible:
                     stats["skipped_ineligible"] += 1
                 elif not usable:
                     stats["skipped_bad_record"] += 1
@@ -971,6 +1046,61 @@ class _SkipVerdict(Exception):
         self.detail = detail
 
 
+def _prune_v3_to_target(
+    row: dict,
+    line_no: int,
+    entry: _ReferenceEntry,
+    reference_path: Path,
+    path: Path,
+) -> dict:
+    """v3：保留原始候选与编号，只标记 reference 选中的目标候选。"""
+    from extract import records as record_schema
+    from utils.corpus.spatial_records import v3_focus_words
+
+    index, word = entry.target_key  # type: ignore[misc]
+    candidates = [item for item in row.get("candidates") or () if isinstance(item, dict)]
+    matching = [
+        candidate
+        for candidate in candidates
+        if candidate.get("token_index") == index and candidate.get("word") == word
+    ]
+    if not matching:
+        raise _SkipVerdict(
+            "verdict_missing",
+            detail=f"找不到目标候选 (token_index={index}, word={word!r})",
+        )
+    candidate = matching[0]
+    eligible_ids = {
+        item.get("index") for item in record_schema.eligible_candidates(row)
+    }
+    if candidate.get("index") not in eligible_ids:
+        block = candidate.get("screening") if isinstance(candidate.get("screening"), dict) else {}
+        raise _SkipVerdict(
+            "verdict_unavailable",
+            status=block.get("status"),
+            detail=f"目标候选当前不可准入 (candidate_index={candidate.get('index')})",
+        )
+    # 抽样限制与准入共同决定关注词：被抽样排除的位置不能再被 reference 放回。
+    focuses = v3_focus_words(row)
+    selected = [
+        focus
+        for focus in focuses
+        if focus.get("candidate_index") == candidate.get("index")
+        and focus.get("index") == index
+        and focus.get("word") == word
+    ]
+    if not selected:
+        block = candidate.get("screening") if isinstance(candidate.get("screening"), dict) else {}
+        raise _SkipVerdict(
+            "verdict_unavailable",
+            status=block.get("status"),
+            detail=f"目标候选不在该记录的抽样限制内 (candidate_index={candidate.get('index')})",
+        )
+    pruned = copy.deepcopy(row)
+    pruned[VERDICT_FOCUS_ORDER_KEY] = candidate["index"]
+    return pruned
+
+
 def _prune_source_to_verdict(
     row: dict,
     line_no: int,
@@ -979,6 +1109,10 @@ def _prune_source_to_verdict(
     path: Path,
 ) -> dict:
     """生成只含一个 verdict 的源记录副本，供 PairPreparer 精确展开该位置。"""
+    from utils.corpus.spatial_records import is_v3_record
+
+    if is_v3_record(row):
+        return _prune_v3_to_target(row, line_no, entry, reference_path, path)
     index, word = entry.target_key  # type: ignore[misc]
     screening = row.get("screening")
     if "screening" in row and not isinstance(screening, dict):
@@ -1455,6 +1589,7 @@ def select_aligned_records(
     reference = Path(reference_file)
     if not reference.is_file():
         raise FileNotFoundError(f"找不到 reference 文件 {reference}")
+    corpus_type = normalize_corpus_type(corpus_type)
     stats = _base_stats(limit=limit, mode="aligned", seed=DEFAULT_SEED, corpus_type=corpus_type)
     records = _iter_aligned(Path(path), reference, limit, stats, reference_level)
     return Selection(records=_checked_records(records, corpus_type), stats=stats)
@@ -1491,6 +1626,7 @@ def select_records(
         raise ValueError(f"seed 必须是大于等于 0 的整数，收到 {seed!r}")
 
     corpus = Path(path)
+    corpus_type = normalize_corpus_type(corpus_type)
     stats = _base_stats(limit=limit, mode=mode, seed=seed, corpus_type=corpus_type)
     if mode == "sequential":
         records = _iter_sequential(corpus, limit, stats)

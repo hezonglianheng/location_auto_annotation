@@ -41,8 +41,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-import config
-
+from utils.settings import config
 CACHE_CONTROL: dict = {"type": "ephemeral"}
 """Claude / Qwen 5 分钟缓存的断点标记（与 ZenMux 文档一致）"""
 
@@ -152,7 +151,7 @@ def is_explicit(family: str) -> bool:
 
 
 def family_for_model_key(model_key: str, *, disable_thinking: bool = False) -> str:
-    """按 api_keys.json 的配置名判断缓存家族（结果按配置名 + 是否关思考缓存）
+    """按 model_config/models.json 的配置名判断缓存家族（结果按配置名 + 是否关思考缓存）
 
     ``disable_thinking`` 为 True 时，它的 ``model`` 会在同步链路中覆盖实际送出的
     模型标识，因此按覆盖后的标识判断；否则基础模型是 Claude、实际换成非显式缓存
@@ -168,8 +167,7 @@ def family_for_model_key(model_key: str, *, disable_thinking: bool = False) -> s
     if cached is not None:
         return cached
     try:
-        import agents as agent_factory
-
+        from utils.agent import agents as agent_factory
         cfg = agent_factory.load_model_config(model_key)
         override = None
         extra = cfg.get("disable_thinking") if isinstance(cfg, dict) else None

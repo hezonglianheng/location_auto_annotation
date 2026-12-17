@@ -8,8 +8,13 @@ langchain（修复前本机实测 --help 约 181 秒，修复后约 1 秒）。
 """
 
 import argparse
+import sys
+from pathlib import Path
 
-import config
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.settings import config
 from annotate.cli_args import ConsistentSelection, resolve_graph_selection
 from annotate.cli_constants import (
     DEFAULT_MODEL,
@@ -17,12 +22,18 @@ from annotate.cli_constants import (
     GRAPH_CHOICES,
     GRAPH_DEFAULT_LIMITS,
 )
-from corpus_metadata import normalize_corpus_type
-from filter_funcs import DEFAULT_MODE, DEFAULT_SEED, LIMIT_MODES
+from utils.corpus.corpus_metadata import (
+    DEFAULT_CORPUS_TYPE,
+    ProfileError,
+    discover_profiles,
+    load_profile_metadata,
+    normalize_corpus_type,
+)
+from utils.corpus.filter_funcs import DEFAULT_MODE, DEFAULT_SEED, LIMIT_MODES
 
 EPILOG = """
     python annotate --corpus results/location_pairs.jsonl --limit 5
-    python annotate --corpus results/direction_pairs.jsonl --corpus-type 趋向动词 --limit 20
+    python annotate --corpus results/direction_pairs.jsonl --corpus-type direction --limit 20
     python annotate --workers 4 --limit 200
     python annotate --limit 200 --limit-mode random --seed 0
     python annotate --limit 200 --limit-mode proportional --seed 0
@@ -40,7 +51,7 @@ EPILOG = """
 results/vote.models/00_model-a.jsonl 和 results/vote.models/01_model-b.jsonl。
 --batch auto 优先使用原生 Batch，不可用时明确回退同步；native 不允许回退。
 批处理仅包含特征、图式和判定波次，查表优先级不变。
-完整命令与服务器迁移注意事项见 .docs/stage-migration.md。
+完整命令与服务器迁移注意事项见 instructions/archive/stage-migration.md。
 """
 
 
@@ -55,15 +66,36 @@ def _non_negative_int(value: str) -> int:
 
 
 def _corpus_type_arg(value: str) -> str:
-    """argparse 的 type：把类型规范化，认不出时报参数错（退出码 2）
+    """argparse 的 type：把类型规范化并校验配置目录存在/元数据合法（退出码 2）
 
-    只用 corpus_metadata 的纯函数：spatial_tools 只是转导出它，导入 spatial_tools
-    会连带加载 LTP/torch，--help 用不上。
+    只用轻量的 corpus_metadata / language_check：spatial_tools 只是转导出它，导入
+    spatial_tools 会连带加载 LTP/torch，--help 用不上。校验用原始输入，保留
+    resolve_profile 对旧别名冲突目录（如 config_files/location）的拒绝。
     """
     try:
-        return normalize_corpus_type(value)
+        canonical = normalize_corpus_type(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from None
+    try:
+        load_profile_metadata(config._PROJECT_ROOT, value)
+    except (ProfileError, ValueError) as exc:
+        available = "、".join(discover_profiles(config._PROJECT_ROOT)) or "（无）"
+        raise argparse.ArgumentTypeError(
+            f"--corpus-type {value!r} 不可用：{exc}；当前可用配置目录：{available}"
+        ) from None
+    return canonical
+
+
+def _validate_corpus_type_profile(parser: argparse.ArgumentParser, corpus_type: str) -> None:
+    """显式给出的配置目录必须存在且元数据合法；缺失/别名冲突直接 argparse 报错。"""
+    try:
+        load_profile_metadata(config._PROJECT_ROOT, corpus_type)
+    except (ProfileError, ValueError) as exc:
+        available = "、".join(discover_profiles(config._PROJECT_ROOT)) or "（无）"
+        parser.error(
+            f"--corpus-type {corpus_type!r} 不可用：{exc}；"
+            f"当前可用配置目录：{available}"
+        )
 
 
 def add_batch_args(parser: argparse.ArgumentParser) -> None:
@@ -129,18 +161,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--corpus-type",
         default=None,
-        metavar="类型",
+        metavar="配置目录",
         type=_corpus_type_arg,
-        help="语料类型：方位词（别名 localization/location/loc）或 趋向动词（别名 direction/dir/direction_verb）。"
-        "决定读取该词性的特征、图式与判定配置，以及 config_files 对应词性目录下的示例。"
-        "默认方位词；**刻意不按语料文件名推断**——推断猜错时是静默读错一整组表，"
+        help=f"语料类型对应的配置目录名：{DEFAULT_CORPUS_TYPE}（默认；兼容别名 方位词/location/loc）或 "
+        "direction（兼容别名 趋向动词/dir/direction_verb），也可填 config_files/ 下的自定义目录名。"
+        "决定读取 config_files/<目录>/ 下的特征、图式、判定配置及 annotate/ 示例。"
+        "**刻意不按语料文件名推断**——推断猜错时是静默读错一整组表，"
         "宁可要你显式说一句（语料名像另一类时会提醒一句，但不会替你改）。"
-        "正式标注前请先运行 python replace 生成该类型的句对",
+        "正式标注前请先运行 python replace 生成该类型目录对应的句对",
     )
     parser.add_argument(
         "--corpus", default=None,
-        help="句对 JSONL（pair/synonym/all_in_one 默认 results/location_pairs.jsonl 或 direction_pairs.jsonl）；"
-        "single/alter_check 诊断图读原句 JSONL，字段要求不同",
+        help="句对 JSONL（pair/synonym/all_in_one 默认 results/ 下由配置目录名生成的句对文件："
+        "localization 为 location_pairs.jsonl，direction 为 direction_pairs.jsonl，"
+        "自定义目录为 <目录名>_pairs.jsonl）；single/alter_check 诊断图读原句 JSONL，字段要求不同",
     )
     parser.add_argument(
         "--alter-rules",
@@ -149,8 +183,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--out-dir", default=None,
-        help="最终结果目录，两种模式都默认使用项目根目录下的 results/<图前缀>/。"
-        "未给 --out-file 时，文件名为 <图前缀>_<时间戳>.jsonl",
+        help="最终结果目录，默认项目根目录下的 results/。"
+        "未给 --out-file 时，文件名为按配置目录生成的默认标注文件名"
+        "（localization 为 location_annotated.jsonl，direction 为 direction_annotated.jsonl，"
+        "自定义目录为 <目录名>_annotated.jsonl）",
     )
     parser.add_argument(
         "--out-file", default=None,
@@ -223,7 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
     model_group = parser.add_mutually_exclusive_group()
     model_group.add_argument(
         "--model", default=DEFAULT_MODEL, metavar="配置名",
-        help=f"单模型标注：使用 model_config/api_keys.json 中的一个配置（默认 {DEFAULT_MODEL}）。"
+        help=f"单模型标注：使用 model_config/models.json 中的一个配置（默认 {DEFAULT_MODEL}）。"
         "该模型的标注直接写入最终 JSONL，不投票，也不创建 .models/ 子目录。与 --models 互斥",
     )
     model_group.add_argument(
@@ -303,6 +339,8 @@ def build_parser() -> argparse.ArgumentParser:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.corpus_type is not None:
+        _validate_corpus_type_profile(parser, args.corpus_type)
     try:
         args.graph = resolve_graph_selection(args.graph, args.engine)
     except ValueError as exc:

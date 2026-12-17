@@ -6,7 +6,6 @@ requires-python = ">=3.11,<3.12"
 
 dependencies = [
     # 基础 / 本地模型
-    "ltp>=4.2.14,<4.3",
     "torch>=2.10,<2.11",
     "transformers>=4.57,<5",
     "pydantic>=2.12,<3",
@@ -32,6 +31,9 @@ dependencies = [
     # 日语 spaCy 模型（ja_core_news_sm）的 tokenizer 依赖
     "sudachipy>=0.6,<1",
     "sudachidict-core>=20240409",
+    "keyring>=25,<26",
+    # 凭据写入/导入的跨进程互斥（Keyring 没有事务接口）
+    "filelock>=3,<4",
 ]
 
 [project.optional-dependencies]

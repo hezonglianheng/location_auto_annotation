@@ -1,7 +1,7 @@
 # encoding: utf8
 """按标注步骤、词性和关注词／图式对选取 JSON5 示例。
 
-示例与四张配置表同一口径：随词性放在 `config_files/<词性目录>/` 下，各词性目录里
+示例与三张标注配置表同一口径：随词性放在 `config_files/<词性目录>/annotate/` 下，各词性目录里
 同名（`<步骤>_examples.json5`）。判据随词类不同，示例也按词类独立维护。
 """
 
@@ -9,10 +9,10 @@ from pathlib import Path
 
 import json5
 
-from corpus_metadata import CORPUS_TYPE_DIRS
+from utils.corpus.corpus_metadata import normalize_corpus_type
 
 EXAMPLES_ROOT = Path(__file__).resolve().parents[1] / "config_files"
-"""示例的根目录；每类语料一个子目录（见 corpus_metadata.CORPUS_TYPE_DIRS）"""
+"""示例的根目录；每个配置目录一个子目录，示例位于 `<目录名>/annotate/`"""
 
 EXAMPLE_FILES: dict[str, str] = {
     # 逻辑步骤名 -> 各词性目录里的同名文件（与四张配置表一样，文件名只有一处定义）
@@ -24,20 +24,23 @@ EXAMPLE_FILES: dict[str, str] = {
 
 
 def examples_path(stage: str, kind: str, *, root: str | Path | None = None) -> Path:
-    """示例文件路径：<root>/<词性目录>/<步骤>_examples.json5
+    """示例文件路径：<root>/<配置目录名>/annotate/<步骤>_examples.json5
 
     Args:
         stage (str): feature / schema / judge
-        kind (str): 语料类型（方位词 / 趋向动词）
-        root (str | Path | None): 覆盖 config_files 根目录；测试注入临时目录时仍须按词性
-            建子目录。None = 仓库的 config_files/
+        kind (str): 配置目录名（localization / direction / 自定义目录名）；旧中文/英文
+            别名经 normalize_corpus_type 映射到目录名
+        root (str | Path | None): 覆盖 config_files 根目录；测试注入临时目录时仍须按
+            `<目录名>/annotate/` 建子目录。None = 仓库的 config_files/
     """
     if stage not in EXAMPLE_FILES:
         raise ValueError(f"不支持的示例步骤：{stage!r}；可用：{'、'.join(EXAMPLE_FILES)}")
-    if kind not in CORPUS_TYPE_DIRS:
-        raise ValueError(f"不支持的示例词性：{kind!r}；可用：{'、'.join(CORPUS_TYPE_DIRS)}")
+    try:
+        directory = normalize_corpus_type(kind)
+    except ValueError as exc:
+        raise ValueError(f"不支持的示例词性：{kind!r}：{exc}") from None
     base = Path(root) if root is not None else EXAMPLES_ROOT
-    return base / CORPUS_TYPE_DIRS[kind] / EXAMPLE_FILES[stage]
+    return base / directory / "annotate" / EXAMPLE_FILES[stage]
 
 
 def load_examples(stage: str, kind: str, *, root: str | Path | None = None) -> list[dict]:

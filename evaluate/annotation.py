@@ -14,6 +14,7 @@ from annotate import spatial_graphs as sg
 from annotate import spatial_tools as st
 
 from evaluate.data import EvalSample, LABEL_DIFFERENT, LABEL_SAME
+from utils.corpus.corpus_metadata import normalize_corpus_type
 
 
 def _model_only_judgement() -> dict:
@@ -255,7 +256,15 @@ def _clean_focus(value: object | None, corpus_type: str, *, replacement: bool) -
     clean = {"word": word.strip()}
     if type(focus.get("index")) is int:
         clean["index"] = focus["index"]
-    clean["kind"] = focus.get("kind") if isinstance(focus.get("kind"), str) else corpus_type
+    canonical_type = normalize_corpus_type(corpus_type)
+    raw_kind = focus.get("kind")
+    if isinstance(raw_kind, str) and raw_kind.strip():
+        try:
+            clean["kind"] = normalize_corpus_type(raw_kind)
+        except ValueError:
+            clean["kind"] = raw_kind
+    else:
+        clean["kind"] = canonical_type
     clean["source"] = st.FOCUS_SOURCE_ALTER if replacement else (
         focus.get("source") if isinstance(focus.get("source"), str) else "vocab")
     return clean
@@ -275,7 +284,7 @@ def build_pipeline(
 ) -> AnnotationPipeline:
     if type(step) is not int or not 0 <= step < len(_STEPS):
         raise ValueError(f"非法评测 step {step!r}；可用：0、1、2、3、4")
-    corpus_type = st.normalize_corpus_type(corpus_type)
+    corpus_type = normalize_corpus_type(corpus_type)
     graph_name, needs, allow_lookup = _STEPS[step]
     classes = {
         "synonym": sa.SynonymAgent,

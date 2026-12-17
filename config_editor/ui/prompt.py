@@ -33,10 +33,10 @@ def render_prompt(container: ui.element, text: str, on_change: Callable[[], None
         ui.textarea: 文本框；调用方通过 ``.value`` 读取最新正文。
     """
     with container:
-        ui.label("筛选提示词").classes("text-subtitle1 text-weight-medium")
-        ui.label(PROMPT_HINT).classes("text-body2")
-        ui.label(EMPTY_NOTE).classes("text-body2 text-grey-7")
+        ui.label("筛选提示词").classes("text-subtitle1 text-weight-medium ce-section-title")
+        ui.label(PROMPT_HINT).classes("text-body2 ce-help-text ce-prompt-hint")
+        ui.label(EMPTY_NOTE).classes("text-body2 text-grey-7 ce-help-text ce-prompt-hint")
         textarea = ui.textarea(value=text, on_change=lambda _event: on_change())
-        textarea.props("outlined rows=20")
-        textarea.classes("full-width").style("font-family: ui-monospace, Menlo, Consolas, monospace;")
+        textarea.props("outlined dense rows=20")
+        textarea.classes("full-width ce-prompt-area")
     return textarea

@@ -23,9 +23,9 @@ from typing import TYPE_CHECKING, Annotated, Any, Callable, NamedTuple, TypedDic
 
 from langgraph.graph import END, START, StateGraph
 
-import batch_inference as bi
+from utils.agent import batch_inference as bi
 from extract.records import grammar_semantic_reason
-from spatial_records import normalize_pair_screening
+from utils.corpus.spatial_records import normalize_pair_screening
 from replace import corpus_pairs as cp
 from annotate import spatial_tools as st
 
@@ -424,7 +424,7 @@ def alter_init_states(records: list[dict], agents, output_file: str) -> list[dic
     alter = agents.need("alter")
     states: list[dict] = []
     for record in records:
-        sentence_slice = record.get("sentence") or []
+        sentence_slice = st.record_tokens(record)
         candidates = []
         if isinstance(sentence_slice, list) and sentence_slice:
             candidates, _ = alter.expand_positions(
@@ -564,7 +564,7 @@ def reality_queries_alter(records: list[dict], agents) -> list[tuple[str, dict |
     alter = agents.need("alter")
     queries: list[tuple[str, dict | None]] = []
     for record in records:
-        sentence_slice = record.get("sentence") or []
+        sentence_slice = st.record_tokens(record)
         if not isinstance(sentence_slice, list) or not sentence_slice:
             continue  # bad_record：a 侧句子都拼不出来，闸门无从判起
         raw = st.raw_sentence(record)
@@ -586,7 +586,7 @@ def reality_queries_single(records: list[dict], agents) -> list[tuple[str, dict 
     """
     queries: list[tuple[str, dict | None]] = []
     for record in records:
-        sentence_slice = record.get("sentence") or []
+        sentence_slice = st.record_tokens(record)
         if not isinstance(sentence_slice, list) or not sentence_slice:
             continue
         queries.append(
@@ -747,7 +747,7 @@ def alter_node(agent) -> Callable[[dict], dict]:
     def node(state: dict) -> dict:
         started = time.perf_counter()
         record = state["record"]
-        sentence_slice = record.get("sentence") or []
+        sentence_slice = st.record_tokens(record)
         if not isinstance(sentence_slice, list) or not sentence_slice:
             focus_word = state.get("focus_word") or st.pick_focus_word(record)
             reason = "记录的 sentence 字段缺失或不是分词切片"
@@ -1399,6 +1399,27 @@ def _pair_screening_fields(state: dict) -> dict:
     })
 
 
+def _record_source_fields(record: dict, *, full: bool = False) -> dict:
+    """结果记录 source 块：原始 v3 的 sources 与旧记录顶层字段用同一套读取口径。"""
+    fields = {
+        "source_file": st.source_value(record, "source_file"),
+        "filter_methods": record.get("filter_methods"),
+        "match_tree": record.get("match_tree"),
+    }
+    if full:
+        fields.update(
+            {
+                "source_document_id": st.source_document_id(record),
+                "source_document_no": st.record_document_no(record),
+                "source_line_no": st.record_line_no(record),
+                "input_line_no": st.source_value(record, "input_line_no"),
+                "sentence_span": st.sentence_span(record),
+                "raw_sentence": st.raw_sentence(record),
+            }
+        )
+    return fields
+
+
 def _serialize_pair_common(state: dict, *, mode: str, status: str, admission: dict) -> dict:
     """装配正式句对结果的公共身份、来源、句对及上下文，不执行任务判断。
 
@@ -1432,17 +1453,7 @@ def _serialize_pair_common(state: dict, *, mode: str, status: str, admission: di
         "line_no": record.get("line_no"),
         "output_file": state.get("output_file"),
         "candidate": _candidate_block(state),
-        "source": {
-            "source_file": record.get("source_file"),
-            "source_document_id": st.source_document_id(record),
-            "source_document_no": record.get("source_document_no"),
-            "source_line_no": record.get("source_line_no"),
-            "input_line_no": record.get("input_line_no"),
-            "sentence_span": record.get("sentence_span"),
-            "raw_sentence": record.get("raw_sentence"),
-            "filter_methods": record.get("filter_methods"),
-            "match_tree": record.get("match_tree"),
-        },
+        "source": _record_source_fields(record, full=True),
         "reality": state.get("reality", {}),
         "pair": {
             "a": {
@@ -1496,7 +1507,7 @@ def pair_plan(records: list[dict], agents) -> list[str]:
     alter = agents.need("alter")
     sentences = []
     for record in records:
-        sentence_slice = record.get("sentence") or []
+        sentence_slice = st.record_tokens(record)
         if not sentence_slice:
             continue
         raw = st.raw_sentence(record)
@@ -1709,7 +1720,7 @@ def single_entry_node(state: dict) -> dict:
     """入口节点：从语料记录里取出原句（这张图不改写，只读原句）"""
     started = time.perf_counter()
     record = state["record"]
-    sentence_slice = record.get("sentence") or []
+    sentence_slice = st.record_tokens(record)
     if not isinstance(sentence_slice, list) or not sentence_slice:
         return {
             "stage": "bad_record",
@@ -1832,11 +1843,7 @@ def serialize_single(state: SingleSentenceState) -> dict:
         "line_no": record.get("line_no"),
         "output_file": state.get("output_file"),
         "focus_word": state.get("focus_word"),
-        "source": {
-            "source_file": record.get("source_file"),
-            "filter_methods": record.get("filter_methods"),
-            "match_tree": record.get("match_tree"),
-        },
+        "source": _record_source_fields(record, full=True),
         "reality": state.get("reality", {}),
         "sentence": state.get("sentence"),
         "slice": state.get("slice"),
@@ -1854,9 +1861,9 @@ def serialize_single(state: SingleSentenceState) -> dict:
 def single_plan(records: list[dict], agents) -> list[str]:
     """这张图只把原句喂给模型（有原文用原文，旧记录才拼接）"""
     return [
-        st.raw_sentence(r) or st.join_slice(r.get("sentence") or [])
+        st.raw_sentence(r) or st.join_slice(st.record_tokens(r))
         for r in records
-        if r.get("sentence")
+        if st.record_tokens(r)
     ]
 
 
@@ -1936,11 +1943,7 @@ def serialize_alter_check(state: AlterCheckState) -> dict:
         "line_no": record.get("line_no"),
         "output_file": state.get("output_file"),
         "candidate": _candidate_block(state),
-        "source": {
-            "source_file": record.get("source_file"),
-            "filter_methods": record.get("filter_methods"),
-            "match_tree": record.get("match_tree"),
-        },
+        "source": _record_source_fields(record, full=True),
         "reality": state.get("reality", {}),
         "pair": {
             "a": {

@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-from file_paths import validate_output_paths
+from utils.pipeline.file_paths import validate_output_paths
 from syntax_backend.types import SourceRef
 
 

@@ -3,8 +3,9 @@
 """五档同义判断评测：以 annotate/ 既有标注为参考，逐模型独立报告。
 
 step 0：直接同义判断（默认）；1/2：一次完整标注，禁用/启用查表；
-3/4：特征、图式、判定分步标注，禁用/启用查表。默认语料类型为方位词，
-趋向动词须显式指定 --corpus-type direction，不从文件名推断。
+3/4：特征、图式、判定分步标注，禁用/启用查表。语料类型使用配置目录名
+（config_files/<目录名>），默认 localization；旧别名（方位词/location/loc、
+趋向动词/direction/dir/direction_verb）仍会映射到内置目录，不从文件名推断。
 
 用法：
 
@@ -42,6 +43,7 @@ import contextlib
 import hashlib
 import json
 import os
+import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -50,12 +52,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-import config
-import file_paths
-import sync_cache
-import temperature_policy as tp
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.settings import config
+from utils.pipeline import file_paths
+from utils.agent import sync_cache
+from utils.agent import temperature_policy as tp
 from annotate.material_paths import annotation_material_paths
-from corpus_metadata import normalize_corpus_type
+from utils.corpus.corpus_metadata import (
+    DEFAULT_CORPUS_TYPE,
+    CorpusTypeValue,
+    ProfileError,
+    normalize_corpus_type,
+    raw_corpus_type,
+    resolve_profile,
+)
 from evaluate import data, metrics
 from evaluate.inference import (
     ModelSpec,
@@ -118,12 +130,20 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
-def _corpus_type(value: str) -> str:
+def _canonical_corpus_type(value: object) -> object:
+    """把已知的旧标识/别名规范成目录名；无法识别时原样返回（不抛错）。"""
+    try:
+        return normalize_corpus_type(value)  # type: ignore[arg-type]
+    except ValueError:
+        return value
+
+
+def _corpus_type(value: str) -> CorpusTypeValue:
     # 只依赖 corpus_metadata 的纯函数，不导入 annotate.spatial_tools 及其 LTP/torch 链。
     try:
-        return normalize_corpus_type(value)
+        return CorpusTypeValue(value)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from None
+        raise argparse.ArgumentTypeError(f"非法语料类型 {value!r}：{exc}") from None
 
 
 def add_batch_args(parser: argparse.ArgumentParser) -> None:
@@ -205,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         metavar="模型",
         default=None,
-        help="待测模型配置名（model_config/api_keys.json 里的键），可给多个分别评测；"
+        help="待测模型配置名（model_config/models.json 里的键），可给多个分别评测；"
         "除 --print-prompt 外必填",
     )
     parser.add_argument(
@@ -214,9 +234,10 @@ def build_parser() -> argparse.ArgumentParser:
              "3/4=分步特征/图式/判定（禁用/启用查表）",
     )
     parser.add_argument(
-        "--corpus-type", default="方位词", metavar="类型",
-        help="默认方位词（localization/location/loc）；趋向动词须显式指定 "
-             "direction/dir/direction_verb；不按文件名推断",
+        "--corpus-type", default=DEFAULT_CORPUS_TYPE, metavar="配置目录",
+        help="config_files 下的配置目录名（如 localization / direction / 自定义目录），"
+             f"默认 {DEFAULT_CORPUS_TYPE}；旧别名 方位词/location/loc 与 "
+             "趋向动词/direction/dir/direction_verb 仍可用；不按文件名推断",
     )
     parser.add_argument("--workers", type=_positive_int, default=config.EVALUATE_WORKERS,
                         help=f"单个模型内部的并发数（默认 {config.EVALUATE_WORKERS}）")
@@ -269,9 +290,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.sync_resume and not args.sync_cache:
         parser.error("--sync-resume 必须显式指定 --sync-cache 的旧缓存路径")
     try:
-        args.corpus_type = _corpus_type(args.corpus_type)
+        raw_type = raw_corpus_type(args.corpus_type)
+        args.corpus_type = _corpus_type(raw_type)
     except argparse.ArgumentTypeError as exc:
         parser.error(str(exc))
+    try:
+        resolve_profile(config._PROJECT_ROOT, raw_type)
+    except ProfileError as exc:
+        parser.error(f"语料类型 {raw_type!r} 不可用：{exc}")
     return args
 
 
@@ -304,7 +330,7 @@ def _file_info(path: str | Path) -> dict:
 
 def build_spec(model: str, *, batch_mode: str) -> ModelSpec:
     """读取一个模型的配置/重试策略/批处理能力；配置错误在花钱前抛出。"""
-    from agents import (
+    from utils.agent.agents import (
         disable_thinking_kwargs, load_model_config, proxy_policy, request_policy,
     )
 
@@ -319,8 +345,7 @@ def build_spec(model: str, *, batch_mode: str) -> ModelSpec:
     proxy_mode, _ = proxy_policy(cfg, model)
     profile = None
     if batch_mode != "off":
-        import batch_inference as bi
-
+        from utils.agent import batch_inference as bi
         profile = bi.batch_profile(model)
         if batch_mode == "native" and not profile.enabled:
             raise ValueError(f"模型 {model!r} 的 --batch native 不可用：{profile.describe()}")
@@ -571,7 +596,7 @@ def _route_metadata(step: int, corpus_type: str, pipeline: dict | None) -> dict:
         "step": metadata.get("step", step),
         "mode": metadata.get("graph", "synonym" if step == 0 else "all_in_one" if step < 3 else "pair"),
         "allow_lookup": metadata.get("allow_lookup", step in (2, 4)),
-        "corpus_type": metadata.get("corpus_type", corpus_type),
+        "corpus_type": _canonical_corpus_type(metadata.get("corpus_type", corpus_type)),
     }
 
 
@@ -817,7 +842,7 @@ def _run_one(
             "step": args.step,
             "mode": "unknown",
             "allow_lookup": args.step in (2, 4),
-            "corpus_type": args.corpus_type,
+            "corpus_type": _canonical_corpus_type(args.corpus_type),
         }
     try:
         run_mode = actual_mode(args.batch, outcome)

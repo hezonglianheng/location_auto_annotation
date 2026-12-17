@@ -1,26 +1,38 @@
 # encoding: utf8
 
+import contextlib
+import os
 from pathlib import Path
 from typing import Any
 
 import sys
 import time
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 if __name__ == "__main__":
     # 直接运行实现模块时也先走轻量 CLI，--help 不会触发下面的 LTP/torch 导入。
     from extract import cli
     raise SystemExit(cli.main())
 
-import config
-import language_check
-from corpus_metadata import normalize_corpus_type
+from utils.settings import config
+from utils.corpus import language_check
+from utils.corpus.corpus_metadata import (
+    DEFAULT_CORPUS_TYPE,
+    ProfileError,
+    ProfileMetadata,
+    default_extract_filename,
+    load_profile_metadata,
+    normalize_corpus_type,
+    resolve_profile,
+    resolve_profile_file,
+)
 from extract import extraction_log
-from extract import local_model_service
-from extract import sentenceFilters
-from extract import sentence_screening
+from extract.llm_screen import local_model_service
+from extract.llm_screen import sentence_screening
 from extract.cli_constants import DEFAULT_FILTER_CONFIG, LEGACY_OUTPUT_NAME
-from extract.entry_in_linux import run_linux_entry
-from extract.entry_in_win import run_windows_entry
+from extract.role_extract.vocab_paths import load_vocab_file
 
 
 def _normalize_paths(value: Any) -> list[str]:
@@ -38,75 +50,156 @@ def _normalize_paths(value: Any) -> list[str]:
     return [p.strip() for p in str(value).split(",") if p.strip()]
 
 
-def _resolve_screen_vocab(generators: list[sentenceFilters.FilterGenerator], vocab_config_paths: list[str]) -> list[str]:
-    """确定筛选前的初筛词表（子串匹配）
+def _rule_kind_from_path(rule_path: str | Path) -> str:
+    """从规则文件所在配置目录推导规范目录名。"""
+    from extract.role_extract.rule_config import profile_dir_for_rule
 
-    优先用 -v 指定的词表；未指定时从筛选配置自动推导（见 FilterGenerator.collect_rule_screens）。
-    自动推导的好处是词表只有一处真源：换了规则/词表配置文件，初筛自动跟着变，不会因为忘改 -v 而静默漏召。
+    return normalize_corpus_type(profile_dir_for_rule(rule_path).name)
 
-    Args:
-        generators (list[FilterGenerator]): 各套规则的生成器
-        vocab_config_paths (list[str]): -v 指定的词表文件路径
 
-    Returns:
-        list[str]: 初筛词表；返回空列表表示不做初筛（最慢，但不会漏召）
-    """
-    if vocab_config_paths:
-        given: set[str] = set()
-        for path in vocab_config_paths:
-            words = sentenceFilters.load_vocab_file(path)
-            given |= words
-            print(f"从词表配置文件 {path} 中加载了 {len(words)} 个词语", "（" + ", ".join(sorted(words)) + "）" if len(words) <= 20 else "")
+def _load_external_profile_metadata(profile_dir: Path) -> ProfileMetadata:
+    """读取项目外配置目录的 config.json5（若有），字段口径与公共契约一致。"""
+    import json5
 
-        # 校验：某条规则的可用初筛词若与给定词表毫无交集，该规则的句子可能被初筛静默滤掉
-        for generator in generators:
-            for name, screen in generator.collect_rule_screens():
-                if screen and not (screen & given):
-                    print(
-                        f"[警告] 配置 {generator.config_path} 的规则 {name} 的最小可用初筛词是 "
-                        f"{''.join(sorted(screen))}，与 -v 词表无交集，该规则可能被初筛漏掉；"
-                        f"建议去掉 -v 改用自动推导"
-                    )
-        return sorted(given)
-
-    all_words: set[str] = set()
-    unscreenable: list[tuple[str, str]] = []
-    for generator in generators:
-        for name, screen in generator.collect_rule_screens():
-            if screen is None:
-                unscreenable.append((generator.family_name, name))
-            else:
-                all_words |= screen
-
-    if unscreenable:
-        print("[警告] 下列规则的判定条件里没有任何词表，无法安全推导初筛词表；")
-        print("       本次不使用初筛（速度较慢，但不会漏掉任何符合条件的句子）：")
-        for family, name in unscreenable:
-            print(f"         {family} :: {name}")
-        return []
-
-    words = sorted(sentenceFilters.substring_minimize(all_words))
-    print(
-        f"从筛选配置自动推导出初筛词表：{len(words)} 个词语",
-        "（" + "".join(words) + "）" if len(words) <= 40 else "",
+    metadata_path = profile_dir / "config.json5"
+    try:
+        text = metadata_path.read_text(encoding="utf-8-sig")
+        data = json5.loads(text, allow_duplicate_keys=False)
+    except Exception as exc:  # noqa: BLE001
+        raise ProfileError(f"解析 JSON5 失败 {metadata_path}：{exc}") from exc
+    if not isinstance(data, dict):
+        raise ProfileError(f"{metadata_path} 必须是 JSON5 对象")
+    unknown = set(data) - {"display_name", "language"}
+    if unknown:
+        raise ProfileError(
+            f"{metadata_path} 含未知字段 {sorted(unknown)}；只允许 display_name 与 language"
+        )
+    display_name = data.get("display_name")
+    if not isinstance(display_name, str) or not display_name.strip():
+        raise ProfileError(f"{metadata_path}.display_name 必须是非空字符串")
+    language_raw = data.get("language")
+    if not isinstance(language_raw, str) or not language_raw.strip():
+        raise ProfileError(f"{metadata_path}.language 必须是非空字符串")
+    try:
+        parsed = language_check.parse_language(language_raw)
+    except ValueError as exc:
+        raise ProfileError(f"{metadata_path}.language 不受支持：{exc}") from exc
+    return ProfileMetadata(
+        name=profile_dir.name,
+        path=profile_dir,
+        display_name=display_name.strip(),
+        language=parsed.iso3,
+        language_raw=language_raw.strip(),
+        language_tag=parsed.tag,
     )
-    return words
+
+
+def _rule_profile_info(rule_path: str | Path) -> tuple[Path, ProfileMetadata | None]:
+    """定位规则所属配置目录并读取元数据。
+
+    指向项目根 ``config_files/<profile>/`` 内的规则必须通过 ``resolve_profile``
+    与元数据校验（不合法直接报错，不回退）；项目外临时规则目录没有
+    ``config.json5`` 时返回 None（保留旧的默认语言行为）。
+    """
+    project_root = Path(config._PROJECT_ROOT).resolve()
+    config_root = project_root / "config_files"
+    absolute = Path(os.path.abspath(rule_path))
+    try:
+        relative = absolute.relative_to(config_root)
+    except ValueError:
+        pass
+    else:
+        if not relative.parts:
+            raise ProfileError(f"规则文件不能直接放在 config_files 根目录：{rule_path}")
+        if relative.parts[0].casefold() == "extract":
+            raise ProfileError(
+                f"不支持旧布局 config_files/extract/<配置目录>/：{rule_path}；"
+                "请迁移到 config_files/<配置目录>/extract/"
+            )
+        profile_name = relative.parts[0]
+        profile_dir = resolve_profile(project_root, profile_name)
+        # 规则文件/链接解析后也必须真实位于该配置目录内（拒绝越界链接/联接）。
+        resolve_profile_file(project_root, profile_name, rule_path)
+        metadata = load_profile_metadata(project_root, profile_name)
+        return profile_dir, metadata
+    from extract.role_extract.rule_config import profile_dir_for_rule
+
+    resolved = Path(rule_path).resolve()
+    profile_dir = profile_dir_for_rule(resolved)
+    metadata_path = profile_dir / "config.json5"
+    if not metadata_path.is_file():
+        return profile_dir, None
+    return profile_dir, _load_external_profile_metadata(profile_dir)
+
+
+def _validate_project_rule_profiles(filter_configs: list[str]) -> None:
+    for path in filter_configs:
+        _rule_profile_info(path)
+
+
+def _language_identity(parsed: language_check.ParsedLanguage) -> tuple[str, str | None]:
+    script = (parsed.script or "").casefold() if parsed.iso3 == "cmn" else None
+    return parsed.iso3, script
+
+
+def _resolve_run_language(
+    language: str | None, filter_configs: list[str]
+) -> tuple[language_check.ParsedLanguage, bool]:
+    """校验配置目录元数据与语言冲突，返回 (生效语言, 是否显式指定)。
+
+    配置语言的优先级与 CLI ``--language`` 同级：二者冲突时直接报错；同一轮混跑
+    不同语言配置先拒绝。项目外且没有 config.json5 的旧规则保持默认语言与
+    ``language_explicit=False``。
+    """
+    configured: list[tuple[ProfileMetadata, language_check.ParsedLanguage]] = []
+    for path in filter_configs:
+        _, metadata = _rule_profile_info(path)
+        if metadata is None:
+            continue
+        try:
+            parsed = language_check.parse_language(metadata.language_raw)
+        except ValueError as exc:
+            raise ProfileError(f"配置目录 {metadata.name!r} 的语言不受支持：{exc}") from exc
+        configured.append((metadata, parsed))
+
+    if configured:
+        identities: dict[tuple[str, str | None], list[ProfileMetadata]] = {}
+        for metadata, parsed in configured:
+            identities.setdefault(_language_identity(parsed), []).append(metadata)
+        if len(identities) > 1:
+            detail = "；".join(
+                f"{identity[0]}{('/' + identity[1]) if identity[1] else ''}: "
+                + "、".join(f"{meta.name}（{meta.language_raw}）" for meta in metas)
+                for identity, metas in identities.items()
+            )
+            raise ValueError(
+                f"本次运行的规则来自不同语言的配置目录：{detail}；请分别运行"
+            )
+
+    provided = language is not None and str(language).strip() != ""
+    if provided:
+        explicit_parsed = language_check.parse_language(language)
+        if configured:
+            metadata, config_parsed = configured[0]
+            if _language_identity(explicit_parsed) != _language_identity(config_parsed):
+                raise ValueError(
+                    f"--language {language!r}（{explicit_parsed.iso3}）与配置目录 "
+                    f"{metadata.name!r} 的语言 {metadata.language_raw!r}"
+                    f"（{config_parsed.iso3}）不一致"
+                )
+        return explicit_parsed, True
+    if configured:
+        return configured[0][1], True
+    return language_check.parse_language(language), False
 
 
 def _resolve_output_paths(tgt_path: str, families: list[str], out_name: str | None) -> list[Path]:
     """按“每套规则一个输出文件”的规则确定输出路径
 
-    - 单套规则且未传 -o：沿用历史文件名 filtered_sentences.jsonl（保证既有流程不受影响）
-    - 多套规则且未传 -o：filtered_sentences_<规则文件名>.jsonl
-    - 传了 -o：单套规则即该文件名；多套规则以它作为前缀，拼上规则文件名
-
-    Args:
-        tgt_path (str): 输出目录
-        families (list[str]): 各套规则的名称（取配置文件名）
-        out_name (str | None): -o 指定的输出文件名
-
-    Returns:
-        list[Path]: 与 families 一一对应的输出文件路径
+    - 单套规则且未传 -o：内置配置保留 filtered_sentences.jsonl；自定义目录使用
+      default_extract_filename（filtered_sentences_<目录名>.jsonl）
+    - 多套规则且未传 -o：filtered_sentences_<规范配置目录名>.jsonl
+    - 传了 -o：单套规则即该文件名；多套规则以它作为前缀，拼上规范配置目录名
     """
     tgt = Path(tgt_path)
     if not tgt.exists():
@@ -114,17 +207,36 @@ def _resolve_output_paths(tgt_path: str, families: list[str], out_name: str | No
     if not tgt.is_dir():
         raise NotADirectoryError(f"输出路径 {tgt} 是一个文件，-t/--tgt_path 需要的是目录")
 
+    canonical_families: list[str] = []
+    for family in families:
+        try:
+            canonical_families.append(normalize_corpus_type(family))
+        except ValueError:
+            canonical_families.append(family)
+    families = canonical_families
+
     if out_name:
         name = out_name if out_name.endswith(".jsonl") else out_name + ".jsonl"
         if len(families) == 1:
-            return [tgt / name]
-        stem = Path(name).stem
-        return [tgt / f"{stem}_{family}.jsonl" for family in families]
+            paths = [tgt / name]
+        else:
+            stem = Path(name).stem
+            paths = [tgt / f"{stem}_{family}.jsonl" for family in families]
+    elif len(families) == 1:
+        paths = [tgt / default_extract_filename(families[0])]
+    else:
+        paths = [tgt / f"filtered_sentences_{family}.jsonl" for family in families]
 
-    if len(families) == 1:
-        return [tgt / LEGACY_OUTPUT_NAME]
-
-    return [tgt / f"filtered_sentences_{family}.jsonl" for family in families]
+    seen: dict[str, Path] = {}
+    for path in paths:
+        key = os.path.normcase(str(path.resolve()))
+        if key in seen:
+            raise ValueError(
+                f"多套规则的输出文件重名，拒绝混写：{seen[key]} 与 {path}；"
+                "请用 -o 指定不同前缀或只运行一类"
+            )
+        seen[key] = path
+    return paths
 
 
 def _run_new_backend(
@@ -153,7 +265,7 @@ def _run_new_backend(
 ):
     """新链路：外部依赖规则 + Stanza/spaCy 后端。"""
     from extract import runner
-    from extract.rule_config import (
+    from extract.role_extract.rule_config import (
         RuleConfigError,
         load_rule_set,
         load_split_config,
@@ -171,37 +283,61 @@ def _run_new_backend(
             phase="config_load",
         )
         raise
+    # 语言与配置目录元数据：先校验 profile / 语言冲突，再触碰筛选器或输出路径。
+    parsed_language, explicit_language = _resolve_run_language(language, filter_configs)
+
     families: list[str] = []
     for rule_set, path in zip(rule_sets, filter_configs):
         try:
-            normalize_corpus_type(rule_set.kind)
+            kind = normalize_corpus_type(rule_set.kind)
         except ValueError as exc:
             raise RuleConfigError(
-                f"规则 {path} 的语料类型无法从所在目录识别：{rule_set.kind!r}；"
-                "请把规则放到 localization/ 或 direction/ 目录下"
+                f"规则 {path} 的语料配置目录名非法：{rule_set.kind!r}（{exc}）"
             ) from exc
-        families.append(rule_set.kind)
+        families.append(kind)
     if len(set(families)) != len(families):
         raise RuleConfigError(
-            f"多套规则产生重复 family 名 {families}；新链路下请只运行一类或分别指定输出"
+            f"多套规则产生重复 family 名 {families}；请分别指定输出或只运行一个配置目录"
         )
 
+    normalized_screen_kind: str | None = None
+    if screen_kind is not None and str(screen_kind).strip():
+        if len(rule_sets) != 1:
+            raise RuleConfigError("--screen-kind 只能用于单套规则")
+        raw_screen_kind = str(screen_kind).strip()
+        try:
+            normalized_screen_kind = normalize_corpus_type(raw_screen_kind)
+        except ValueError as exc:
+            raise RuleConfigError(f"非法的 --screen-kind {screen_kind!r}：{exc}") from exc
+        if normalized_screen_kind != families[0]:
+            raise RuleConfigError(
+                f"--screen-kind {screen_kind!r}（规范化为 {normalized_screen_kind!r}）"
+                f"与规则 {filter_configs[0]} 所属配置目录 {families[0]!r} 不一致"
+            )
+        # 原始输入校验配置目录存在/别名不冲突。
+        from utils.corpus.corpus_metadata import ProfileError
+        try:
+            resolve_profile(Path(config._PROJECT_ROOT), raw_screen_kind)
+        except ProfileError as exc:
+            raise RuleConfigError(f"--screen-kind {screen_kind!r} 不可用：{exc}") from exc
+
+    loaded_vocab_inputs: list[Path] = []
     if vocab_configs:
-        vocabs = sorted(
-            {word for path in vocab_configs for word in sentenceFilters.load_vocab_file(path)}
-        )
+        from extract.role_extract.vocab_paths import resolve_vocab_path
+
+        vocab_words: set[str] = set()
+        for path in vocab_configs:
+            resolved_vocab = resolve_vocab_path(path, project_root=config._PROJECT_ROOT)
+            loaded_vocab_inputs.append(resolved_vocab)
+            vocab_words |= load_vocab_file(str(resolved_vocab))
+        vocabs = sorted(vocab_words)
     else:
         vocabs = sorted({word for rule_set in rule_sets for word in rule_set.anchors.words})
 
-    output_paths = _resolve_output_paths(tgt_path, families, out_name)
-
-    # 语言：--language（ISO 639 1/2/3、BCP 47、项目别名）；未给时回退默认语言
-    # language_check.DEFAULT_LANGUAGE（中文）。语言决定句法模型与词网包。
-    # 解析与模型预检都放在创建/预热 LLM 筛选器之前，尽早失败。
-    parsed_language = language_check.parse_language(language)
+    # 语言：--language 与配置目录 config.json5 的 language 同级校验；配置提供
+    # 语言时 language_explicit=True，确保 language_preflight.check 同样执行。
     iso_language = parsed_language.iso3
     stanza_code = language_check.stanza_language_code(parsed_language)
-    explicit_language = language is not None
     profile = parsed_language.profile
     backend_name = str(nlp_backend or config.NLP_BACKEND or "stanza").lower()
     settings = runner._settings_from_config(
@@ -227,13 +363,13 @@ def _run_new_backend(
         + f"）：Stanza {settings.language} / 词网 {profile.wn_lexicon}"
     )
 
+    output_paths = _resolve_output_paths(tgt_path, families, out_name)
+
     screeners: dict[str, Any] = {}
     # 多套规则共用一份发送额度：上限是本次跑批送 LLM 的条数，不是每套规则各一份。
     budget = sentence_screening.ScreenItemBudget(config.SCREEN_MAX_ITEMS)
     for rule_set, path, family in zip(rule_sets, filter_configs, families):
-        kind = screen_kind or (
-            "方位词" if rule_set.kind == "localization" else "趋向动词"
-        )
+        kind = normalized_screen_kind or family
         screeners[family] = sentence_screening.SentenceScreener(
             family=family,
             config_path=path,
@@ -244,12 +380,11 @@ def _run_new_backend(
             kind=kind,
             budget=budget,
         )
-        screeners[family].warm()
 
     # 分词修正表按语料类型取：每类读取自己目录下的 split_rules.json5，缺失时跳过切分。
     # 显式 --split-config 覆盖本次运行的所有类型（与历史单文件用法一致）；混合两类且
     # 需要不同规则时，请分别运行或改用默认表。显式路径不存在仍报错。
-    kinds = sorted({rule_set.kind for rule_set in rule_sets})
+    kinds = sorted(set(families))
     if split_config:
         explicit = load_split_config(split_config)
         split_cfgs = {kind: explicit for kind in kinds}
@@ -260,39 +395,99 @@ def _run_new_backend(
                 + "；如需不同切分规则请分两次运行"
             )
     else:
-        split_cfgs = {kind: load_split_config_for(kind) for kind in kinds}
+        from extract.role_extract.rule_config import profile_dir_for_rule
+
+        profile_by_kind: dict[str, Path] = {}
+        for kind, path in zip(families, filter_configs):
+            profile_by_kind.setdefault(kind, profile_dir_for_rule(path))
+        split_cfgs = {}
+        for kind in kinds:
+            profile_dir = profile_by_kind.get(kind)
+            if profile_dir is not None:
+                split_cfgs[kind] = load_split_config_for(kind, profile_dir=profile_dir)
+            else:
+                split_cfgs[kind] = load_split_config_for(kind)
     for kind, cfg in split_cfgs.items():
         # 默认表缺失时不做任何事（也不打印），保持“没有文件就跳过切分”的静默行为。
         if cfg.path is not None:
             print(f"[分词配置] {kind}: {cfg.path}")
     print(f"[句法后端] {settings.backend} / {settings.device}")
-    try:
-        stats = runner.run_extraction(
-            src_path,
-            filter_configs,
-            [str(path) for path in output_paths],
-            vocabs,
-            settings=settings,
-            split_cfgs=split_cfgs,
-            screeners=screeners,
-            dedup_window=sentence_dedup_window,
-            input_max_chars=input_max_chars,
-            record_limit=record_limit,
-        )
-    except RuleConfigError as exc:
-        # 规则在 runner 内构建引擎时才暴露的拓扑/编译错误也写日志，再原样抛出。
-        extraction_log.write_config_error_log(
-            exc,
-            filter_configs=filter_configs,
-            log_dir=log_dir,
-            phase="config_compile",
-        )
-        raise
-    print(
-        f"[提取漏斗] 句子 {stats.get('sentences', 0)}，锚点 {stats.get('anchors', 0)}，"
-        f"选中 {stats.get('selected_anchors', 0)}，拒绝 {stats.get('rejected_anchors', 0)}，"
-        f"写出 {stats.get('written_sentences', 0)}"
+
+    # 本地小模型服务生命周期：只有至少一个筛选器真正启用 LLM 时才调用
+    # for_model(enabled=True) 且只建立一次，统一包住所有族的 warm 与提取；
+    # screen_llm=False、无启用族/空提示时完全不调用 for_model，也不读本地服务配置。
+    screening_enabled = bool(screen_llm) and any(
+        bool(getattr(screener, "enabled", False)) for screener in screeners.values()
     )
+    lifecycle = (
+        local_model_service.for_model(screen_model, enabled=True)
+        if screening_enabled
+        else contextlib.nullcontext()
+    )
+    with lifecycle:
+        for screener in screeners.values():
+            screener.warm()
+
+        started_at = time.time()
+        try:
+            stats = runner.run_extraction(
+                src_path,
+                filter_configs,
+                [str(path) for path in output_paths],
+                vocabs,
+                settings=settings,
+                split_cfgs=split_cfgs,
+                screeners=screeners,
+                dedup_window=sentence_dedup_window,
+                input_max_chars=input_max_chars,
+                record_limit=record_limit,
+                extra_inputs=loaded_vocab_inputs,
+            )
+        except RuleConfigError as exc:
+            # 规则在 runner 内构建引擎时才暴露的拓扑/编译错误也写日志，再原样抛出。
+            extraction_log.write_config_error_log(
+                exc,
+                filter_configs=filter_configs,
+                log_dir=log_dir,
+                phase="config_compile",
+            )
+            raise
+        finished_at = time.time()
+        print(
+            f"[提取漏斗] 句子 {stats.get('sentences', 0)}，锚点 {stats.get('anchors', 0)}，"
+            f"选中 {stats.get('selected_anchors', 0)}，拒绝 {stats.get('rejected_anchors', 0)}，"
+            f"写出 {stats.get('written_sentences', 0)}"
+        )
+        # 仅 runner 成功返回后写一次成功日志；日志/统计读取失败只告警，不影响返回值。
+        try:
+            screening_stats: dict[str, Any] = {}
+            for family, screener in screeners.items():
+                stats_reader = getattr(screener, "stats", None)
+                if not callable(stats_reader):
+                    continue
+                try:
+                    screening_stats[family] = stats_reader()
+                except Exception as exc:  # noqa: BLE001 —— 统计读取失败只警告
+                    print(
+                        f"[警告] 读取筛选器 {family} 统计失败：{exc!r}",
+                        file=sys.stderr,
+                    )
+            extraction_log.write_extract_log(
+                stats,
+                src_path=src_path,
+                filter_configs=filter_configs,
+                output_paths=output_paths,
+                vocab_count=len(vocabs),
+                screening_stats=screening_stats,
+                log_dir=log_dir,
+                started_at=started_at,
+                finished_at=finished_at,
+            )
+        except Exception as exc:  # noqa: BLE001 —— 日志写入失败不能改判提取失败
+            print(
+                f"[筛选日志] 写入日志失败：{exc!r}；本轮语料输出不受影响",
+                file=sys.stderr,
+            )
     return stats
 
 
@@ -321,6 +516,7 @@ def main(
     spacy_model_dir: str | None = None,
     stanza_model_dir: str | None = None,
     language: str | None = None,
+    corpus_type: str | None = None,
 ):
     """提取语料中包含指定语言现象的句子
 
@@ -334,8 +530,10 @@ def main(
         screen_model (str): LLM 筛选使用的模型配置名
         screen_workers (int | None): LLM 筛选的并发线程数；None = 模型配置 screen_workers 或全局默认
         screen_batch_size (int | None): 每次 LLM 请求的判定项数；None = 模型配置或全局默认
-        screen_kind (str | None): 强制指定词类型（方位词/趋向动词）；None = 按规则配置名推断。
-            只能用于单套规则——多套规则各有各的词类型，不能共用一个强制值
+        screen_kind (str | None): 兼容参数：强制指定配置目录名（接受历史别名与自定义目录名）；
+            None = 按规则所在配置目录。只能用于单套规则，且必须与规则所属目录一致
+        corpus_type (str | None): 配置目录名或历史别名；省略 -f 时按它定位
+            config_files/<目录>/extract/dependency_rules.json5，与 -f 都省略时默认 localization
         extract_workers (int): 文本切句的并发线程数
         filter_workers (int): 规则筛选的进程数（0 = 自动，1 = 串行）
         sentence_dedup_window (int | None): 跨文件句子去重窗口；None 取
@@ -350,26 +548,72 @@ def main(
     """
     filter_configs = _normalize_paths(filter_config_path) or ([DEFAULT_FILTER_CONFIG] if DEFAULT_FILTER_CONFIG else [])
     vocab_configs = _normalize_paths(vocab_config_path)
+    provided_rules = bool(filter_configs)
+    raw_requested_type = (
+        str(corpus_type).strip()
+        if corpus_type is not None and str(corpus_type).strip()
+        else None
+    )
+    requested_type: str | None = None
+    if raw_requested_type is not None:
+        requested_type = normalize_corpus_type(raw_requested_type)
+    project_root = Path(config._PROJECT_ROOT)
 
     if not filter_configs:
-        # 默认值为空是刻意的（见 DEFAULT_FILTER_CONFIG）：这里把可选项直接列出来，
-        # 免得「按默认跑」变成一次必然失败、却看不出该选哪个的 FileNotFoundError（E2）
-        candidates = sorted(
-            p.relative_to(Path(config._PROJECT_ROOT) / "config_files").as_posix()
-            for p in (Path(config._PROJECT_ROOT) / "config_files").glob("*/dependency_rules.json5")
-        )
-        raise ValueError(
-            "必须用 -f/--filter_config_path 指定筛选配置（方位词与趋向动词是两套不同的规则）："
-            f"config_files 下有 {'、'.join(candidates) or '（无）'}"
-        )
+        if requested_type is None:
+            requested_type = DEFAULT_CORPUS_TYPE
+            raw_requested_type = DEFAULT_CORPUS_TYPE
+        profile_dir = resolve_profile(project_root, raw_requested_type)
+        candidate = profile_dir / "extract" / "dependency_rules.json5"
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                f"配置目录 {profile_dir.name!r} 缺少规则文件：{candidate}"
+            )
+        filter_configs = [str(candidate)]
 
     for path in filter_configs:
         if not Path(path).is_file():
             candidates = sorted(
                 p.relative_to(Path(config._PROJECT_ROOT) / "config_files").as_posix()
-                for p in (Path(config._PROJECT_ROOT) / "config_files").glob("*/*.json5")
+                for p in (Path(config._PROJECT_ROOT) / "config_files").glob("*/extract/*.json5")
             )
             raise FileNotFoundError(f"找不到筛选配置文件 {path}；config_files 下有：{candidates}")
+
+    if requested_type is not None and provided_rules:
+        if len(filter_configs) != 1:
+            raise ValueError(
+                "--corpus-type 只能与单套 -f/--filter_config_path 同时使用；"
+                "多套规则请分别检查各自所属的配置目录"
+            )
+        # 显式 --corpus-type 必须指向真实存在的配置目录（保留原始输入检查别名冲突）。
+        resolve_profile(project_root, raw_requested_type)
+        rule_kind = _rule_kind_from_path(filter_configs[0])
+        if rule_kind != requested_type:
+            raise ValueError(
+                f"--corpus-type {corpus_type!r}（规范化为 {requested_type!r}）与规则 "
+                f"{filter_configs[0]} 所属配置目录 {rule_kind!r} 不一致"
+            )
+
+    # -f 指向项目 config_files/<profile>/ 内的规则必须通过目录与元数据校验。
+    _validate_project_rule_profiles(filter_configs)
+
+    normalized_screen_kind: str | None = None
+    if screen_kind is not None and str(screen_kind).strip():
+        if len(filter_configs) != 1:
+            raise ValueError("--screen-kind 只能用于单套规则；多套规则请让程序按各自规则目录处理")
+        raw_screen_kind = str(screen_kind).strip()
+        try:
+            normalized_screen_kind = normalize_corpus_type(raw_screen_kind)
+        except ValueError as exc:
+            raise ValueError(f"非法的 --screen-kind {screen_kind!r}：{exc}") from exc
+        rule_kind = _rule_kind_from_path(filter_configs[0])
+        if normalized_screen_kind != rule_kind:
+            raise ValueError(
+                f"--screen-kind {screen_kind!r}（规范化为 {normalized_screen_kind!r}）"
+                f"与规则 {filter_configs[0]} 所属配置目录 {rule_kind!r} 不一致"
+            )
+        resolve_profile(project_root, raw_screen_kind)
+    screen_kind = normalized_screen_kind
 
     if sentence_dedup_window is None:
         sentence_dedup_window = config.SENTENCE_DEDUP_WINDOW
@@ -385,135 +629,36 @@ def main(
         )
 
     backend = str(nlp_backend or config.NLP_BACKEND or "stanza").lower()
-    if backend not in {"stanza", "spacy", "ltp"}:
-        raise ValueError(f"未知 --nlp-backend {backend!r}；可选 stanza、spacy、ltp")
-
     if backend == "ltp":
-        # 旧 LTP 链路没有 lemma/UPOS，词表与规则也只面向中文；显式拒绝其他语言，
-        # 避免 --language 被静默忽略后用中文资源处理外文语料。
-        iso3 = language_check.normalize_language(language or language_check.DEFAULT_LANGUAGE)
-        if iso3 != "cmn":
-            raise ValueError(
-                "旧 --nlp-backend ltp 链路仅支持中文（cmn）；"
-                "其他语言请使用 --nlp-backend stanza 或 spacy"
-            )
-        # 显式旧链路：让当前进程与 spawn 子进程都用旧缓存实现。
-        import os
-
-        os.environ["EXTRACT_NLP_BACKEND"] = "ltp"
-        sentenceFilters.cache = sentenceFilters.SentenceTaskCache(legacy_ltp=True)
-        print("[弃用提示] --nlp-backend ltp 使用旧 LTP/SDP 链路；新语料请使用 stanza/spacy。")
-    else:
-        _run_new_backend(
-            src_path,
-            tgt_path,
-            filter_configs,
-            vocab_configs,
-            out_name,
-            screen_llm=screen_llm,
-            screen_model=screen_model,
-            screen_workers=screen_workers,
-            screen_batch_size=screen_batch_size,
-            screen_kind=screen_kind,
-            sentence_dedup_window=sentence_dedup_window,
-            record_limit=record_limit,
-            nlp_backend=backend,
-            nlp_device=nlp_device,
-            split_config=split_config,
-            input_max_chars=input_max_chars,
-            log_dir=log_dir,
-            spacy_model=spacy_model,
-            spacy_model_dir=spacy_model_dir,
-            stanza_model_dir=stanza_model_dir,
-            language=language,
+        raise ValueError(
+            "旧 --nlp-backend ltp 链路及其 LTP/SDP 提取器已移除；"
+            "请使用 --nlp-backend stanza 或 spacy，并改用 config_files/<目录>/extract/dependency_rules.json5"
         )
-        return None
+    if backend not in {"stanza", "spacy"}:
+        raise ValueError(f"未知 --nlp-backend {backend!r}；可选 stanza、spacy")
 
-    generators = [sentenceFilters.FilterGenerator(path) for path in filter_configs]
-    families = [generator.family_name for generator in generators]
-    if len(set(families)) != len(families):
-        raise ValueError(f"多个筛选配置的文件名（不含扩展名）重复，无法区分输出文件：{families}")
-
-    vocabs = _resolve_screen_vocab(generators, vocab_configs)
-    output_paths = _resolve_output_paths(tgt_path, families, out_name)
-
-    if screen_kind and len(filter_configs) > 1:
-        raise ValueError("--screen-kind 只能用于单套规则；多套规则请让程序按各自的配置文件名推断词类型")
-
-    screeners = sentence_screening.build_screeners(
-        generators,
-        model_key=screen_model,
-        llm=screen_llm,
-        workers=screen_workers,
-        batch_size=screen_batch_size,
-        kind=screen_kind,
+    _run_new_backend(
+        src_path,
+        tgt_path,
+        filter_configs,
+        vocab_configs,
+        out_name,
+        screen_llm=screen_llm,
+        screen_model=screen_model,
+        screen_workers=screen_workers,
+        screen_batch_size=screen_batch_size,
+        screen_kind=screen_kind,
+        sentence_dedup_window=sentence_dedup_window,
+        record_limit=record_limit,
+        nlp_backend=backend,
+        nlp_device=nlp_device,
+        split_config=split_config,
+        input_max_chars=input_max_chars,
+        log_dir=log_dir,
+        spacy_model=spacy_model,
+        spacy_model_dir=spacy_model_dir,
+        stanza_model_dir=stanza_model_dir,
+        language=language,
     )
-    for family, screener in screeners.items():
-        print(f"[LLM 筛选计划] {family}：{screener.describe()}")
-
-    # 本地小模型（api_keys.json 里该模型带 local_service 块）在这里拉起服务；
-    # 远程模型或筛选器整体未启用时是空上下文，不会碰任何进程。
-    # 范围一直包到漏斗日志写盘之后，保证正常结束、异常与 Ctrl-C 都会走到 stop()。
-    screen_active = screen_llm and any(screener.enabled for screener in screeners.values())
-    with local_model_service.for_model(screen_model, enabled=screen_active):
-        for family, screener in screeners.items():
-            # 提示语已填时提前建模型：模型配置错在启动时暴露，不留给筛选线程
-            screener.warm()
-
-        print(f"[筛选计划] 共 {len(filter_configs)} 套规则：")
-        for config_path, output_path in zip(filter_configs, output_paths):
-            print(f"    {config_path}  ->  {output_path}")
-        if vocabs:
-            print(f"[筛选计划] 初筛词表 {len(vocabs)} 个词语，未通过初筛的句子不会送入 LTP")
-        else:
-            print("[筛选计划] 未使用初筛")
-        if sentence_dedup_window:
-            print(
-                f"[筛选计划] 句子去重窗口 {sentence_dedup_window}"
-                "（原句精确匹配，仅保留窗口内首次出现；0=关闭）"
-            )
-        else:
-            print("[筛选计划] 句子去重已关闭")
-
-        started_at = time.time()
-        if sys.platform.startswith("win"):
-            stats = run_windows_entry(
-                src_path,
-                filter_configs,
-                output_paths,
-                vocabs,
-                screeners=screeners,
-                extract_workers=extract_workers,
-                filter_workers=filter_workers,
-                screen_kind=screen_kind,
-                sentence_dedup_window=sentence_dedup_window,
-                record_limit=record_limit,
-            )
-        else:
-            stats = run_linux_entry(
-                src_path,
-                filter_configs,
-                output_paths,
-                vocabs,
-                screeners=screeners,
-                extract_workers=extract_workers,
-                filter_workers=filter_workers,
-                screen_kind=screen_kind,
-                sentence_dedup_window=sentence_dedup_window,
-                record_limit=record_limit,
-            )
-
-        # 两个平台共用同一个成功出口：语料文件已原子替换后才写漏斗日志。
-        # 运行中途抛错不会走到这里，避免留下一份“看起来完整”的统计。
-        extraction_log.write_extract_log(
-            stats,
-            src_path=src_path,
-            filter_configs=filter_configs,
-            output_paths=output_paths,
-            vocab_count=len(vocabs),
-            screening_stats={family: screener.stats() for family, screener in screeners.items()},
-            log_dir=log_dir,
-            started_at=started_at,
-            finished_at=time.time(),
-        )
+    return None
 

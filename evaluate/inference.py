@@ -20,13 +20,15 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.parse import urlsplit, urlunsplit
 
-import config
-import file_paths
-import retry
-import sync_cache
-import temperature_policy as tp
-import utils
+from utils.settings import config
+from utils.pipeline import file_paths
+from utils.agent import retry
+from utils.agent import sync_cache
+from utils.agent import temperature_policy as tp
+from utils import prompt_reading
 from evaluate.data import EvalSample
+from credentials_manage import credentials
+from credentials_manage import model_config as model_config_module
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PROMPT_DIR = _PROJECT_ROOT / "system_prompt" / "evaluate"
@@ -253,7 +255,7 @@ def _flatten_generation(value: dict, prefix: str = "") -> tuple[dict, bool]:
 
 def public_generation(cfg: dict) -> dict:
     """把实际生效的思考/生成策略压缩成固定安全字段；未知参数只标记存在。"""
-    from agents import disable_thinking_kwargs
+    from utils.agent.agents import disable_thinking_kwargs
 
     configured = cfg.get("disable_thinking")
     source = "default" if configured is None else "explicit_empty" if configured == {} else "override"
@@ -301,7 +303,7 @@ def public_model_info(
     if use_native:
         override = batch.extra
     else:
-        from agents import disable_thinking_kwargs
+        from utils.agent.agents import disable_thinking_kwargs
 
         override = disable_thinking_kwargs(cfg)
     # 报告只展示“实际发送”的温度：总开关关闭时一律 None；开启时取与请求相同的
@@ -383,8 +385,12 @@ class SafeBatchProfile:
 
 
 def private_model_identity(spec: ModelSpec) -> str:
-    """不可见的运行配置摘要：用于续跑校验，不写回报告。"""
-    cfg = {key: value for key, value in spec.cfg.items() if key != "api_key"}
+    """不可见的运行配置摘要：用于续跑校验，不写回报告。
+
+    认证字段（``api_key`` / ``credential`` / ``batch.credential``）整体剔除：
+    换密钥、换凭据名都不该让旧评测快照失效；换模型、端点、生成参数仍会拒绝续跑。
+    """
+    cfg = model_config_module.strip_credentials(spec.cfg)
     batch = None
     if spec.batch is not None:
         batch = {
@@ -411,7 +417,7 @@ def pipeline_provenance(pipeline, spec: ModelSpec) -> dict:
     这里保留提示语、模板、配置表、示例、输出 schema 和实现文件的版本/哈希，
     让外部知道复现依赖哪些材料；实际模型配置不在这份材料快照中出现。
     """
-    import batch_inference as bi
+    from utils.agent import batch_inference as bi
     from evaluate import annotation
 
     agents = {}
@@ -457,7 +463,7 @@ def pipeline_provenance(pipeline, spec: ModelSpec) -> dict:
         }
     # 除提示语文件外，user message 和本地解析还受这些共享实现影响；版本变化宁可拒绝续跑。
     modules = (annotation, annotation.sa, annotation.sg, annotation.st, annotation.tables,
-               annotation.pe, annotation.sa.agent_factory, bi, retry, utils)
+               annotation.pe, annotation.sa.agent_factory, bi, retry, prompt_reading)
     implementation = {
         module.__name__: hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest()
         for module in modules
@@ -479,7 +485,7 @@ def pipeline_private_identity(pipeline, spec: ModelSpec) -> str:
 def _sync_structured_output(spec: ModelSpec) -> str:
     """同步链路实际使用的结构化输出策略；与 agents 工厂共用同一份配置规则。"""
     try:
-        from agents import structured_output_mode
+        from utils.agent.agents import structured_output_mode
         return f"{structured_output_mode(spec.cfg, spec.key)}_strategy"
     except Exception:  # noqa: BLE001 —— 配置错误会在模型调用处另行报告
         return "unknown"
@@ -492,7 +498,7 @@ def sync_model_identity(spec: ModelSpec, agents) -> dict:
     对比），敏感值统一为 ``<redacted>``，base_url 去掉账号与查询参数。因此换密钥
     不会让旧结果失效；换模型、端点、温度、结构化输出策略或提示材料会拒绝续跑。
     """
-    from agents import disable_thinking_kwargs
+    from utils.agent.agents import disable_thinking_kwargs
 
     cfg = spec.cfg
     return {
@@ -771,8 +777,7 @@ def _run_sync(pipeline, outcome, *, workers, cfg, items=None, session=None, scop
 def _run_batch(spec, pipeline, outcome, *, workers, cache_path, poll_seconds,
                timeout_seconds, chunk_size, resume, allow_sync_fallback, log,
                on_progress=None):
-    import batch_inference as bi
-
+    from utils.agent import batch_inference as bi
     private_identity = pipeline_private_identity(outcome.pipeline, spec)
     identity = _validate_cache_identity(
         cache_path, outcome.pipeline, spec, resume=resume, private_identity=private_identity)
@@ -808,6 +813,14 @@ def _run_batch(spec, pipeline, outcome, *, workers, cache_path, poll_seconds,
             except bi.BatchTimeout as exc:
                 if exc.job is not None and exc.job.batch_id in lifecycle["accepted_jobs"]:
                     # 已知 job 的 wait/collect 停止了串行 run，余下键确定未提交。
+                    lifecycle["pending_keys"] = []
+                    persist_lifecycle()
+                raise
+            except credentials.CredentialError:
+                # 凭据在 _headers() 里解析失败：一次 HTTP 都没发出去。这不是「可能已受理」，
+                # 若留着 pending_keys，补齐密钥后 --batch-resume 会被永久禁止，还会要求
+                # 用户去供应商后台确认一笔从未存在的请求。仅当确实一个 job 都没建过时清理。
+                if not getattr(self.client, "batches", 0):
                     lifecycle["pending_keys"] = []
                     persist_lifecycle()
                 raise

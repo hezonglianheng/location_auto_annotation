@@ -18,8 +18,8 @@ from __future__ import annotations
 import re
 from typing import Iterable, Iterator
 
-import config
-import language_check
+from utils.settings import config
+from utils.corpus import language_check
 from syntax_backend.types import SourceRef, TextBlock
 
 WHITESPACE_RE = re.compile(
@@ -82,8 +82,11 @@ def _split_line(text: str, line_start: int, line_end: int) -> Iterator[tuple[int
             index += 1
             continue
 
-        # 终止符后的连续闭引号/闭合括号属于前一块。
+        # 终止符后的连续闭引号/闭合括号属于前一块；紧跟的空白也留在前一块，
+        # 避免句间/句尾空白被拆成独立块后丢弃（原文保真）。
         while end < line_end and text[end] in _CLOSERS:
+            end += 1
+        while end < line_end and text[end].isspace():
             end += 1
         yield cursor, end
         cursor = end
@@ -117,10 +120,12 @@ def iter_preblocks(
 
     for raw_start, raw_end in lines:
         for start, end in _split_line(article, raw_start, raw_end):
-            start, end = _strip_span(article, start, end)
-            if start >= end:
-                continue
             piece = article[start:end]
+            stripped = piece.strip()
+            if not stripped:
+                continue
+            # 实际送入模型的是未裁剪的 piece（保留原文空白），因此长度上限必须
+            # 按真实输入长度判断，不能让超长首尾空白绕过预分块上限。
             if limit > 0 and len(piece) > limit:
                 yield {
                     "scope": "preblock",

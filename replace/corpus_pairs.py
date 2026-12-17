@@ -5,9 +5,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from extract import sentence_screening as screening
-from corpus_metadata import PAIR_CORPORA
-from filter_funcs import normalize, token_char_spans
+from extract.llm_screen import sentence_screening as screening
+from utils.corpus.corpus_metadata import normalize_corpus_type
+from utils.corpus.filter_funcs import normalize, token_char_spans
 
 PAIR_SCHEMA_VERSION = "1.0"
 
@@ -168,11 +168,22 @@ def pair_status(a: dict, b: dict) -> str:
     return "true"
 
 
+def _valid_corpus_type(value: Any) -> bool:
+    """任意非空合法配置目录名（含旧中文别名/自定义目录）都算有效标识。"""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        normalize_corpus_type(value)
+    except ValueError:
+        return False
+    return True
+
+
 def is_prepared_pair(record: dict) -> bool:
     """不信任行级 true 标记：复核两侧逐位置判定以及切片/关注词的对应关系。"""
     if not isinstance(record, dict) or record.get("pair_schema_version") != PAIR_SCHEMA_VERSION:
         return False
-    if record.get("corpus_type") not in PAIR_CORPORA or not isinstance(record.get("candidate"), dict):
+    if not _valid_corpus_type(record.get("corpus_type")) or not isinstance(record.get("candidate"), dict):
         return False
     checks = record.get("pair_screening")
     pair = record.get("pair")

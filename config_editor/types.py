@@ -22,7 +22,7 @@ class FileSpec:
     """实际文件名。"""
 
     kind: str
-    """编辑器类型：split / dependency / lexeme / prompt。"""
+    """编辑器类型：JSON5 表单 / JSON5 源码 / 纯文本 / CSV 矩阵。"""
 
     at_type_root: bool = False
     """为 True 时实际路径在 ``config_files/<配置目录>/`` 根部，而不是模块子目录。"""
@@ -64,15 +64,35 @@ class FileEntry:
 
 
 SUPPORTED_SPECS: tuple[FileSpec, ...] = (
-    FileSpec("extract", "split_rules.json5", "split"),
+    FileSpec("root", "config.json5", "config", at_type_root=True),
+    FileSpec("root", "alter_rules.json5", "alter", at_type_root=True),
+    FileSpec("extract", "extractable.txt", "prompt", at_type_root=True),
+    FileSpec("extract", "vocab.json5", "vocab"),
     FileSpec("extract", "dependency_rules.json5", "dependency"),
     FileSpec("extract", "role_lexeme.json5", "lexeme"),
-    FileSpec("extract", "extractable.txt", "prompt", at_type_root=True),
+    FileSpec("extract", "split_rules.json5", "split"),
+    FileSpec("annotate", "feature_classes.json5", "annotate_json"),
+    FileSpec("annotate", "feature_examples.json5", "annotate_json"),
+    FileSpec("annotate", "schema_table.json5", "annotate_json"),
+    FileSpec("annotate", "schema_examples.json5", "annotate_json"),
+    FileSpec("annotate", "judge_examples.json5", "annotate_json"),
+    FileSpec("annotate", "judge_table.csv", "csv"),
 )
-"""本期支持编辑的文件白名单；顺序即前端树中的展示顺序。"""
+"""本期支持编辑的文件白名单；顺序即前端树中的展示顺序。
 
-JSON5_KINDS = frozenset({"split", "dependency", "lexeme"})
+共享的 ``system_prompt/`` 位于配置目录之外，不属于单个配置，因此不在白名单内。
+"""
+
+JSON5_KINDS = frozenset(
+    {"config", "alter", "vocab", "split", "dependency", "lexeme", "annotate_json"}
+)
 """需要按 JSON5 解析、校验与注释预览的文件类型。"""
 
-MODULES: tuple[str, ...] = ("extract", "annotate")
-"""前端展示的模块层级；annotate 本期只展示、不提供可编辑文件。"""
+CSV_KINDS = frozenset({"csv"})
+"""按 CSV 矩阵编辑、同时保留原文结构的文件类型。"""
+
+SOURCE_ONLY_KINDS = frozenset({"config", "alter", "vocab", "annotate_json"})
+"""只提供源码入口（不提供表单）的 JSON5 文件类型。"""
+
+MODULES: tuple[str, ...] = ("root", "extract", "annotate")
+"""前端展示的模块层级。"""

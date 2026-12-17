@@ -5,10 +5,15 @@
 """
 
 import argparse
+import sys
+from pathlib import Path
 
-import config
-import language_check
-from corpus_metadata import SCREEN_PROMPT_FILES
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.settings import config
+from utils.corpus import language_check
+from utils.corpus.corpus_metadata import CorpusTypeValue, raw_corpus_type
 from extract.cli_constants import DEFAULT_FILTER_CONFIG, LEGACY_OUTPUT_NAME
 
 
@@ -19,19 +24,27 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例：\n"
-            "  python -m extract input.jsonl -f config_files/direction/dependency_rules.json5 --no-llm-screen\n"
-            "  python -m extract input_dir -f config_files/localization/dependency_rules.json5 "
-            "-f config_files/direction/dependency_rules.json5 -o multi -t results\n"
+            "  python -m extract input.jsonl -f config_files/direction/extract/dependency_rules.json5 --no-llm-screen\n"
+            "  python -m extract input_dir -f config_files/localization/extract/dependency_rules.json5 "
+            "-f config_files/direction/extract/dependency_rules.json5 -o multi -t results\n"
         ),
     )
     parser.add_argument("src_path", type=str, help="输入文件或目录路径；传目录时读取其中的 *.jsonl")
     parser.add_argument(
+        "--corpus-type",
+        type=CorpusTypeValue,
+        default=None,
+        help="配置目录名或历史别名（localization/方位词、direction/趋向动词，或 config_files 下的自定义目录名）；"
+        "省略 -f 时按它选择 config_files/<目录>/extract/dependency_rules.json5，"
+        "与 -f 都省略时默认 localization；与 -f 同时给出时必须是单套规则且目录一致",
+    )
+    parser.add_argument(
         "-f", "--filter_config_path", action="append", type=str, default=None,
         help="筛选配置文件路径，可重复传入（也可用逗号分隔）以同时运行多套规则；"
-        "必须显式指定（两套规则的研究口径不同，不默认替你选）："
-        "config_files/direction/dependency_rules.json5（趋向动词）或 "
-        "config_files/localization/dependency_rules.json5（方位词）。"
-        "旧 *_expressions.json5 需显式加 --nlp-backend ltp",
+        "旧版本必须显式指定，现已可省略（默认按 --corpus-type，缺省 localization 定位）；"
+        "也可显式传入 config_files/direction/extract/dependency_rules.json5（趋向动词）或 "
+        "config_files/localization/extract/dependency_rules.json5（方位词）。"
+        "旧 *_expressions.json5 与 --nlp-backend ltp 已移除",
     )
     parser.add_argument(
         "-v", "--vocab_config_path", action="append", type=str, default=None,
@@ -45,8 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-o", "--out_name", type=str, default=None,
         help=f"输出文件名；只有一套规则时即该文件名，多套规则时作为前缀（如 -o out 得到 out_规则名.jsonl）；"
-        f"文件名会自动补 .jsonl。省略时单规则写 {LEGACY_OUTPUT_NAME}，"
-        f"多规则写 filtered_sentences_<规则文件名>.jsonl",
+        f"文件名会自动补 .jsonl。省略时单规则内置配置写 {LEGACY_OUTPUT_NAME}、"
+        f"自定义目录写 filtered_sentences_<配置目录名>.jsonl，多规则写 filtered_sentences_<配置目录名>.jsonl",
     )
     parser.add_argument(
         "--no-llm-screen",
@@ -57,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--screen-model",
         default=config.SCREEN_MODEL,
-        help=f"LLM 筛选使用的模型配置名（model_config/api_keys.json 里的键），默认 {config.SCREEN_MODEL}",
+        help=f"LLM 筛选使用的模型配置名（model_config/models.json 里的键），默认 {config.SCREEN_MODEL}",
     )
     parser.add_argument(
         "--screen-workers",
@@ -75,10 +88,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--screen-kind",
-        choices=sorted(SCREEN_PROMPT_FILES),
         default=None,
-        help="强制指定筛选提示语的词类型。默认按规则配置文件名推断（localization→方位词，"
-        "direction→趋向动词）；只能用于单套规则",
+        help="兼容参数：强制指定筛选使用的配置目录名（接受历史别名与自定义目录名，统一规范为目录名）；"
+        "默认取规则所在配置目录；只能用于单套规则且必须与规则所属配置目录一致",
     )
     parser.add_argument(
         "--extract-workers",
@@ -108,8 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
         "0 或负数表示不限制，默认读取全部",
     )
     parser.add_argument(
-        "--nlp-backend", choices=("stanza", "spacy", "ltp"), default=None,
-        help="句法后端；默认取 config.NLP_BACKEND（stanza）。旧 LTP/SDP 规则需显式 ltp",
+        "--nlp-backend", choices=("stanza", "spacy"), default=None,
+        help="句法后端；默认取 config.NLP_BACKEND（stanza）。可选 stanza、spacy；旧 ltp 已移除",
     )
     parser.add_argument("--nlp-device", default=None, help="后端设备，如 cpu / cuda:0")
     parser.add_argument(
@@ -174,6 +186,8 @@ def main(argv=None):
         value = getattr(args, key)
         if value is not None:
             extra[key] = value
+    if args.corpus_type is not None:
+        extra["corpus_type"] = raw_corpus_type(args.corpus_type)
     language = args.language or prompt_language()
     if language is not None:
         extra["language"] = language

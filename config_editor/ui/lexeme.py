@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from config_editor.ui.forms_common import (
@@ -58,8 +59,15 @@ DEFAULT_SKIP_UPOS: tuple[str, ...] = ("PROPN", "PRON")
 """``skip_upos`` 省略时加载器使用的默认值。"""
 
 
-def render_lexeme(container: Any, data: dict, on_change: Callable[[], None]) -> None:
+def render_lexeme(
+    container: Any,
+    data: dict,
+    on_change: Callable[[], None],
+    *,
+    project_root: str | Path | None = None,
+) -> None:
     """在 ``container`` 内渲染语义角色词网表单；``data`` 原地修改并回调 ``on_change``。"""
+    del project_root  # 保留参数兼容旧调用；说明文档入口已移至顶部“说明文档”按钮。
     root = form_root(container, "lexeme")
     if not isinstance(data, dict):
         with root:

@@ -20,27 +20,60 @@ from nicegui import app, ui
 
 from config_editor.repository import Workspace
 from config_editor.ui.editor import EditorPage
+from config_editor.ui.styles import register_resource_static
 
 __all__ = ["run_editor"]
 
 
-def run_editor(*, root: Path, corpus_types: list[str], host: str, port: int, show: bool) -> None:
+def run_editor(
+    *,
+    root: Path,
+    corpus_types: list[str] | None,
+    host: str,
+    port: int,
+    show: bool,
+) -> None:
     """启动配置编辑器的浏览器界面。
 
     Args:
         root: 项目根目录（``config_files`` 的上一级）。
-        corpus_types: 要展示的配置目录名列表（可含旧别名）；为空时展示工作区发现的全部有效目录。
+        corpus_types: 显式限定要展示的配置目录名列表（可含旧别名）；
+            None 表示未筛选，每次页面加载/刷新都动态发现全部有效目录并允许新建。
         host: 监听地址。
         port: 监听端口。
         show: 是否自动打开浏览器。
     """
     workspace = Workspace(root)
-    selected = tuple(corpus_types) or workspace.corpus_types
-    workspace.entries(selected)  # 启动前校验语料类型名，避免打开页面后才报错
+    selected = (
+        tuple(workspace.canonical_corpus_type(name) for name in corpus_types)
+        if corpus_types is not None
+        else None
+    )
+    if selected is not None:
+        workspace.entries(selected)  # 启动前校验语料类型名，避免打开页面后才报错
+
+    # 挂载 /resource 后，页面以 <link rel="stylesheet"> / <script src> 引用
+    # resource 下的实际文件，说明文档也通过同一静态目录打开；挂载失败时样式和
+    # 主题脚本会回退到内联注入，说明文档入口则给出明确不可用提示，不阻止启动。
+    static_resources_ready = register_resource_static(root)
+    if not static_resources_ready:
+        print(
+            "警告：本地样式静态目录不可用，将回退为页面内联样式；说明文档入口不可用。",
+            file=sys.stderr,
+            flush=True,
+        )
 
     @ui.page("/")
     def index() -> None:
-        EditorPage(workspace, selected).build()
+        # 未显式筛选时每次新页面/刷新都重新发现配置目录，避免服务启动后新建的
+        # 目录只在当前标签页可见；显式筛选模式固定目录并禁用新建入口。
+        EditorPage(
+            workspace,
+            tuple(workspace.corpus_types) if selected is None else selected,
+            allow_create=selected is None,
+            dynamic_profiles=selected is None,
+            static_resources_ready=static_resources_ready,
+        ).build()
 
     if show:
         def open_browser_when_ready() -> None:
@@ -100,6 +133,8 @@ def run_editor(*, root: Path, corpus_types: list[str], host: str, port: int, sho
         show=False,
         reload=False,
         title="配置编辑器",
-        dark=None,
+        # 默认浅色，避免首次进入时受系统深色偏好影响；页面内的亮/暗切换由
+        # ui.dark_mode 与共享的 theme.js 控制。
+        dark=False,
         show_welcome_message=False,
     )

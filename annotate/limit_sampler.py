@@ -43,7 +43,8 @@ from pathlib import Path
 from typing import Iterator
 
 from annotate import spatial_tools as st
-from filter_funcs import (
+from utils.corpus.corpus_metadata import normalize_corpus_type
+from utils.corpus.filter_funcs import (
     DEFAULT_MODE,
     DEFAULT_SEED,
     LIMIT_MODES,
@@ -127,10 +128,20 @@ def _iter_candidates(
                 if stats is not None:
                     stats["skipped_ineligible"] += 1
                 continue
-            if row.get("corpus_type") != corpus_type:
+            expected_type = normalize_corpus_type(corpus_type)
+            row_type = row.get("corpus_type")
+            try:
+                actual_type = (
+                    normalize_corpus_type(row_type)
+                    if isinstance(row_type, str) and row_type.strip()
+                    else None
+                )
+            except ValueError:
+                actual_type = None
+            if actual_type != expected_type:
                 raise ValueError(
-                    f"{path} 第 {line_no} 行句对的 corpus_type={row.get('corpus_type')!r} "
-                    f"与 --corpus-type={corpus_type!r} 不一致，不能使用另一词性的标注配置"
+                    f"{path} 第 {line_no} 行句对的 corpus_type={row_type!r} "
+                    f"与 --corpus-type={corpus_type!r} 不一致，不能使用另一配置目录的标注配置"
                 )
             if skip > 0:
                 skip -= 1
@@ -445,6 +456,7 @@ def select_pairs(
         raise ValueError(f"limit 必须是大于 0 的整数，收到 {limit!r}")
 
     corpus = Path(path)
+    corpus_type = normalize_corpus_type(corpus_type)
     stats = _base_stats(limit=limit, mode=mode, seed=seed, corpus_type=corpus_type, offset=offset)
     if mode == "sequential":
         records = _iter_sequential(corpus, limit, stats, offset, corpus_type)

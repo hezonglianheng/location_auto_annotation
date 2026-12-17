@@ -25,6 +25,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from extract import records
+from utils.corpus.corpus_metadata import normalize_corpus_type
 
 ROLE_ALIASES = {
     "figure": ("figure", "target"),
@@ -33,7 +34,11 @@ ROLE_ALIASES = {
 }
 ROLE_NAMES = tuple(ROLE_ALIASES)
 KNOWN_BACKENDS = frozenset({"stanza", "spacy", "ltp"})
-KIND_LABELS = {"方位词": "localization", "趋向词": "direction"}
+KIND_LABELS = {
+    "方位词": "localization",
+    "趋向词": "direction",
+    "趋向动词": "direction",
+}
 NEGATIVE_CANDIDATE_STATUSES = {"failed", "rejected", "skip", "skipped"}
 NO_LLM_SCREENING = {
     "status": "no_llm",
@@ -164,8 +169,14 @@ def _kind_from(record: dict, blocks: list[tuple[str, dict]], line_no: int) -> st
         return kinds.pop()
     screening = record.get("screening")
     label = screening.get("kind") if isinstance(screening, dict) else None
-    if label in KIND_LABELS:
-        return KIND_LABELS[label]
+    if isinstance(label, str):
+        if label.strip() in KIND_LABELS:
+            return KIND_LABELS[label.strip()]
+        if label.strip():
+            try:
+                return normalize_corpus_type(label)
+            except ValueError:
+                pass
     raise _error(line_no, "无法确定 kind：缺少 localization_grounding/direction_grounding 或 screening.kind")
 
 
@@ -421,47 +432,59 @@ def _candidate_from_entry(
         for item in matched_attempts
         if isinstance(item.get("role_checks"), dict) and item["role_checks"]
     ]
+    ambiguous_checks = False
     if len(check_attempts) > 1:
-        # 同 ID 的多份检查不能混用：只要词位/结论不同就按歧义处理。
-        shape = {
-            tuple(
-                sorted(
-                    (role, value.get("word"))
-                    for role, value in item["role_checks"].items()
-                    if isinstance(value, dict)
-                )
+        # 同 ID 的多份检查不能混用：词位、检查字段与 attempt 级判定必须完全一致；
+        # 任何影响准入的差异（如 ok 相反或角色位置不同）都按歧义处理，不能取最后一份。
+        signatures = {
+            json.dumps(
+                {
+                    "role_checks": item.get("role_checks"),
+                    "status": item.get("status"),
+                    "ok": item.get("ok"),
+                    "reason": item.get("reason"),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
             )
             for item in check_attempts
         }
-        if len(shape) > 1:
+        if len(signatures) > 1:
             missing.append("ambiguous_role_checks")
-    attempt = check_attempts[-1] if check_attempts else {}
-    checks = {
-        role: dict(value)
-        for role, value in (attempt.get("role_checks") or {}).items()
-        if isinstance(value, dict)
-    } if isinstance(attempt.get("role_checks"), dict) else {}
-    mismatched = [
-        role
-        for role, value in checks.items()
-        if role in ROLE_NAMES
-        and isinstance(roles.get(role), dict)
-        and isinstance(value.get("word"), str)
-        and roles[role].get("word")
-        and value["word"] != roles[role]["word"]
-    ]
-    if mismatched:
-        missing.append("role_check_mismatch:" + ",".join(sorted(mismatched)))
+            ambiguous_checks = True
+    if ambiguous_checks:
+        attempt = {}
         checks = {}
-    if has_roles and checks:
-        status = _lexeme_status(grounding, attempt, checks)
-        lexeme = {"status": status, "records": checks}
-        if status == "skip":
-            missing.append("missing_role_checks")
-    else:
         lexeme = {"status": "skip"}
-        if has_roles:
-            missing.append("missing_role_checks")
+    else:
+        attempt = check_attempts[-1] if check_attempts else {}
+        checks = {
+            role: dict(value)
+            for role, value in (attempt.get("role_checks") or {}).items()
+            if isinstance(value, dict)
+        } if isinstance(attempt.get("role_checks"), dict) else {}
+        mismatched = [
+            role
+            for role, value in checks.items()
+            if role in ROLE_NAMES
+            and isinstance(roles.get(role), dict)
+            and isinstance(value.get("word"), str)
+            and roles[role].get("word")
+            and value["word"] != roles[role]["word"]
+        ]
+        if mismatched:
+            missing.append("role_check_mismatch:" + ",".join(sorted(mismatched)))
+            checks = {}
+        if has_roles and checks:
+            status = _lexeme_status(grounding, attempt, checks)
+            lexeme = {"status": status, "records": checks}
+            if status == "skip":
+                missing.append("missing_role_checks")
+        else:
+            lexeme = {"status": "skip"}
+            if has_roles:
+                missing.append("missing_role_checks")
 
     if has_roles:
         role_extract = {
@@ -491,17 +514,25 @@ def _candidate_from_entry(
     if verdict is None:
         missing.append("missing_verdict")
 
-    incomplete = not (
-        role_extract["status"] == "pass"
-        and lexeme["status"] == "pass"
-        and screening["status"] != "error"
-    )
-    if verdict is None and row_source in {"no_llm", "unfilled_prompt"}:
+    explicit_no_llm = verdict is None and row_source in {"no_llm", "unfilled_prompt"}
+    if explicit_no_llm:
         # 旧记录明确未启用 LLM：no_llm 是真实状态，不算缺失。
         screening["extractable_reason"] = records.extractable_reason(row_screening)
         incomplete = not (
             role_extract["status"] == "pass" and lexeme["status"] == "pass"
         )
+    else:
+        incomplete = not (
+            role_extract["status"] == "pass"
+            and lexeme["status"] == "pass"
+            and screening["status"] != "error"
+        )
+    # 阶段状态可能仍是 pass，但证据缺失/歧义（如同 candidate_id 的 role_checks
+    # 冲突）不能被当成完整迁移；只有显式 no_llm 的 missing_verdict 不算缺失。
+    if any(
+        not (explicit_no_llm and reason == "missing_verdict") for reason in missing
+    ):
+        incomplete = True
     candidate: dict[str, Any] = {
         "index": index,
         "word": word,

@@ -2,7 +2,7 @@
 
 """逐词/整句筛选状态的只读镜像（仅标准库）。
 
-分析脚本不导入 ``extract.sentence_screening``：那条导入会连带加载 pydantic/config，
+分析脚本不导入 ``extract.llm_screen.sentence_screening``：那条导入会连带加载 pydantic/config，
 让纯离线比较工具多花约 2 秒启动，也破坏“只依赖标准库”的定位。这里按生产口径
 复刻三个判据：
 

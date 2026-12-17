@@ -38,6 +38,5 @@ model_config/api_keys*.json
 /analyze_results/
 /analyze_result/
 
-# 仅提交部署迁移说明，其余本地文档（含实施计划）不提交
+# 本地私有文档（含实施计划与历史资料）不提交；公开说明已迁入 instructions/
 .docs/*
-!.docs/stage-migration.md

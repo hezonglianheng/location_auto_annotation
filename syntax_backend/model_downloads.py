@@ -33,14 +33,12 @@ _PROCESS_LOCK = threading.RLock()
 
 
 def default_spacy_model_dir() -> Path:
-    import config
-
+    from utils.settings import config
     return Path(config.SPACY_MODEL_DIR).expanduser()
 
 
 def default_stanza_model_dir() -> Path:
-    import config
-
+    from utils.settings import config
     return Path(config.STANZA_MODEL_DIR).expanduser()
 
 
@@ -471,8 +469,7 @@ def ensure_stanza_models(
     ``expected_language`` 非空时，在下载权重前读取（或在缺失时获取）资源清单，
     校验请求语言、package 与处理器；不一致会抛 ``ModelLanguageMismatch``。
     """
-    import config
-
+    from utils.settings import config
     language = str(lang or config.STANZA_LANG)
     root = Path(model_dir).expanduser() if model_dir else default_stanza_model_dir()
     package_name = str(package or config.STANZA_PACKAGE)

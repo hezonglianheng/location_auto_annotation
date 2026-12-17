@@ -10,12 +10,13 @@ from typing import Any, Iterable
 
 import jsonlines
 
-import config
-import language_check
-from extract import candidate_screening
+from utils.settings import config
+from utils.corpus import language_check
+from utils.corpus.corpus_metadata import normalize_corpus_type
+from extract.llm_screen import candidate_screening
 from extract import records as record_schema
-from extract.dependency_rules import DependencyRuleEngine
-from extract.localization_grounding import HowNetUnavailable
+from extract.role_extract.dependency_rules import DependencyRuleEngine
+from extract.lexeme_check.semantic_gate import HowNetUnavailable
 from extract.record_limit import RecordBudget, iter_with_budget
 from extract.rejection_report import (
     JsonlTempWriter,
@@ -25,15 +26,16 @@ from extract.rejection_report import (
     new_run_id,
     plan_extract_artifacts,
 )
-from extract.rule_config import (
+from extract.role_extract.rule_config import (
     RuleConfigError,
     RuleSet,
     SplitConfig,
     load_rule_set,
     load_split_config_for,
+    profile_dir_for_rule,
 )
-from extract.spatial_selection import select_for_anchor
-from file_paths import collect_jsonl_inputs
+from extract.role_extract.spatial_selection import select_for_anchor
+from utils.pipeline.file_paths import collect_jsonl_inputs
 from syntax_backend.cache import SyntaxService
 from syntax_backend.spacy_bridge import to_spacy_doc
 from syntax_backend.types import (
@@ -85,21 +87,24 @@ def _has_new_rules(path: Path) -> bool:
 
 
 def _kind_key(kind: str | None) -> str:
-    """把规则/命令行里的语料类型统一成配置目录名（localization/direction）。"""
-    from corpus_metadata import CORPUS_TYPE_DIRS, normalize_corpus_type
-
-    return CORPUS_TYPE_DIRS[normalize_corpus_type(kind)]
+    """把规则/命令行里的语料配置标识统一成规范目录名（支持自定义目录）。"""
+    return normalize_corpus_type(kind)
 
 
 def _validate_rule_kinds(rule_sets: list[RuleSet]) -> None:
-    """加载器不校验类型目录，执行入口在这里拒绝无法识别的规则目录。"""
+    """执行入口拒绝空标识或非法目录名；自定义配置目录名是合法标识。"""
     for rule_set in rule_sets:
+        kind = getattr(rule_set, "kind", None)
+        if not isinstance(kind, str) or not kind.strip():
+            raise RuleConfigError(
+                f"规则 {getattr(rule_set, 'path', '?')} 缺少非空的语料配置标识"
+            )
         try:
-            _kind_key(rule_set.kind)
+            _kind_key(kind)
         except ValueError as exc:
             raise RuleConfigError(
-                f"规则 {rule_set.path} 的语料类型无法从所在目录识别："
-                f"{rule_set.kind!r}；请把规则放到 localization/ 或 direction/ 目录下"
+                f"规则 {getattr(rule_set, 'path', '?')} 的语料配置目录名非法："
+                f"{kind!r}（{exc}）"
             ) from exc
 
 
@@ -114,10 +119,28 @@ def _split_configs_by_kind(
     优先级为「类型映射项 > 旧单对象回退 > 类型默认表」。显式映射项对两类语料都生效；
     旧 ``split_cfg`` 单对象在混合运行时只覆盖 localization，避免旧调用把方位词切分规则
     带进趋向动词。类型默认表缺失时返回空配置（见 load_split_config_for）。
+    规则文件位于项目外配置目录时使用该目录自身的 split_rules.json5，避免混用当前项目材料。
     """
     kinds = list(dict.fromkeys(_kind_key(rule_set.kind) for rule_set in rule_sets))
-    explicit = {_kind_key(key): value for key, value in (split_cfgs or {}).items()}
+    explicit: dict[str, SplitConfig] = {}
+    for key, value in (split_cfgs or {}).items():
+        canonical_key = _kind_key(key)
+        if canonical_key in explicit:
+            raise ValueError(f"split_cfgs 在规范化后出现重复配置标识：{canonical_key!r}")
+        explicit[canonical_key] = value
+    profile_dirs: dict[str, Path] = {}
+    for rule_set in rule_sets:
+        rule_path = getattr(rule_set, "path", None)
+        if rule_path is not None:
+            profile_dirs.setdefault(_kind_key(rule_set.kind), profile_dir_for_rule(rule_path))
     result: dict[str, SplitConfig] = {}
+
+    def load_default(kind: str) -> SplitConfig:
+        profile_dir = profile_dirs.get(kind)
+        if profile_dir is not None and not is_profile_in_project(profile_dir):
+            return load_split_config_for(kind, profile_dir=profile_dir)
+        return load_split_config_for(kind)
+
     for kind in kinds:
         if kind in explicit:
             result[kind] = explicit[kind]
@@ -125,10 +148,23 @@ def _split_configs_by_kind(
             if len(kinds) == 1 or kind == "localization":
                 result[kind] = split_cfg
             else:
-                result[kind] = load_split_config_for(kind)
+                result[kind] = load_default(kind)
         else:
-            result[kind] = load_split_config_for(kind)
+            result[kind] = load_default(kind)
     return result
+
+
+def is_profile_in_project(profile_dir: Path) -> bool:
+    """该配置目录是否位于当前项目根的 config_files/ 下。"""
+    from utils.settings import config
+
+    root = Path(config._PROJECT_ROOT).resolve()
+    try:
+        resolved = Path(profile_dir).resolve()
+        resolved.relative_to(root / "config_files")
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def _service_split_hash(service) -> str | None:
@@ -140,11 +176,26 @@ def _service_split_hash(service) -> str | None:
 def _family_names(rule_sets: list[RuleSet], paths: list[Path], kind: str | None) -> list[str]:
     if kind:
         if len(rule_sets) != 1:
-            raise RuleConfigError("--nlp-kind 只能用于单套规则")
-        return [kind]
+            raise RuleConfigError("--screen-kind 只能用于单套规则")
+        try:
+            normalized = _kind_key(kind)
+        except ValueError as exc:
+            raise RuleConfigError(f"非法的语料配置标识 {kind!r}：{exc}") from exc
+        rule_kind = _kind_key(rule_sets[0].kind)
+        if normalized != rule_kind:
+            raise RuleConfigError(
+                f"--screen-kind {kind!r}（{normalized}）与规则所属配置目录 "
+                f"{rule_kind!r} 不一致"
+            )
+        return [normalized]
     names: list[str] = []
     for rule_set, path in zip(rule_sets, paths):
-        names.append(rule_set.kind)
+        try:
+            names.append(_kind_key(rule_set.kind))
+        except ValueError as exc:
+            raise RuleConfigError(
+                f"规则 {path} 的语料配置目录名非法：{rule_set.kind!r}（{exc}）"
+            ) from exc
     if len(set(names)) != len(names):
         raise RuleConfigError(
             f"多套规则产生重复 family 名 {names}；请分别指定不同 --out-name 或只运行一类"
@@ -152,11 +203,15 @@ def _family_names(rule_sets: list[RuleSet], paths: list[Path], kind: str | None)
     return names
 
 
-def _default_gate(kind: str, *, language: str | None = None):
-    from extract import semantic_gate
+def _default_gate(
+    kind: str, *, language: str | None = None, profile_dir: Path | None = None
+):
+    from extract.lexeme_check import semantic_gate
 
     normalized = language_check.normalize_language(language or language_check.DEFAULT_LANGUAGE)
-    return semantic_gate.WordNetGate(kind, language=normalized)
+    return semantic_gate.WordNetGate(
+        kind, language=normalized, profile_dir=profile_dir
+    )
 
 
 def _jsonable_event(payload: dict) -> dict:
@@ -278,10 +333,14 @@ def _sentence_record(
     source_file = unit.source.source_file
     if not Path(source_file).is_absolute():
         source_file = str(Path(source_file).resolve())
+    try:
+        record_kind = normalize_corpus_type(rule_set.kind)
+    except ValueError:
+        record_kind = rule_set.kind
     return {
         "version": record_schema.program_version(),
         "schema_version": record_schema.SCHEMA_VERSION,
-        "kind": rule_set.kind,
+        "kind": record_kind,
         "sentence": unit.text,
         "tokens": [token.text for token in lexical],
         "sources": {
@@ -327,6 +386,7 @@ def run_extraction(
     record_limit: int | None = None,
     length_lower: int | None = None,
     length_upper: int | None = None,
+    extra_inputs: Iterable[str | Path] | None = None,
     stats: dict[str, Any] | None = None,
 ) -> dict:
     """运行新链路；调用方负责 LLM 筛选器与语义闸门注入。"""
@@ -336,12 +396,21 @@ def run_extraction(
     for path in paths:
         if not _has_new_rules(path):
             raise RuleConfigError(
-                f"{path} 是旧 LTP/SDP 规则文件；新链路需要 dependency_rules.json5。"
-                "若确实要跑旧链路，请显式使用 --nlp-backend ltp。"
+                f"{path} 是旧 LTP/SDP 规则文件；旧 LTP 链路已移除，"
+                "请使用 dependency_rules.json5 与 stanza/spacy 后端。"
             )
     rule_sets = [load_rule_set(path) for path in paths]
     _validate_rule_kinds(rule_sets)
     families = _family_names(rule_sets, paths, kind)
+    normalized_screeners = None
+    if screeners is not None:
+        normalized_screeners = {}
+        for key, value in screeners.items():
+            canonical_key = _kind_key(key)
+            if canonical_key in normalized_screeners:
+                raise ValueError(f"screeners 在规范化后出现重复配置标识：{canonical_key!r}")
+            normalized_screeners[canonical_key] = value
+    screeners = normalized_screeners
 
     settings = settings or _settings_from_config()
     split_by_kind = _split_configs_by_kind(
@@ -349,7 +418,12 @@ def run_extraction(
     )
 
     if services is not None:
-        injected = {_kind_key(key): value for key, value in services.items()}
+        injected = {}
+        for key, value in services.items():
+            canonical_key = _kind_key(key)
+            if canonical_key in injected:
+                raise ValueError(f"services 在规范化后出现重复配置标识：{canonical_key!r}")
+            injected[canonical_key] = value
         missing = [kind for kind in split_by_kind if kind not in injected]
         if missing:
             raise ValueError(f"services 缺少语料类型 {missing} 的句法服务")
@@ -408,17 +482,24 @@ def run_extraction(
     artifact_plans = [plan_extract_artifacts(path) for path in output_paths]
     all_outputs = [item for plan in artifact_plans for item in plan]
     input_files = collect_jsonl_inputs(src_path, all_outputs)
-    from file_paths import validate_output_paths
+    from utils.pipeline.file_paths import validate_output_paths
 
     split_paths = sorted(
         {cfg.path for cfg in split_by_kind.values() if cfg.path is not None},
         key=str,
     )
+    metadata_paths = []
+    for rule_path in paths:
+        candidate = profile_dir_for_rule(rule_path) / "config.json5"
+        if candidate.is_file():
+            metadata_paths.append(candidate)
     validate_output_paths(
         list(input_files)
         + paths
+        + metadata_paths
         + [Path(p) for p in _referenced_inputs(rule_sets)]
-        + [Path(path) for path in split_paths],
+        + [Path(path) for path in split_paths]
+        + [Path(path) for path in (extra_inputs or ())],
         all_outputs,
     )
 
@@ -446,7 +527,14 @@ def run_extraction(
     manifest_writers = [TextTempWriter(plan[2]) for plan in artifact_plans]
     run_id = new_run_id()
     gate_cache: dict[str, Any] = {}
-
+    normalized_gates = None
+    if gates is not None:
+        normalized_gates = {}
+        for key, value in gates.items():
+            canonical_key = _kind_key(key)
+            if canonical_key in normalized_gates:
+                raise ValueError(f"gates 在规范化后出现重复配置标识：{canonical_key!r}")
+            normalized_gates[canonical_key] = value
     try:
         engines = []
         spacy_lang = language_check.language_profile(
@@ -473,14 +561,17 @@ def run_extraction(
         ]
 
         def gate_for(rule_set: RuleSet):
-            if gates is not None and rule_set.kind in gates:
-                return gates[rule_set.kind]
-            if rule_set.kind not in gate_cache:
-                gate_cache[rule_set.kind] = _default_gate(
+            kind = _kind_key(rule_set.kind)
+            if normalized_gates is not None and kind in normalized_gates:
+                return normalized_gates[kind]
+            if kind not in gate_cache:
+                profile_dir = profile_dir_for_rule(rule_set.path)
+                gate_cache[kind] = _default_gate(
                     rule_set.kind,
                     language=settings.iso_language or settings.language,
+                    profile_dir=None if is_profile_in_project(profile_dir) else profile_dir,
                 )
-            return gate_cache[rule_set.kind]
+            return gate_cache[kind]
 
         # 启动阶段就准备语义资源（缺词网会在这里下载），避免处理到一半才失败。
         # 注入闸门的测试/离线运行不会触发下载。
@@ -529,11 +620,12 @@ def run_extraction(
                     parsed_by_service[id(svc)] = svc.analyze_units(allowed_units)
             for unit_index, unit in enumerate(allowed_units):
                 if window > 0:
-                    if unit.text in dedup:
+                    key = unit.text.strip()
+                    if key in dedup:
                         stats["duplicate_sentences"] += 1
-                        dedup.move_to_end(unit.text)
+                        dedup.move_to_end(key)
                         continue
-                    dedup[unit.text] = None
+                    dedup[key] = None
                     while len(dedup) > window:
                         dedup.popitem(last=False)
                 stats["sentences"] += 1
@@ -570,7 +662,7 @@ def run_extraction(
                                 engine,
                                 doc,
                                 gate_for(rule_set),
-                                kind=rule_set.kind,
+                                kind=_kind_key(rule_set.kind),
                             )
                         except HowNetUnavailable:
                             raise
@@ -731,7 +823,7 @@ def run_extraction(
                 "rules": [
                     {
                         "path": str(path),
-                        "kind": rule_set.kind,
+                        "kind": _kind_key(rule_set.kind),
                         "hash": rule_set.rule_hash,
                     }
                     for path, rule_set in zip(paths, rule_sets)

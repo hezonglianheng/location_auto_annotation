@@ -12,7 +12,6 @@ from pathlib import Path
 
 from utils.corpus.corpus_metadata import (
     ProfileError,
-    discover_profiles,
     normalize_corpus_type,
     resolve_profile,
 )
